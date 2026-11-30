@@ -7,7 +7,7 @@ use crate::util::Finite;
 use crate::util::audio::{Channel, FftSize, FrequencyScale, NegativeDb, Seconds, WindowKind};
 use crate::visuals::options::{
     BarGap, CorrelationMeterMode, CorrelationMeterSide, DotRadius, EighthTurns, MeterMode,
-    PianoRollOverlay, SpectrumDisplayMode, SpectrumWeightingMode, StereometerMode,
+    PeakLabelMode, PianoRollOverlay, SpectrumDisplayMode, SpectrumWeightingMode, StereometerMode,
     StereometerScale, WaveformColorMode, WaveformHistoryMode,
 };
 use crate::visuals::{
@@ -164,7 +164,13 @@ impl ModuleSettings {
     fn from_value_lossy(kind: VisualKind, value: Value, scope: &str) -> Option<Self> {
         lossy::read(value, scope, Self::new(kind), |map, out, scope| {
             lossy::field(map, "enabled", &mut out.enabled, scope);
-            if let Some(value) = map.remove("config") {
+            if let Some(mut value) = map.remove("config") {
+                if kind == VisualKind::Spectrum
+                    && let Some(config) = value.as_object_mut()
+                    && config.remove("show_peak_label") == Some(Value::Bool(true))
+                {
+                    config.entry("peak_label").or_insert("docked".into());
+                }
                 let scope = format!("{scope}.config");
                 out.config = VisualConfig::from_value_lossy(kind, value, &scope);
             }
@@ -270,7 +276,7 @@ visual_settings!(SpectrumSettings from SpectrumConfig {
 } extra {
     frequency_scale: FrequencyScale = FrequencyScale::Logarithmic,
     reverse_frequency: bool = false, rotation: i8 = 0, show_grid: bool = true,
-    show_peak_label: bool = false,
+    peak_label: PeakLabelMode = PeakLabelMode::default(),
     display_mode: SpectrumDisplayMode = SpectrumDisplayMode::default(),
     weighting_mode: SpectrumWeightingMode = SpectrumWeightingMode::default(),
     secondary_weighting_mode: SpectrumWeightingMode = SpectrumWeightingMode::default(),
@@ -363,6 +369,20 @@ mod tests {
         assert_eq!(modules["spectrum"]["config"]["rotation"], 0);
         let loaded = load(saved.clone());
         assert_eq!(serde_json::to_value(loaded).unwrap(), saved);
+
+        for (config, expected) in [
+            (json!({"show_peak_label": true}), PeakLabelMode::Docked),
+            (
+                json!({"show_peak_label": true, "peak_label": "follow"}),
+                PeakLabelMode::Follow,
+            ),
+        ] {
+            let settings = load(json!({"modules": {"spectrum": {"config": config}}}));
+            let VisualConfig::Spectrum(config) = settings.config(VisualKind::Spectrum) else {
+                panic!("expected spectrum settings");
+            };
+            assert_eq!(config.peak_label, expected);
+        }
 
         for (rotation, expected) in [(json!(-2), -2), (json!(1.5), 0), (json!(300), 0)] {
             let settings = load(json!({"modules": {

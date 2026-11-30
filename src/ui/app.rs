@@ -311,7 +311,7 @@ impl UiApp {
                 .spacing(12),
             )
             .padding([6, 10])
-            .style(theme::weak_container);
+            .style(theme::toast);
             fill(toast)
                 .padding(8)
                 .align_x(Horizontal::Center)
@@ -340,7 +340,7 @@ impl UiApp {
         });
         let overlay = self.bar_resize_state.as_ref().map(|state| {
             let (current, pending) = (state.start_height.get(), state.pending_height.get());
-            container(text(format!("{current}px -> {pending}px")).size(theme::TITLE_TEXT_SIZE))
+            container(text(format!("{current} px -> {pending} px")).size(theme::TITLE_TEXT_SIZE))
                 .center(Length::Fill)
                 .style(theme::resize_overlay)
         });

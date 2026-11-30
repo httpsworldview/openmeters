@@ -4,8 +4,7 @@
 // Primitive tags, plus TURN per clockwise quarter turn.
 const BASELINE: u32 = 1u;
 const LINE: u32 = 2u;
-const DOT: u32 = 3u;
-const RADIAL_DOT: u32 = 4u;
+const RADIAL_DOT: u32 = 3u;
 const TURN: u32 = 8u;
 
 const SCALED_MODE_MIN_SQUARED: f32 = 1.4210855e-14;
@@ -80,11 +79,7 @@ fn vs_main(input: InstanceInput, @builtin(vertex_index) vertex: u32) -> VertexOu
                 + input.p1 * corner * (input.params.x + 1.0);
             sdf = vec4<f32>(corner * (input.params.x + 1.0), input.params.x, input.params.y);
         }
-        case DOT, default: {
-            let corner = vec2<f32>(endpoint, parity) * 2.0 - 1.0;
-            position = input.p0 + input.p1 * corner;
-            sdf = vec4<f32>(corner * (input.params.x + 1.0), input.params.x, input.params.y);
-        }
+        default: {}
     }
 
     // Whole turn steps turn the expanded primitive clockwise.

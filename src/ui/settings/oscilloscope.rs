@@ -63,7 +63,7 @@ settings_view! {
             TriggerMode::ZeroCrossing => (TriggerPreset::ZeroCrossing, "Segment duration", None),
             TriggerMode::Stable { num_cycles } => (
                 TriggerPreset::Stable,
-                "Segment duration (fallback)",
+                "Fallback duration",
                 Some(slider!(
                     "Cycles", num_cycles as f32, CYCLES_RANGE,
                     |value| NumCycles(value.round() as usize), num_cycles.to_string()

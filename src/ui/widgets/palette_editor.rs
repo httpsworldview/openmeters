@@ -4,7 +4,7 @@
 use crate::persistence::settings::PaletteSettings;
 use crate::ui::theme::{self as ui_theme, Palette};
 use crate::ui::widgets::scroll_glow::{ScrollEvent, ScrollGlow};
-use crate::ui::widgets::{action_button, clipped_text, split, value_label};
+use crate::ui::widgets::{action_button, clipped_text, field, input, with_value};
 use crate::util::color::{
     EPSILON, STOP_SPREAD_MAX, STOP_SPREAD_MIN, colors_equal, from_hsv, lerp_color, parse_hex_color,
     ramp_segment, to_hex, to_hsv, with_alpha,
@@ -12,8 +12,8 @@ use crate::util::color::{
 use crate::visuals::render::common::scroll_delta_lines;
 use iced::advanced::graphics::color;
 use iced::advanced::graphics::mesh::{self, Mesh, Renderer as _, SolidVertex2D};
-use iced::advanced::widget::{Operation, Tree, tree, tree::Tag};
-use iced::advanced::{Layout, Shell, Widget, layout, mouse, text};
+use iced::advanced::widget::Tree;
+use iced::advanced::{Shell, Widget, layout, mouse, text};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Button, Column, Row, Space, column, container, row, text_input};
 use iced::{
@@ -312,7 +312,7 @@ impl PaletteEditor {
             .align_x(Horizontal::Center),
         )
         .padding([6, 8])
-        .style(|theme, status| ui_theme::button_style(theme, false, status))
+        .style(ui_theme::button_style)
         .on_press(PaletteEvent::Select((!active).then_some(i)))
         .into()
     }
@@ -323,14 +323,14 @@ impl PaletteEditor {
         let c = self.colors[index];
         let canonical = to_hex(c);
         let valid = active.hex_draft.is_none() || self.draft_color().is_some();
-        let hex = text_input("", active.hex_draft.as_deref().unwrap_or(&canonical))
+        let hex = input("", active.hex_draft.as_deref().unwrap_or(&canonical))
             .on_input(|value| PaletteEvent::EditHex(Some(value)))
             .on_submit(PaletteEvent::Commit)
-            .size(ui_theme::BODY_TEXT_SIZE)
             .style(move |theme, status| {
-                let mut style = text_input::default(theme, status);
+                let mut style = ui_theme::text_input_style(theme, status);
                 if !valid {
-                    style.border.color = theme.extended_palette().danger.base.color;
+                    let danger = theme.extended_palette().danger.base.color;
+                    style.border = iced::border::color(danger).width(1);
                 }
                 style
             });
@@ -338,7 +338,9 @@ impl PaletteEditor {
         let hsva = [h, s, v, c.a];
         let area = |channel| Element::new(HsvArea { hsva, channel });
         let reset = !colors_equal(c, self.palette.defaults[index]);
+        let opacity = with_value(area(Channel::Alpha), format!("{:.0}%", c.a * 100.0));
         let content = column![
+            container(Space::new().width(Length::Fill).height(1)).style(ui_theme::divider),
             row![
                 clipped_text(self.label_for(index), ui_theme::BODY_TEXT_SIZE).width(Length::Fill),
                 action_button("Reset", reset.then_some(PaletteEvent::ResetColor)),
@@ -349,22 +351,13 @@ impl PaletteEditor {
             area(Channel::SatVal),
             area(Channel::Hue),
             column![
-                split(
-                    clipped_text("Hex", ui_theme::BODY_TEXT_SIZE),
-                    value_label("Opacity", format!("{:.0}%", c.a * 100.0)),
-                ),
-                split(Element::new(HexInput(hex.into())), area(Channel::Alpha))
-                    .align_y(Vertical::Center),
+                field("Hex", Element::new(HexInput(hex.into()))),
+                field("Opacity", opacity),
             ]
             .spacing(ui_theme::CONTROL_GAP),
         ]
         .spacing(ui_theme::SECTION_GAP);
-        Some(
-            container(content)
-                .padding(12)
-                .style(ui_theme::weak_container)
-                .into(),
-        )
+        Some(content.into())
     }
 }
 
@@ -374,42 +367,7 @@ type InputState = text_input::State<<iced::Renderer as text::Renderer>::Paragrap
 struct HexInput<'a>(Element<'a, PaletteEvent>);
 
 impl Widget<PaletteEvent, iced::Theme, iced::Renderer> for HexInput<'_> {
-    fn tag(&self) -> Tag {
-        self.0.as_widget().tag()
-    }
-
-    fn state(&self) -> tree::State {
-        self.0.as_widget().state()
-    }
-
-    fn diff(&self, tree: &mut Tree) {
-        self.0.as_widget().diff(tree);
-    }
-
-    fn size(&self) -> Size<Length> {
-        self.0.as_widget().size()
-    }
-
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &iced::Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        self.0.as_widget_mut().layout(tree, renderer, limits)
-    }
-
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &iced::Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        self.0
-            .as_widget_mut()
-            .operate(tree, layout, renderer, operation);
-    }
+    crate::macros::delegate_widget!(0, PaletteEvent);
 
     crate::macros::widget_method!(update PaletteEvent; this; tree, event, layout, cursor, renderer, clipboard, shell, viewport => {
         let focused = |tree: &Tree| tree.state.downcast_ref::<InputState>().is_focused();
@@ -428,19 +386,6 @@ impl Widget<PaletteEvent, iced::Theme, iced::Renderer> for HexInput<'_> {
     crate::macros::widget_method!(draw this; tree, renderer, theme, style, layout, cursor, viewport => {
         this.0.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
     });
-
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &iced::Renderer,
-    ) -> mouse::Interaction {
-        self.0
-            .as_widget()
-            .mouse_interaction(tree, layout, cursor, viewport, renderer)
-    }
 }
 
 // Checkered underneath so transparency stays visible.

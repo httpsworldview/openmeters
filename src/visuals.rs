@@ -130,6 +130,7 @@ pub mod options {
         TruePeak => "True Peak",
     });
 
+    crate::macros::choice_enum!(#[derive(Default)] pub enum PeakLabelMode { #[default] Off => "Off", Docked => "Docked", Follow => "Follow" });
     crate::macros::choice_enum!(#[derive(Default)] pub enum SpectrumDisplayMode { #[default] Line => "Line", Bar => "Bar" });
     crate::macros::choice_enum!(#[derive(Default)] pub enum SpectrumWeightingMode { #[default] AWeighted => "A-Weighted", Raw => "Raw" });
     crate::macros::choice_enum!(#[derive(Default)] pub enum WaveformColorMode { #[default] Frequency => "Frequency Bands", Loudness => "Loudness", Static => "Static" });
@@ -148,6 +149,7 @@ pub mod palettes;
 pub mod registry;
 pub mod render {
     pub mod common;
+    pub mod readout;
 }
 
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -15,8 +15,9 @@ use crate::util::{
 use crate::visuals::options::PianoRollOverlay;
 use crate::visuals::palettes;
 use crate::visuals::render::common::{
-    QuarterTurn, border_color, fill_bordered_rect, fill_rect, scroll_delta_lines, text as raw_text,
+    QuarterTurn, fill_bordered_rect, fill_rect, scroll_delta_lines, text as raw_text,
 };
+use crate::visuals::render::readout::Readout;
 use iced::advanced::graphics::text::Paragraph;
 use iced::advanced::text::{Paragraph as _, Renderer as _};
 use iced::advanced::widget::Tree;
@@ -27,12 +28,7 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 const SPECTROGRAM_OPACITY: f32 = 0.95;
-const TOOLTIP_SIZE: f32 = 14.0;
-const TOOLTIP_PAD: f32 = 8.0;
-const TOOLTIP_GAP: f32 = 2.0;
 const TOOLTIP_OFFSET: f32 = 12.0;
-const TOOLTIP_BG_ALPHA: f32 = 0.85;
-const TOOLTIP_BORDER_ALPHA: f32 = 0.4;
 const PIANO_ROLL_WIDTH: f32 = 18.0;
 const PIANO_STRIP_WIDTH: f32 = 24.0;
 const PIANO_STRIP_ALPHA: f32 = 0.55;
@@ -159,6 +155,7 @@ crate::macros::default_struct! {
             label
         }),
         piano_keys: PianoKeys = PianoKeys::default(),
+        tooltip: Readout = Readout::default(),
         history: SpectrogramHistory = SpectrogramHistory::default(),
     }
 }
@@ -318,23 +315,23 @@ struct Spectrogram<'a> {
     state: &'a RefCell<SpectrogramState>,
 }
 
-fn place_tooltip(bounds: Rectangle, cursor: Point, sz: Size, horizontal: bool) -> Rectangle {
-    let max_x = (bounds.x + bounds.width - sz.width).max(bounds.x);
-    let max_y = (bounds.y + bounds.height - sz.height).max(bounds.y);
-    let (x, y) = if horizontal {
-        let above = cursor.y - TOOLTIP_OFFSET - sz.height;
-        let below = cursor.y + TOOLTIP_OFFSET;
-        let y = if above >= bounds.y { above } else { below };
-        (cursor.x - sz.width * 0.5, y)
-    } else {
-        let right = cursor.x + TOOLTIP_OFFSET;
-        let left = cursor.x - TOOLTIP_OFFSET - sz.width;
-        let fits = right + sz.width <= bounds.x + bounds.width;
-        (if fits { right } else { left }, cursor.y - sz.height * 0.5)
+fn place_tooltip(area: Rectangle, cursor: Point, size: Size) -> Point {
+    let place = |cursor: f32, size: f32, start: f32, extent: f32| {
+        let end = start + extent;
+        let (after, before) = (cursor + TOOLTIP_OFFSET, cursor - TOOLTIP_OFFSET - size);
+        if after + size <= end {
+            after.max(start)
+        } else if before >= start {
+            before.min(end - size)
+        } else if end - cursor > cursor - start {
+            (end - size).max(start)
+        } else {
+            start
+        }
     };
-    Rectangle::new(
-        Point::new(x.clamp(bounds.x, max_x), y.clamp(bounds.y, max_y)),
-        sz,
+    Point::new(
+        place(cursor.x, size.width, area.x, area.width),
+        place(cursor.y, size.height, area.y, area.height),
     )
 }
 
@@ -342,39 +339,21 @@ fn layout_tooltip(
     bounds: Rectangle,
     tooltip_bounds: Rectangle,
     cursor: Point,
-    sizes: [Size; 3],
-    horizontal: bool,
-) -> (Rectangle, [Point; 3]) {
-    let [fsz, nsz, tsz] = sizes;
-    let column = Size::new(
-        fsz.width.max(nsz.width).max(tsz.width) + TOOLTIP_PAD * 2.0,
-        fsz.height + nsz.height + tsz.height + TOOLTIP_GAP * 2.0 + TOOLTIP_PAD * 2.0,
-    );
-    let row = Size::new(
-        fsz.width + nsz.width + tsz.width + TOOLTIP_PAD * 4.0,
-        fsz.height.max(nsz.height).max(tsz.height) + TOOLTIP_PAD * 2.0,
-    );
-    let (area, size, inline) = [
-        (tooltip_bounds, column, false),
-        (tooltip_bounds, row, true),
-        (bounds, column, false),
-        (bounds, row, true),
+    readout: &Readout,
+) -> (Point, bool) {
+    let (area, stacked) = [
+        (tooltip_bounds, true),
+        (tooltip_bounds, false),
+        (bounds, true),
+        (bounds, false),
     ]
     .into_iter()
-    .find(|(area, size, _)| size.width <= area.width && size.height <= area.height)
-    .unwrap_or((bounds, column, false));
-    let rect = place_tooltip(area, cursor, size, horizontal);
-    let mut position = Point::new(rect.x + TOOLTIP_PAD, rect.y + TOOLTIP_PAD);
-    let positions = sizes.map(|size| {
-        let point = position;
-        if inline {
-            position.x += size.width + TOOLTIP_PAD;
-        } else {
-            position.y += size.height + TOOLTIP_GAP;
-        }
-        point
-    });
-    (rect, positions)
+    .find(|&(area, stacked)| {
+        let size = readout.size(stacked);
+        size.width <= area.width && size.height <= area.height
+    })
+    .unwrap_or((bounds, true));
+    (place_tooltip(area, cursor, readout.size(stacked)), stacked)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -451,20 +430,19 @@ impl Spectrogram<'_> {
         bounds: Rectangle,
         cursor: Point,
     ) {
-        let color = border_color(theme, false);
+        let color = theme.extended_palette().background.base.text;
+        // wlroots truncates the pointer position, but quad snapping would round it.
+        let (x, y) = (cursor.x.floor(), cursor.y.floor());
         for rect in [
-            Rectangle::new(
-                Point::new(cursor.x, bounds.y),
-                Size::new(1.0, bounds.height),
-            ),
-            Rectangle::new(Point::new(bounds.x, cursor.y), Size::new(bounds.width, 1.0)),
+            Rectangle::new(Point::new(x, bounds.y), Size::new(1.0, bounds.height)),
+            Rectangle::new(Point::new(bounds.x, y), Size::new(bounds.width, 1.0)),
         ] {
             fill_rect(renderer, rect, color);
         }
     }
 
     fn draw_tooltip(
-        state: &SpectrogramState,
+        state: &mut SpectrogramState,
         renderer: &mut iced::Renderer,
         theme: &iced::Theme,
         bounds: Rectangle,
@@ -475,42 +453,18 @@ impl Spectrogram<'_> {
         let Some(freq) = state.frequency_at_cursor(cursor, bounds, uv_range) else {
             return;
         };
-        let horizontal = state.turn().swaps_axes();
-        let time_ago = state.time_ago_at_cursor(cursor, bounds);
-
-        let freq_text = fmt_freq(freq);
-        let note_text = NoteInfo::from_frequency(freq)
-            .map_or_else(|| String::from("--"), NoteInfo::fmt_note_cents);
-        let time_text = time_ago.map_or_else(|| String::from("--"), fmt_duration);
-
-        let texts = [freq_text, note_text, time_text];
-        let sizes = texts.each_ref().map(|text| {
-            Paragraph::with_text(raw_text(text.as_str(), TOOLTIP_SIZE, Size::INFINITE)).min_bounds()
-        });
-        let (tb, positions) = layout_tooltip(bounds, tooltip_bounds, cursor, sizes, horizontal);
-
-        let pal = theme.extended_palette();
-        fill_bordered_rect(
-            renderer,
-            tb,
-            with_alpha(pal.background.strong.color, TOOLTIP_BG_ALPHA),
-            iced::Border {
-                color: with_alpha(border_color(theme, false), TOOLTIP_BORDER_ALPHA),
-                width: 1.0,
-                ..Default::default()
-            },
-            false,
+        let Some(info) = NoteInfo::from_frequency(freq) else {
+            return;
+        };
+        let age = state.time_ago_at_cursor(cursor, bounds).map_or_else(
+            || String::from("--"),
+            |seconds| format!("{} ago", fmt_duration(seconds)),
         );
 
-        let text_color = pal.background.base.text;
-        for ((text, sz), pt) in texts.into_iter().zip(sizes).zip(positions) {
-            renderer.fill_text(
-                raw_text(text, TOOLTIP_SIZE, sz),
-                pt,
-                text_color,
-                Rectangle::new(pt, sz),
-            );
-        }
+        let readout = &mut state.tooltip;
+        readout.update(&[info.fmt_note_cents(), fmt_freq(freq, " "), age]);
+        let (origin, stacked) = layout_tooltip(bounds, tooltip_bounds, cursor, readout);
+        readout.draw(renderer, theme, origin, stacked, 1.0);
     }
 
     fn draw_piano_roll(
@@ -703,9 +657,6 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrogram<'_> {
         if let Some(p) = state.visual_params(bounds, uv_y_range) {
             renderer.draw_primitive(bounds, p);
         }
-        if let Some(c) = inspection {
-            renderer.with_layer(bounds, |r| Self::draw_crosshair(r, theme, bounds, c));
-        }
         let mut tooltip_bounds = bounds;
         if piano_roll != PianoRollOverlay::Off {
             renderer.with_layer(bounds, |r| {
@@ -716,7 +667,8 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrogram<'_> {
         }
         if let Some(c) = inspection {
             renderer.with_layer(bounds, |r| {
-                Self::draw_tooltip(&state, r, theme, bounds, tooltip_bounds, c, uv_y_range);
+                Self::draw_crosshair(r, theme, bounds, c);
+                Self::draw_tooltip(&mut state, r, theme, bounds, tooltip_bounds, c, uv_y_range);
             });
         }
     });
@@ -730,12 +682,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrogram<'_> {
         _: &iced::Renderer,
     ) -> mouse::Interaction {
         let interaction = tree.state.downcast_ref::<InteractionState>();
-        if matches!(interaction.gesture, Gesture::Pan { .. }) {
-            mouse::Interaction::Grabbing
-        } else if cursor.is_over(layout.bounds()) {
-            mouse::Interaction::Crosshair
-        } else {
-            mouse::Interaction::default()
+        match interaction.gesture {
+            Gesture::Pan { .. } => mouse::Interaction::Grabbing,
+            _ if !cursor.is_over(layout.bounds()) => mouse::Interaction::default(),
+            Gesture::Inspect => mouse::Interaction::Hidden,
+            Gesture::Idle => mouse::Interaction::Crosshair,
         }
     }
 }

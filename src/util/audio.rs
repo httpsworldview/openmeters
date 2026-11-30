@@ -60,24 +60,25 @@ pub fn smoothing_weight(elapsed: f32, time_constant: f32) -> f32 {
     }
 }
 
-pub fn fmt_freq(frequency: f32) -> String {
-    match frequency {
-        99_950.0.. => format!("{:.0}kHz", frequency / 1_000.0),
-        9_995.0.. => format!("{:.1}kHz", frequency / 1_000.0),
-        999.5.. => format!("{:.2}kHz", frequency / 1_000.0),
-        99.95.. => format!("{frequency:.0}Hz"),
-        9.995.. => format!("{frequency:.1}Hz"),
-        _ => format!("{frequency:.2}Hz"),
-    }
+pub fn fmt_freq(frequency: f32, gap: &str) -> String {
+    let (value, decimals, unit) = match frequency {
+        99_950.0.. => (frequency / 1_000.0, 0, "kHz"),
+        9_995.0.. => (frequency / 1_000.0, 1, "kHz"),
+        999.5.. => (frequency / 1_000.0, 2, "kHz"),
+        99.95.. => (frequency, 0, "Hz"),
+        9.995.. => (frequency, 1, "Hz"),
+        _ => (frequency, 2, "Hz"),
+    };
+    format!("{value:.decimals$}{gap}{unit}")
 }
 
 pub fn fmt_duration(seconds: f32) -> String {
-    // Anything that would print as 60.00s takes the minute form.
+    // Anything that would print as 60.00 s takes the minute form.
     if seconds < 59.995 {
-        return format!("{seconds:.2}s");
+        return format!("{seconds:.2} s");
     }
     let seconds = seconds.round() as u64;
-    format!("{}m {}s", seconds / 60, seconds % 60)
+    format!("{} min {} s", seconds / 60, seconds % 60)
 }
 
 #[cfg(test)]

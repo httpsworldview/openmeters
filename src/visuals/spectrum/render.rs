@@ -10,9 +10,8 @@ use crate::visuals::options::SpectrumDisplayMode;
 use crate::visuals::palettes::spectrum::DEFAULT_POSITIONS;
 use crate::visuals::render::common::{
     ClipTransform, GeometryFingerprint, GeometryScratch, QuarterTurn, SdfInstance,
-    baseline_segment_instance, decimate_line, dot_instance, extend_aa_line_list,
-    gradient_quad_instance, line_instance, line_point_budget, pack_f32_pair, quad_instance,
-    sdf_primitive, turn_instances,
+    baseline_segment_instance, decimate_line, extend_aa_line_list, gradient_quad_instance,
+    line_point_budget, pack_f32_pair, quad_instance, sdf_primitive, turn_instances,
 };
 
 pub(super) const MIN_TRACE_POINTS: usize = 2;
@@ -20,14 +19,6 @@ pub(super) const RAMP_SIZE: usize = DEFAULT_POSITIONS.len();
 const MIN_BAR_COUNT: usize = 4;
 const LINE_THICKNESS: f32 = 1.0;
 const SECONDARY_LINE_THICKNESS: f32 = 0.75;
-
-#[derive(Debug, Clone, Copy)]
-pub struct SpectrumPeakParams {
-    pub marker: [f32; 2],
-    pub marker_color: [f32; 4],
-    pub leader_anchor: Option<[f32; 2]>,
-    pub leader_color: [f32; 4],
-}
 
 #[derive(Debug, Clone)]
 pub struct SpectrumParams {
@@ -44,7 +35,6 @@ pub struct SpectrumParams {
     pub turn: QuarterTurn,
     pub bar_count: usize,
     pub bar_gap: f32,
-    pub peak: Option<SpectrumPeakParams>,
 }
 
 impl SpectrumParams {
@@ -69,28 +59,7 @@ impl SpectrumParams {
         } else {
             self.build_line_vertices(scratch, clip, bounds);
         }
-        let vertices = &mut scratch.instances;
-        if let Some(peak) = self.peak {
-            let marker = normalized_to_cartesian(bounds, peak.marker);
-            if let Some(anchor) = peak.leader_anchor {
-                vertices.push(line_instance(
-                    normalized_to_cartesian(bounds, anchor),
-                    marker,
-                    peak.leader_color,
-                    peak.leader_color,
-                    1.0,
-                    clip,
-                ));
-            }
-            vertices.push(dot_instance(
-                marker.0,
-                marker.1,
-                3.0,
-                peak.marker_color,
-                clip,
-            ));
-        }
-        turn_instances(vertices, self.turn);
+        turn_instances(&mut scratch.instances, self.turn);
     }
 
     fn build_line_vertices(

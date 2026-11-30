@@ -7,10 +7,12 @@ use super::{
     update_hop_divisor,
 };
 use crate::persistence::settings::SpectrumSettings;
-use crate::ui::widgets::{SliderRange, chip, pick, split, toggle};
+use crate::ui::widgets::{SliderRange, chip, pick, toggle};
 use crate::util::Finite;
 use crate::util::audio::{Channel, FrequencyScale, Seconds};
-use crate::visuals::options::{self, SpectrumDisplayMode, SpectrumWeightingMode as WeightingMode};
+use crate::visuals::options::{
+    self, PeakLabelMode, SpectrumDisplayMode, SpectrumWeightingMode as WeightingMode,
+};
 use crate::visuals::spectrum::processor::{
     AveragingMode, DEFAULT_SPECTRUM_PEAK_DECAY, DEFAULT_SPECTRUM_TIME_CONSTANT,
 };
@@ -85,7 +87,7 @@ settings_messages!(pane, settings, value {
             })
     };
     ShowGrid(bool) => set(&mut settings.show_grid, value);
-    ShowPeakLabel(bool) => set(&mut settings.show_peak_label, value);
+    PeakLabel(PeakLabelMode) => set(&mut settings.peak_label, value);
     FloorDb(f32) => settings.floor_db.set(value);
     BarCount(usize) => set(&mut settings.bar_count, value);
     BarGap(f32) => settings.bar_gap.set(value);
@@ -100,21 +102,6 @@ settings_view! {
         let hop_divisor = get_closest_hop_divisor(settings.fft_size.get(), settings.hop_size.get());
         let direction = if settings.reverse_frequency { HighToLow } else { LowToHigh };
 
-        let sources = split(
-            form!(
-                pick("Primary source", Channel::ALL, settings.source, Source);
-                primary.then(|| {
-                    pick("Primary weighting", WeightingMode::ALL, settings.weighting_mode, Weighting)
-                });
-            ),
-            form!(
-                pick("Secondary source", Channel::ALL, settings.secondary_source, SecondarySource);
-                secondary.then(|| pick(
-                    "Secondary weighting", WeightingMode::ALL,
-                    settings.secondary_weighting_mode, SecondaryWeighting
-                ));
-            ),
-        );
         let (avg_mode, averaging) = match settings.averaging {
             AveragingMode::None => (AvgMode::None, None),
             AveragingMode::Exponential { time_constant } => (AvgMode::Exponential, Some(slider!(
@@ -125,38 +112,43 @@ settings_view! {
                 "Peak decay", decay_per_second.get(), DECAY_RANGE, PeakDecay, "{:.1} dB/s"
             ))),
         };
-        let view = form!(
-            split(
-                pick("Display", SpectrumDisplayMode::ALL, settings.display_mode, Display),
-                pick("Frequency scale", FrequencyScale::ALL, settings.frequency_scale, Scale),
-            );
-            pick("Averaging", AvgMode::ALL, avg_mode, Averaging);
-            averaging;
-            slider!("Noise floor", settings.floor_db.get(), DB_FLOOR_RANGE, FloorDb, "{:.0} dB");
-        );
     }
-    "Sources" => sources;
-    "View" => view;
+    "Sources" => form!(
+        pick("Primary source", Channel::ALL, settings.source, Source);
+        primary.then(|| {
+            pick("Primary weighting", WeightingMode::ALL, settings.weighting_mode, Weighting)
+        });
+        pick("Secondary source", Channel::ALL, settings.secondary_source, SecondarySource);
+        secondary.then(|| pick(
+            "Secondary weighting", WeightingMode::ALL,
+            settings.secondary_weighting_mode, SecondaryWeighting
+        ));
+    );
+    "View" => form!(
+        pick("Frequency scale", FrequencyScale::ALL, settings.frequency_scale, Scale);
+        pick("Display", SpectrumDisplayMode::ALL, settings.display_mode, Display);
+        pick("Averaging", AvgMode::ALL, avg_mode, Averaging);
+        averaging;
+        slider!("Noise floor", settings.floor_db.get(), DB_FLOOR_RANGE, FloorDb, "{:.0} dB");
+    );
     "Analysis" [[
         chip(format!("FFT {}", settings.fft_size.get())),
         chip(format!("Hop 1/{hop_divisor}")),
-    ]] => split(
-        pick("FFT size", &FFT_OPTIONS[..], settings.fft_size.get(), FftSize),
-        pick("Hop divisor", &HOP_DIVISORS[..], hop_divisor, HopDivisor),
+    ]] => form!(
+        pick("FFT size", &FFT_OPTIONS[..], settings.fft_size.get(), FftSize);
+        pick("Hop divisor", &HOP_DIVISORS[..], hop_divisor, HopDivisor);
     );
     "Details" [[
         bars.then(|| format!("{} bars", settings.bar_count)),
         settings.reverse_frequency.then(|| "Reversed".into()),
         (settings.rotation != 0).then(|| quarter_turn_label(settings.rotation)),
         settings.show_grid.then(|| "Grid".into()),
-        (primary && settings.show_peak_label).then(|| "Peak label".into()),
+        (primary && settings.peak_label != PeakLabelMode::Off).then(|| "Peak label".into()),
     ].into_iter().flatten().map(chip)] => form!(
         pick("Direction", FrequencyDirection::ALL, direction, Direction);
         quarter_turn_slider(settings.rotation, Rotation);
-        split(
-            toggle("Frequency grid", settings.show_grid, ShowGrid),
-            primary.then(|| toggle("Peak label", settings.show_peak_label, ShowPeakLabel)),
-        );
+        toggle("Frequency grid", settings.show_grid, ShowGrid);
+        primary.then(|| pick("Peak label", PeakLabelMode::ALL, settings.peak_label, PeakLabel));
         bars.then(|| slider!(
             "Bar count", settings.bar_count as f32, BARS_RANGE,
             |value| BarCount(value.round() as usize), settings.bar_count.to_string()

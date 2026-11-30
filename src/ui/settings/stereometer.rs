@@ -3,7 +3,7 @@
 
 use super::{fmt_ms, set, settings_messages, settings_pane, settings_view};
 use crate::persistence::settings::StereometerSettings;
-use crate::ui::widgets::{SliderRange, chip, pick, split, toggle};
+use crate::ui::widgets::{SliderRange, chip, pick, toggle};
 use crate::visuals::options::{
     self, CorrelationMeterMode, CorrelationMeterSide, StereometerMode, StereometerScale,
 };
@@ -57,12 +57,10 @@ settings_view! {
                 "Rotation", f32::from(settings.rotation.get()), ROTATION_RANGE,
                 |value| Rotation(value.round() as i8), settings.rotation.get().to_string()
             );
-            split(
-                toggle("Flip", settings.flip, Flip),
-                dot_mode.then(|| toggle("Unipolar", settings.unipolar, Unipolar)),
-            );
+            toggle("Flip", settings.flip, Flip);
+            dot_mode.then(|| toggle("Unipolar", settings.unipolar, Unipolar));
             dot_mode.then(|| slider!(
-                "Dot size", settings.dot_radius.get(), DOT_RANGE, DotRadius, "{:.1}px"
+                "Dot size", settings.dot_radius.get(), DOT_RANGE, DotRadius, "{:.1} px"
             ));
         );
 

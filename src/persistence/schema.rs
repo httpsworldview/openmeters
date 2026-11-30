@@ -24,7 +24,7 @@ crate::macros::choice_enum!(#[derive(Default)] pub enum VisualFrameRate {
     Fps30 => "30 FPS",
     Fps60 => "60 FPS",
     Fps120 => "120 FPS",
-    #[default] Display => "Match main display",
+    #[default] Display => "Match display",
 });
 
 impl VisualFrameRate {

@@ -66,9 +66,7 @@ impl NoteInfo {
         })
     }
 
-    // `"F4  + 42 Cents"`
     pub fn fmt_note_cents(self) -> String {
-        let sign = if self.cents >= 0 { '+' } else { '-' };
-        format!("{:<4}{sign} {} Cents", self.note, self.cents.abs())
+        format!("{:<3} {:<+3}", self.note, self.cents)
     }
 }

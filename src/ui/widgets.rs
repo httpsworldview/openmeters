@@ -8,17 +8,30 @@ pub(super) mod scroll_glow;
 
 use crate::ui::theme;
 use iced::{
-    Element,
+    Color, Element,
     Length::{Fill, Shrink},
-    alignment::Vertical,
+    Padding, Rectangle, Renderer, Theme,
+    advanced::{Renderer as _, Widget, renderer::Quad},
+    alignment::{Horizontal, Vertical},
+    mouse, padding,
     widget::{
-        Button, Column, Container, Row, Space, Toggler, button, column, container, pick_list, row,
-        slider, stack, text,
-        text::{IntoFragment, Wrapping},
-        toggler,
+        Button, Container, PickList, Row, Space, Text, TextInput, button, column, container,
+        mouse_area, pick_list, responsive, row, slider, stack, text,
+        text::{Fragment, IntoFragment, Wrapping},
+        text_input, toggler,
     },
 };
 use std::{borrow::Cow, collections::BTreeSet, fmt};
+
+const LABEL_WIDTH: f32 = 132.0;
+const MIN_CONTROL_WIDTH: f32 = 160.0;
+const MIN_LABEL_SHARE: f32 = 0.35;
+const VALUE_WIDTH: f32 = 64.0;
+const CONTROL_HEIGHT: f32 = 26.0;
+const CONTROL_PADDING: [u16; 2] = [5, 8];
+const HEADER_PADDING: [u16; 2] = [4, 6];
+const MARK_SIZE: f32 = 7.0;
+const LANTERN_GAP: f32 = 6.0;
 
 #[derive(Clone, Copy)]
 pub(super) struct SliderRange {
@@ -38,7 +51,7 @@ pub(super) fn fill<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Container<'
 }
 
 pub(super) fn page<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Container<'a, M> {
-    fill(content).padding(16).style(theme::weak_container)
+    fill(content).padding(16).style(theme::page)
 }
 
 pub(super) fn clipped_text<'a, M: 'a>(
@@ -48,16 +61,52 @@ pub(super) fn clipped_text<'a, M: 'a>(
     container(text(content).size(size).wrapping(Wrapping::None)).clip(true)
 }
 
-pub(super) fn value_label<'a, M: 'a>(
+fn field_label<'a>(label: &Fragment<'a>, width: f32) -> Text<'a> {
+    text(label.clone())
+        .size(theme::BODY_TEXT_SIZE)
+        .width(width)
+        .wrapping(Wrapping::WordOrGlyph)
+}
+
+fn labeled<'a, M: 'a>(
+    label: impl Fn(f32) -> Element<'a, M> + 'a,
+    control: impl Into<Element<'a, M>>,
+) -> Row<'a, M> {
+    let label = responsive(move |size| {
+        let room = size.width - theme::CONTROL_GAP;
+        let width = (room - MIN_CONTROL_WIDTH).max(room * MIN_LABEL_SHARE);
+        container(label(width.min(LABEL_WIDTH)))
+            .padding(padding::right(theme::CONTROL_GAP))
+            .clip(true)
+            .into()
+    });
+    let control = container(control)
+        .width(Fill)
+        .height(CONTROL_HEIGHT)
+        .align_y(Vertical::Center);
+    row![label.width(Shrink).height(Shrink), control]
+        .align_y(Vertical::Center)
+        .width(Fill)
+}
+
+pub(super) fn field<'a, M: 'a>(
     label: impl IntoFragment<'a>,
+    control: impl Into<Element<'a, M>>,
+) -> Row<'a, M> {
+    let label = label.into_fragment();
+    labeled(move |width| field_label(&label, width).into(), control)
+}
+
+pub(super) fn with_value<'a, M: 'a>(
+    control: impl Into<Element<'a, M>>,
     value: impl IntoFragment<'a>,
 ) -> Row<'a, M> {
-    row![
-        clipped_text(label, theme::BODY_TEXT_SIZE).width(Fill),
-        clipped_text(value, theme::SMALL_TEXT_SIZE),
-    ]
-    .spacing(6)
-    .width(Fill)
+    let value = clipped_text(value, theme::SMALL_TEXT_SIZE)
+        .width(VALUE_WIDTH)
+        .align_x(Horizontal::Right);
+    row![control.into(), value]
+        .spacing(theme::CONTROL_GAP)
+        .align_y(Vertical::Center)
 }
 
 pub(super) fn slide<'a, M: Clone + 'a>(
@@ -66,29 +115,75 @@ pub(super) fn slide<'a, M: Clone + 'a>(
     formatted: impl IntoFragment<'a>,
     range: SliderRange,
     on_change: impl Fn(f32) -> M + 'a,
-) -> Column<'a, M> {
-    column![
-        value_label(label, formatted),
-        slider::Slider::new(range.min..=range.max, value, on_change)
-            .step(range.step)
-            .style(theme::slider_style),
-    ]
-    .spacing(theme::CONTROL_GAP)
-    .width(Fill)
+) -> Row<'a, M> {
+    let slider = slider::Slider::new(range.min..=range.max, value, on_change)
+        .step(range.step)
+        .style(theme::slider_style);
+    field(label, with_value(slider, formatted))
+}
+
+fn legend<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Container<'a, M> {
+    container(content).padding([0, 6]).style(theme::page)
+}
+
+fn heading<'a, M: 'a>(label: impl IntoFragment<'a>) -> Container<'a, M> {
+    legend(clipped_text(label, theme::TITLE_TEXT_SIZE))
+}
+
+struct Frame<'a, M> {
+    content: Element<'a, M>,
+    open: bool,
+    toggles: bool,
+}
+
+impl<M> Widget<M, Theme, Renderer> for Frame<'_, M> {
+    crate::macros::delegate_widget!(content, M);
+
+    crate::macros::widget_method!(update M; this; tree, event, layout, cursor, renderer, clipboard, shell, viewport => {
+        this.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+    });
+
+    crate::macros::widget_method!(draw this; tree, renderer, theme, style, layout, cursor, viewport => {
+        let (bounds, header) = (layout.bounds(), layout.child(0).bounds());
+        let top = header.center_y().round();
+        let height = if this.open { bounds.y + bounds.height - top } else { 1.0 };
+        let color = theme::frame_line(theme, this.toggles && cursor.is_over(header));
+        let line = Quad {
+            bounds: Rectangle { y: top, height, ..bounds },
+            border: iced::border::color(color).width(1),
+            ..Quad::default()
+        };
+        renderer.fill_quad(line, Color::TRANSPARENT);
+        this.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+    });
+}
+
+fn framed<'a, M: 'a>(
+    header: impl Into<Element<'a, M>>,
+    body: Option<Element<'a, M>>,
+    toggles: bool,
+) -> Element<'a, M> {
+    let open = body.is_some();
+    let body = body.map(|body| {
+        container(body)
+            .padding(Padding::new(12.0).top(4.0))
+            .width(Fill)
+    });
+    Element::new(Frame {
+        content: column![header.into(), body].into(),
+        open,
+        toggles,
+    })
 }
 
 pub(super) fn card<'a, M: 'a>(
     label: impl IntoFragment<'a>,
     content: impl Into<Element<'a, M>>,
-) -> Container<'a, M> {
-    container(
-        column![clipped_text(label, theme::TITLE_TEXT_SIZE), content.into()]
-            .spacing(10)
-            .width(Fill),
-    )
-    .padding(12)
-    .width(Fill)
-    .style(theme::weak_container)
+) -> Element<'a, M> {
+    let header = container(heading(label))
+        .padding(HEADER_PADDING)
+        .width(Fill);
+    framed(header, Some(content.into()), false)
 }
 
 #[derive(Debug, Default)]
@@ -108,7 +203,7 @@ impl Disclosure {
         summary: impl FnOnce() -> S,
         on_toggle: impl Fn(&'static str) -> M,
         body: impl FnOnce() -> B,
-    ) -> Container<'a, M>
+    ) -> Element<'a, M>
     where
         M: Clone + 'a,
         S: IntoIterator<Item = Element<'a, M>>,
@@ -116,52 +211,45 @@ impl Disclosure {
     {
         let expanded = self.0.contains(&title);
         let summary = (!expanded).then(|| {
-            container(
-                Row::with_children(summary())
-                    .spacing(4)
-                    .align_y(Vertical::Center),
-            )
-            .align_right(Fill)
-            .clip(true)
+            let chips = Row::with_children(summary())
+                .spacing(4)
+                .align_y(Vertical::Center);
+            legend(chips).padding(padding::left(6.0).right(2.0))
         });
         let header = button(
             row![
-                section_mark(expanded),
-                clipped_text(title, theme::TITLE_TEXT_SIZE),
-                summary
+                heading(title),
+                container(summary).align_right(Fill).clip(true),
+                legend(section_mark(expanded)),
             ]
-            .spacing(10)
             .align_y(Vertical::Center),
         )
-        .padding([10, 11])
+        .padding(HEADER_PADDING)
         .width(Fill)
-        .style(theme::section_header_style)
+        .style(button::text)
         .on_press(on_toggle(title));
-        let body = expanded.then(|| {
-            column![
-                container(Space::new().width(Fill).height(1)).style(theme::divider),
-                container(body()).padding(11).width(Fill),
-            ]
-        });
-        // The padding keeps the header's hover fill inside the border; inner
-        // paddings are one less so content aligns with `card`.
-        container(column![header, body])
-            .padding(1)
-            .width(Fill)
-            .style(theme::weak_container)
+        framed(header, expanded.then(|| body().into()), true)
     }
 }
 
-// Drawn rather than a glyph, so it renders the same in any font.
+// Marks are drawn rather than glyphs, so they render the same in any font.
 fn section_mark<'a, M: 'a>(expanded: bool) -> Element<'a, M> {
-    const SIZE: f32 = 7.0;
     const STROKE: f32 = 1.0;
     let bar = |width, height| {
         let bar = container(Space::new().width(width).height(height))
             .style(move |theme| theme::section_mark(theme, expanded));
-        container(bar).center(SIZE)
+        container(bar).center(MARK_SIZE)
     };
-    stack![bar(SIZE, STROKE), (!expanded).then(|| bar(STROKE, SIZE))].into()
+    stack![
+        bar(MARK_SIZE, STROKE),
+        (!expanded).then(|| bar(STROKE, MARK_SIZE))
+    ]
+    .into()
+}
+
+fn lantern<'a, M: 'a>(lit: bool) -> Container<'a, M> {
+    container(Space::new().width(MARK_SIZE).height(MARK_SIZE))
+        .style(move |theme| theme::lantern(theme, lit))
 }
 
 pub(super) fn chip<'a, M: 'a>(label: impl IntoFragment<'a>) -> Element<'a, M> {
@@ -175,13 +263,21 @@ pub(super) fn chip<'a, M: 'a>(label: impl IntoFragment<'a>) -> Element<'a, M> {
     .into()
 }
 
-pub(super) fn split<'a, M: 'a>(
-    left: impl Into<Element<'a, M>>,
-    right: impl Into<Element<'a, M>>,
-) -> Row<'a, M> {
-    row![container(left).width(Fill), container(right).width(Fill)]
-        .spacing(16)
+pub(super) fn dropdown<'a, T, M>(
+    options: impl Into<Cow<'a, [T]>>,
+    selected: Option<T>,
+    on_select: impl Fn(T) -> M + 'a,
+) -> PickList<'a, T, Cow<'a, [T]>, T, M>
+where
+    T: Clone + PartialEq + ToString + 'a,
+    M: Clone + 'a,
+{
+    pick_list(options.into(), selected, on_select)
+        .text_size(theme::BODY_TEXT_SIZE)
+        .padding(CONTROL_PADDING)
         .width(Fill)
+        .style(theme::pick_list_style)
+        .menu_style(theme::menu_style)
 }
 
 pub(super) fn pick<'a, T, M>(
@@ -194,27 +290,32 @@ where
     T: Clone + PartialEq + fmt::Display + 'static,
     M: Clone + 'a,
 {
-    row![
-        clipped_text(label, theme::BODY_TEXT_SIZE).width(Shrink),
-        pick_list(options.into(), Some(selected), on_select)
-            .text_size(theme::BODY_TEXT_SIZE)
-            .width(Fill),
-    ]
-    .spacing(theme::CONTROL_GAP)
-    .align_y(Vertical::Center)
-    .width(Fill)
+    field(label, dropdown(options, Some(selected), on_select))
 }
 
-pub(super) fn toggle<'a, M: 'a>(
+pub(super) fn input<'a, M: Clone + 'a>(placeholder: &str, value: &str) -> TextInput<'a, M> {
+    text_input(placeholder, value)
+        .size(theme::BODY_TEXT_SIZE)
+        .padding(CONTROL_PADDING)
+        .style(theme::text_input_style)
+}
+
+pub(super) fn toggle<'a, M: Clone + 'a>(
     label: impl IntoFragment<'a>,
     value: bool,
     on_toggle: impl Fn(bool) -> M + 'a,
-) -> Toggler<'a, M> {
-    toggler(value)
-        .label(label)
-        .spacing(4)
-        .text_size(theme::BODY_TEXT_SIZE)
-        .on_toggle(on_toggle)
+) -> Row<'a, M> {
+    let (label, press) = (label.into_fragment(), on_toggle(!value));
+    let label = move |width| {
+        mouse_area(field_label(&label, width))
+            .on_press(press.clone())
+            .interaction(mouse::Interaction::Pointer)
+            .into()
+    };
+    let switch = toggler(value)
+        .style(theme::toggler_style)
+        .on_toggle(on_toggle);
+    labeled(label, switch)
 }
 
 pub(super) fn action_button<'a, M: Clone + 'a>(
@@ -222,19 +323,25 @@ pub(super) fn action_button<'a, M: Clone + 'a>(
     message: Option<M>,
 ) -> Button<'a, M> {
     button(clipped_text(label, theme::BODY_TEXT_SIZE))
-        .padding([6, 10])
-        .style(|theme, status| theme::button_style(theme, false, status))
+        .padding(CONTROL_PADDING)
+        .style(theme::button_style)
         .on_press_maybe(message)
 }
 
 pub(super) fn selectable_button<'a, M: Clone + 'a>(
-    label: impl Into<String>,
+    label: String,
     selected: bool,
     message: M,
 ) -> Button<'a, M> {
-    button(clipped_text(label.into(), theme::BODY_TEXT_SIZE).width(Fill))
-        .padding(theme::CONTROL_GAP)
+    let content = row![
+        lantern(selected),
+        clipped_text(label, theme::BODY_TEXT_SIZE).width(Fill),
+    ]
+    .spacing(LANTERN_GAP)
+    .align_y(Vertical::Center);
+    button(content)
+        .padding(CONTROL_PADDING)
         .width(Fill)
-        .style(move |theme, status| theme::button_style(theme, selected, status))
+        .style(move |theme, status| theme::selectable_style(theme, selected, status))
         .on_press(message)
 }

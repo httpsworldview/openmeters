@@ -6,7 +6,7 @@ use super::{
     settings_messages, settings_pane, settings_view, update_fft_size, update_hop_divisor,
 };
 use crate::persistence::settings::SpectrogramSettings;
-use crate::ui::widgets::{SliderRange, chip, pick, split, toggle};
+use crate::ui::widgets::{SliderRange, chip, pick, toggle};
 use crate::util::audio::{Channel, FrequencyScale, WindowKind};
 use crate::visuals::options::PianoRollOverlay;
 
@@ -50,15 +50,11 @@ settings_view! {
         Some(chip(format!("FFT {}", settings.fft_size.get()))),
         Some(chip(settings.window.label())),
         settings.use_reassignment.then(|| chip("Reassign")),
-    ].into_iter().flatten()] => split(
-        form!(
-            pick("FFT size", &FFT_OPTIONS[..], settings.fft_size.get(), FftSize);
-            pick("Hop divisor", &HOP_DIVISORS[..], hop_divisor, HopDivisor);
-            pick("Window", WindowKind::ALL, settings.window, Window);
-        ),
-        form!(
-            pick("Zero pad", &ZERO_PAD_OPTIONS[..], settings.zero_padding_factor, ZeroPadding);
-            toggle("Time-frequency reassignment", settings.use_reassignment, UseReassignment);
-        ),
+    ].into_iter().flatten()] => form!(
+        pick("FFT size", &FFT_OPTIONS[..], settings.fft_size.get(), FftSize);
+        pick("Hop divisor", &HOP_DIVISORS[..], hop_divisor, HopDivisor);
+        pick("Window", WindowKind::ALL, settings.window, Window);
+        pick("Zero pad", &ZERO_PAD_OPTIONS[..], settings.zero_padding_factor, ZeroPadding);
+        toggle("Reassignment", settings.use_reassignment, UseReassignment);
     );
 }

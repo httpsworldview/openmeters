@@ -15,13 +15,6 @@ pub(crate) fn scroll_delta_lines(delta: iced::mouse::ScrollDelta) -> f32 {
     }
 }
 
-pub(crate) fn border_color(theme: &iced::Theme, emphasized: bool) -> Color {
-    use crate::util::color::{lerp_color, with_alpha};
-    let base = theme.extended_palette().background.base;
-    let mix = if emphasized { 0.58 } else { 0.32 };
-    with_alpha(lerp_color(base.color, base.text, mix), 1.0)
-}
-
 #[derive(Clone, Copy)]
 pub struct ClipTransform {
     origin: [f32; 2],
@@ -170,8 +163,7 @@ impl SdfInstance {
     // Primitive tags, plus TURN per clockwise quarter turn.
     const BASELINE: f32 = 1.0;
     const LINE: f32 = 2.0;
-    const DOT: f32 = 3.0;
-    const RADIAL_DOT: f32 = 4.0;
+    const RADIAL_DOT: f32 = 3.0;
     const TURN: f32 = 8.0;
 }
 
@@ -303,23 +295,6 @@ impl RadialDotTemplate {
             color0: color,
             ..self.0
         }
-    }
-}
-
-pub fn dot_instance(
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    color: [f32; 4],
-    clip: ClipTransform,
-) -> SdfInstance {
-    let outer = radius + 1.0;
-    SdfInstance {
-        p0: clip.to_clip(cx, cy),
-        p1: [outer * clip.scale[0], -outer * clip.scale[1]],
-        color0: color,
-        color1: color,
-        params: [radius, 0.0, 0.0, SdfInstance::DOT],
     }
 }
 
@@ -797,7 +772,6 @@ mod tests {
         for (name, tag) in [
             ("BASELINE", SdfInstance::BASELINE),
             ("LINE", SdfInstance::LINE),
-            ("DOT", SdfInstance::DOT),
             ("RADIAL_DOT", SdfInstance::RADIAL_DOT),
             ("TURN", SdfInstance::TURN),
         ] {

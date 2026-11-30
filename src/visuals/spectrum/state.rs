@@ -2,23 +2,21 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::processor::{SpectrumSnapshot, SpectrumTraceSnapshot, a_weight, trace_slots};
-use super::render::{
-    MIN_TRACE_POINTS, RAMP_SIZE, SpectrumParams, SpectrumPeakParams, normalized_to_cartesian,
-};
+use super::render::{MIN_TRACE_POINTS, RAMP_SIZE, SpectrumParams, normalized_to_cartesian};
 use crate::persistence::settings::SpectrumSettings;
 use crate::util::audio::musical::NoteInfo;
 use crate::util::audio::{DISPLAY_MIN_HZ, FrequencyScale, WindowKind, fmt_freq, smoothing_weight};
-use crate::util::color::{color_to_rgba, rgba_scale_alpha, with_alpha};
+use crate::util::color::{color_to_rgba, with_alpha};
 use crate::util::lerp;
-use crate::visuals::options::{SpectrumDisplayMode, SpectrumWeightingMode};
+use crate::visuals::options::{PeakLabelMode, SpectrumDisplayMode, SpectrumWeightingMode};
 use crate::visuals::palettes::{self, spectrum::SIZE as PALETTE_SIZE};
-use crate::visuals::render::common::{
-    QuarterTurn, fill_bordered_rect, fill_rect, text as raw_text,
-};
+use crate::visuals::render::common::{QuarterTurn, fill_rect, text as raw_text};
+use crate::visuals::render::readout::Readout;
 use iced::advanced::Renderer as _;
 use iced::advanced::graphics::text::Paragraph;
-use iced::advanced::text::{Paragraph as _, Renderer as _, Text, paragraph::Plain};
-use iced::{Color, Padding, Point, Rectangle, Size};
+use iced::advanced::text::{Paragraph as _, Renderer as _};
+use iced::theme::palette::is_dark;
+use iced::{Color, Point, Rectangle, Size};
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
@@ -32,14 +30,23 @@ const GRID_LABEL_PADDING_X: f32 = 4.0;
 const GRID_LABEL_PADDING_Y: f32 = 2.0;
 const PEAK_PALETTE_INDEX: usize = PALETTE_SIZE - 1;
 const MIN_PEAK_OPACITY: f32 = 0.01;
+const PEAK_CARET_HEIGHT: f32 = 5.0;
+const PEAK_CARET_GAP: f32 = 3.0;
+const PEAK_READOUT_INSET: f32 = 6.0;
+const PEAK_FOLLOW_OFFSET: f32 = PEAK_CARET_HEIGHT + 6.0;
 
+#[derive(Default)]
 struct PeakLabel {
-    text: [Plain<Paragraph>; 2],
-    label_pos: [f32; 2],
+    readout: Readout,
     marker_pos: [f32; 2],
+    label_pos: [f32; 2],
     opacity: f32,
+    on_left: bool,
+    stacked: bool,
 }
-type PeakUpdate = ([String; 2], [f32; 2]);
+
+type PeakText = [String; 3];
+type PeakUpdate = (PeakText, [f32; 2]);
 type GridTick = (f32, bool, Option<Paragraph>);
 #[derive(Clone, Copy)]
 struct GridLabelLayout {
@@ -85,7 +92,6 @@ impl SpectrumState {
         snapshot: &SpectrumSnapshot,
     ) {
         self.settings = *settings;
-        // Do not animate from peak coordinates in the old projection.
         self.peak = None;
         self.apply_snapshot(snapshot);
     }
@@ -149,7 +155,7 @@ impl SpectrumState {
             );
         }
         let peak = slots[0]
-            .filter(|_| settings.show_peak_label)
+            .filter(|_| settings.peak_label != PeakLabelMode::Off)
             .and_then(|trace| self.build_peak(snap, &snap.traces[trace], min_f, max_f));
         self.effective_range = Some((min_f, max_f));
         self.fade_peak(peak, snap.elapsed);
@@ -188,7 +194,8 @@ impl SpectrumState {
                 .filter(|(frequency, _)| (MIN_GRID_HZ..=max_f).contains(frequency))
                 .map(|(frequency, multiplier)| {
                     let label = matches!(multiplier, 1 | 2 | 5).then(|| {
-                        let text = raw_text(fmt_freq(frequency), GRID_LABEL_SIZE, Size::INFINITE);
+                        let freq = fmt_freq(frequency, "");
+                        let text = raw_text(freq, GRID_LABEL_SIZE, Size::INFINITE);
                         Paragraph::with_text(text.as_ref())
                     });
                     (frequency, multiplier == 1, label)
@@ -288,12 +295,9 @@ impl SpectrumState {
         if y < MIN_NORMALIZED_LEVEL {
             return None;
         }
-        let freq = fmt_freq(f);
-        let text = match NoteInfo::from_frequency(f) {
-            Some(ni) => [ni.fmt_note_cents(), format!("{freq}   {m:.1} {unit}")],
-            None => [freq, format!("{m:.1} {unit}")],
-        };
-        Some((text, [x, y]))
+        let note = NoteInfo::from_frequency(f)?.fmt_note_cents();
+        let level = format!("{m:>5.1} {unit}");
+        Some(([note, fmt_freq(f, " "), level], [x, y]))
     }
 
     fn fade_peak(&mut self, incoming: Option<PeakUpdate>, elapsed: f32) {
@@ -301,17 +305,13 @@ impl SpectrumState {
         const FADE_IN: f32 = 0.05;
         const FADE_OUT: f32 = 0.17;
         match (incoming, &mut self.peak) {
-            (Some((contents, position)), peak) => {
-                // A new label starts in place and opaque, which tracking then leaves as is.
+            (Some((text, position)), peak) => {
                 let peak = peak.get_or_insert_with(|| PeakLabel {
-                    text: Default::default(),
                     label_pos: position,
-                    marker_pos: position,
                     opacity: 1.0,
+                    ..Default::default()
                 });
-                for (index, content) in contents.iter().enumerate() {
-                    peak.text[index].update(peak_text(content, index));
-                }
+                peak.readout.update(&text);
                 let tracking = smoothing_weight(elapsed, POSITION_TRACKING);
                 peak.label_pos =
                     std::array::from_fn(|i| lerp(peak.label_pos[i], position[i], tracking));
@@ -328,10 +328,30 @@ impl SpectrumState {
         }
     }
 
-    fn peak(&self) -> Option<&PeakLabel> {
-        self.peak
-            .as_ref()
-            .filter(|_| self.points[0].len() >= MIN_TRACE_POINTS)
+    fn grid_label_band(&self) -> f32 {
+        let labels = self.grid_labels.iter().filter(|_| self.settings.show_grid);
+        labels
+            .map(|label| GRID_LABEL_GAP + label.bounds.height)
+            .fold(0.0, f32::max)
+    }
+
+    fn place_peak(&mut self, bounds: Rectangle) -> Option<PeakLayout> {
+        const MIN_VIEW_SIZE: f32 = 8.0;
+        let (turn, band) = (self.turn(), self.grid_label_band());
+        let follows = self.settings.peak_label == PeakLabelMode::Follow;
+        let shown = self.points[0].len() >= MIN_TRACE_POINTS
+            && bounds.width.min(bounds.height) >= MIN_VIEW_SIZE;
+        let peak = self.peak.as_mut().filter(|_| shown)?;
+        let frame = turn.frame(bounds);
+        let (x, y) = normalized_to_cartesian(frame, peak.marker_pos);
+        let top = (y - PEAK_CARET_GAP - PEAK_CARET_HEIGHT).floor();
+        let caret = Point::new(x.floor(), top.max(frame.y + 1.0));
+        let pane = if follows {
+            peak.follow(bounds, turn)
+        } else {
+            peak.dock(bounds, turn, band, caret)
+        };
+        Some(PeakLayout { pane, caret })
     }
 
     pub(in crate::visuals) fn ignores_audio(&self) -> bool {
@@ -346,12 +366,7 @@ impl SpectrumState {
         self.ignores_audio() || (self.effective_range.is_some() && self.peak.is_none() && quiet)
     }
 
-    fn visual_params(
-        &self,
-        bounds: Rectangle,
-        theme: &iced::Theme,
-        peak_layout: Option<PeakLayout>,
-    ) -> Option<SpectrumParams> {
+    fn visual_params(&self, bounds: Rectangle, theme: &iced::Theme) -> Option<SpectrumParams> {
         const AUXILIARY_LINE_ALPHA: f32 = 0.32;
         let settings = &self.settings;
         let [mut primary, mut secondary] = self.points.each_ref().map(|points| {
@@ -368,7 +383,6 @@ impl SpectrumState {
         let theme_palette = theme.extended_palette();
         let primary_color = theme_palette.background.base.text;
         let secondary_color = theme_palette.secondary.weak.text;
-        let peak_color = color_to_rgba(self.palette[PEAK_PALETTE_INDEX]);
 
         Some(SpectrumParams {
             bounds,
@@ -384,12 +398,6 @@ impl SpectrumState {
             turn: self.turn(),
             bar_count: settings.bar_count,
             bar_gap: settings.bar_gap.get(),
-            peak: self.peak().map(|peak| SpectrumPeakParams {
-                marker: peak.marker_pos,
-                marker_color: rgba_scale_alpha(peak_color, peak.opacity * 0.95),
-                leader_anchor: peak_layout.map(|layout| layout.leader_anchor),
-                leader_color: rgba_scale_alpha(peak_color, peak.opacity * AUXILIARY_LINE_ALPHA),
-            }),
         })
     }
 }
@@ -401,11 +409,10 @@ crate::visuals::visualization_widget!(Spectrum, SpectrumState, |this, r, th, b| 
         state.layout_grid_labels(b, range);
     }
 
-    let peak = state.peak();
-    let peak_layout = peak.and_then(|p| peak_label_layout(b, state.turn(), p));
-    let Some(params) = state.visual_params(b, th, peak_layout) else {
+    let Some(params) = state.visual_params(b, th) else {
         return;
     };
+    let peak_layout = state.place_peak(b);
     if let Some(range) = grid_range {
         r.with_layer(b, |r| {
             draw_grid_lines(r, th, b, range, &state);
@@ -413,9 +420,10 @@ crate::visuals::visualization_widget!(Spectrum, SpectrumState, |this, r, th, b| 
         });
     }
     r.with_layer(b, |r| r.draw_primitive(b, params));
-    if let Some((peak, layout)) = peak.zip(peak_layout) {
+    if let Some((peak, layout)) = state.peak.as_ref().zip(peak_layout) {
         let peak_color = state.palette[PEAK_PALETTE_INDEX];
-        r.with_layer(b, |r| draw_peak(r, th, peak, layout, peak_color));
+        let turn = state.turn();
+        r.with_layer(b, |r| draw_peak(r, th, b, turn, peak, layout, peak_color));
     }
 });
 
@@ -482,10 +490,6 @@ fn interpolated_peak(
     let side = if right > left { 1.0 } else { -1.0 };
     let frequency = bins[bin] + side * offset as f32 * (bins[1] - bins[0]);
     (frequency.max(0.0), level as f32)
-}
-
-fn peak_text(content: &str, index: usize) -> Text<&str> {
-    raw_text(content, [12.0, 10.0][index], Size::INFINITE)
 }
 
 fn trace_db(trace: &SpectrumTraceSnapshot, mode: SpectrumWeightingMode) -> &[f32] {
@@ -628,78 +632,124 @@ fn draw_grid_labels(
     }
 }
 
-#[derive(Clone, Copy)]
 struct PeakLayout {
-    rect: Rectangle,
-    text_layouts: [(Point, Size); 2],
-    leader_anchor: [f32; 2],
+    pane: Rectangle,
+    caret: Point,
 }
 
-fn point_to_normalized(b: Rectangle, p: Point) -> [f32; 2] {
-    [(p.x - b.x) / b.width, 1.0 - (p.y - b.y) / b.height]
+fn settle_side(on_left: &mut bool, blocked: impl Fn(bool) -> bool) {
+    *on_left ^= blocked(*on_left) && !blocked(!*on_left);
 }
 
-// Places the label in the unturned frame, then turns it upright into `bounds`.
-fn peak_label_layout(bounds: Rectangle, turn: QuarterTurn, peak: &PeakLabel) -> Option<PeakLayout> {
-    const MIN_VIEW_SIZE: f32 = 8.0;
-    const LABEL_GAP: f32 = 8.0;
-    const LINE_GAP: f32 = 2.0;
-    let b = turn.frame(bounds);
-    if peak.opacity < MIN_PEAK_OPACITY || b.width < MIN_VIEW_SIZE || b.height < MIN_VIEW_SIZE {
-        return None;
+fn keep_inside(rect: Rectangle, area: Rectangle) -> Rectangle {
+    let max_x = (area.x + area.width - rect.width).max(area.x);
+    let max_y = (area.y + area.height - rect.height).max(area.y);
+    Rectangle {
+        x: rect.x.clamp(area.x, max_x),
+        y: rect.y.clamp(area.y, max_y),
+        ..rect
     }
-    let [title, detail] = peak.text.each_ref().map(|text| text.min_bounds());
-    let peak_pos = Point::from(normalized_to_cartesian(b, peak.label_pos));
-    let padding = Padding::new(7.0).top(6.0).bottom(5.0);
-    let size = turn.frame_size(Size::new(
-        title.width.max(detail.width) + padding.x(),
-        title.height + detail.height + padding.y() + LINE_GAP,
-    ));
-    let fits_right = peak_pos.x + size.width + LABEL_GAP <= b.x + b.width;
-    let x = if fits_right {
-        peak_pos.x + LABEL_GAP
-    } else {
-        peak_pos.x - size.width - LABEL_GAP
+}
+
+impl PeakLabel {
+    // `clear` is the widest line that can still step off its peak. Quarter turns step along
+    // the other axis, and a short pane cannot hold the stacked readout.
+    fn fit(&mut self, bounds: Rectangle, turn: QuarterTurn, clear: f32) -> Size {
+        const SPARE: f32 = 48.0;
+        let [wide, tall] = [false, true].map(|stacked| self.readout.size(stacked));
+        let room = if turn.swaps_axes() || tall.height > bounds.height {
+            bounds.width
+        } else {
+            clear
+        };
+        let spare = if self.stacked { SPARE } else { 0.0 };
+        self.stacked = wide.width + spare > room;
+        if self.stacked { tall } else { wide }
     }
-    .clamp(b.x, (b.x + b.width - size.width).max(b.x));
-    let y =
-        (peak_pos.y - size.height - LABEL_GAP).clamp(b.y, (b.y + b.height - size.height).max(b.y));
-    let rect = turn.to_screen(bounds, Rectangle::new(Point::new(x, y), size));
-    let title_pos = Point::new(rect.x + padding.left, rect.y + padding.top);
-    let detail_pos = Point::new(title_pos.x, title_pos.y + title.height + LINE_GAP);
-    let anchor = Point::new(if fits_right { x } else { x + size.width }, y + size.height);
-    Some(PeakLayout {
-        rect,
-        text_layouts: [(title_pos, title), (detail_pos, detail)],
-        leader_anchor: point_to_normalized(b, anchor),
-    })
+
+    fn dock(
+        &mut self,
+        bounds: Rectangle,
+        turn: QuarterTurn,
+        label_band: f32,
+        caret: Point,
+    ) -> Rectangle {
+        let frame = turn.frame(bounds);
+        let column = Rectangle {
+            x: caret.x - PEAK_CARET_HEIGHT,
+            y: caret.y - 1.0,
+            width: PEAK_CARET_HEIGHT * 2.0 + 1.0,
+            height: frame.y + frame.height - caret.y + 1.0,
+        };
+        let clear = (frame.width - column.width) / 2.0 - PEAK_READOUT_INSET;
+        let size = turn.frame_size(self.fit(bounds, turn, clear));
+        let at = |left| {
+            let x = if left {
+                frame.x + PEAK_READOUT_INSET
+            } else {
+                frame.x + frame.width - size.width - PEAK_READOUT_INSET
+            };
+            let y = frame.y + label_band + PEAK_READOUT_INSET;
+            keep_inside(Rectangle::new(Point::new(x, y), size), frame)
+        };
+        settle_side(&mut self.on_left, |left| at(left).intersects(&column));
+        turn.to_screen(bounds, at(self.on_left))
+    }
+
+    // Rides above its peak, so a side only blocks once the pane would slide over it.
+    fn follow(&mut self, bounds: Rectangle, turn: QuarterTurn) -> Rectangle {
+        let frame = turn.frame(bounds);
+        let clear = frame.width / 2.0 - PEAK_FOLLOW_OFFSET;
+        let size = turn.frame_size(self.fit(bounds, turn, clear));
+        let (caret, _) = normalized_to_cartesian(frame, self.marker_pos);
+        settle_side(&mut self.on_left, |left| {
+            if left {
+                caret - size.width < frame.x
+            } else {
+                caret + size.width > frame.x + frame.width
+            }
+        });
+        let (x, y) = normalized_to_cartesian(frame, self.label_pos);
+        let x = if self.on_left {
+            x - PEAK_FOLLOW_OFFSET - size.width
+        } else {
+            x + PEAK_FOLLOW_OFFSET
+        };
+        let pane = Rectangle::new(Point::new(x, y - PEAK_FOLLOW_OFFSET - size.height), size);
+        turn.to_screen(bounds, keep_inside(pane, frame))
+    }
 }
 
 fn draw_peak(
     r: &mut iced::Renderer,
     th: &iced::Theme,
+    bounds: Rectangle,
+    turn: QuarterTurn,
     peak: &PeakLabel,
-    layout: PeakLayout,
+    PeakLayout { pane, caret }: PeakLayout,
     peak_color: Color,
 ) {
-    let theme_palette = th.extended_palette();
-    fill_bordered_rect(
-        r,
-        layout.rect,
-        with_alpha(theme_palette.background.strong.color, 0.90 * peak.opacity),
-        iced::Border {
-            color: with_alpha(peak_color, peak_color.a * 0.50 * peak.opacity),
-            width: 1.0,
-            radius: 2.0.into(),
-        },
-        true,
-    );
-    let colors = [
-        with_alpha(theme_palette.background.base.text, peak.opacity),
-        with_alpha(theme_palette.secondary.weak.text, 0.84 * peak.opacity),
-    ];
-    for ((text, (pos, size)), color) in peak.text.iter().zip(layout.text_layouts).zip(colors) {
-        r.fill_paragraph(text.raw(), pos, color, Rectangle::new(pos, size));
+    peak.readout
+        .draw(r, th, pane.position(), peak.stacked, peak.opacity);
+    // Rings the caret against its own color, since a theme background can match it.
+    let contrast = if is_dark(peak_color) {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    };
+    let outline_color = with_alpha(contrast, 0.9 * peak_color.a);
+    for (outline, color) in [(1.0, outline_color), (0.0, peak_color)] {
+        for row in 0..(PEAK_CARET_HEIGHT + outline * 2.0) as usize {
+            let row = row as f32 - outline;
+            let half =
+                (PEAK_CARET_HEIGHT - 1.0 - row).clamp(0.0, PEAK_CARET_HEIGHT - 1.0) + outline;
+            let line = Rectangle::new(
+                Point::new(caret.x - half, caret.y + row),
+                Size::new(half * 2.0 + 1.0, 1.0),
+            );
+            let color = color.scale_alpha(peak.opacity);
+            fill_rect(r, turn.to_screen(bounds, line), color);
+        }
     }
 }
 
@@ -707,10 +757,6 @@ fn draw_peak(
 mod tests {
     use super::*;
     use crate::util::audio::Channel;
-
-    fn peak_content(peak: &PeakLabel) -> [String; 2] {
-        peak.text.each_ref().map(|text| text.content().to_owned())
-    }
 
     #[test]
     fn secondary_trace_renders_without_primary_source() {
@@ -726,17 +772,13 @@ mod tests {
         });
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 50.0));
 
-        let line = state
-            .visual_params(bounds, &iced::Theme::Dark, None)
-            .unwrap();
+        let line = state.visual_params(bounds, &iced::Theme::Dark).unwrap();
         assert!(line.normalized_points.is_empty());
         assert!(line.secondary_points.len() >= 2);
-        assert!(line.peak.is_none());
+        assert!(state.peak.is_none());
 
         state.settings.display_mode = SpectrumDisplayMode::Bar;
-        let bars = state
-            .visual_params(bounds, &iced::Theme::Dark, None)
-            .unwrap();
+        let bars = state.visual_params(bounds, &iced::Theme::Dark).unwrap();
         assert!(bars.normalized_points.len() >= 2);
         assert!(bars.secondary_points.is_empty());
     }
@@ -753,7 +795,7 @@ mod tests {
             ..Default::default()
         };
         let baseline = SpectrumSettings {
-            show_peak_label: true,
+            peak_label: PeakLabelMode::Docked,
             ..Default::default()
         };
         let mut state = SpectrumState {
@@ -765,7 +807,7 @@ mod tests {
         let peak = |s: &SpectrumState| {
             s.peak
                 .as_ref()
-                .map(|p| (peak_content(p), p.marker_pos, p.label_pos))
+                .map(|p| (p.readout.content(), p.marker_pos, p.label_pos))
         };
         let changes: [fn(&mut SpectrumSettings); 8] = [
             |s| s.reverse_frequency = true,
@@ -775,7 +817,7 @@ mod tests {
             |s| s.frequency_scale = FrequencyScale::Erb,
             |s| s.weighting_mode = SpectrumWeightingMode::Raw,
             |s| s.secondary_weighting_mode = SpectrumWeightingMode::Raw,
-            |s| s.show_peak_label = false,
+            |s| s.peak_label = PeakLabelMode::Off,
         ];
         for change in changes {
             let mut settings = baseline;
@@ -805,7 +847,7 @@ mod tests {
         use crate::visuals::registry::{VisualContent, VisualManager};
 
         let mut settings = SpectrumSettings {
-            show_peak_label: true,
+            peak_label: PeakLabelMode::Docked,
             ..Default::default()
         };
         let original_floor = settings.floor_db.get();
@@ -825,7 +867,7 @@ mod tests {
             })
             .unwrap();
         let original = state.borrow().points.clone();
-        let content = peak_content(state.borrow().peak.as_ref().unwrap());
+        let content = state.borrow().peak.as_ref().unwrap().readout.content();
         assert!(original[0].len() > 2 && original[0].iter().any(|point| point[1] > 0.5));
         assert!(original[0].array_windows().all(|[a, b]| a[0] < b[0]));
         for (floor, peak_visible) in [(-60.0, true), (-3.0, false), (-140.0, true), (-120.0, true)]
@@ -859,8 +901,8 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    state.peak.as_ref().map(peak_content),
-                    peak_visible.then_some(content.clone()),
+                    state.peak.as_ref().map(|peak| peak.readout.content()),
+                    peak_visible.then(|| content.clone()),
                 );
             }
         }
@@ -877,7 +919,7 @@ mod tests {
         state.points[0] = Arc::new(vec![[0.0, 0.0], [1.0, 1.0]]);
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 50.0));
         let [dark, light] = [iced::Theme::Dark, iced::Theme::Light]
-            .map(|theme| state.visual_params(bounds, &theme, None).unwrap());
+            .map(|theme| state.visual_params(bounds, &theme).unwrap());
         assert_eq!(dark.geometry.revision, light.geometry.revision);
         assert_ne!(dark.line_color, light.line_color);
         assert_ne!(dark.geometry_fingerprint(), light.geometry_fingerprint());
@@ -972,26 +1014,95 @@ mod tests {
         assert!(!state.grid_labels.is_empty());
     }
 
+    fn peak_text() -> PeakText {
+        ["B5 -2", "987 Hz", "-19.3 dB"].map(String::from)
+    }
+
+    fn with_peak(follows: bool) -> SpectrumState {
+        let mut state = SpectrumState::default();
+        state.points[0] = Arc::new(vec![[0.0, 0.0], [1.0, 1.0]]);
+        state.settings.peak_label = if follows {
+            PeakLabelMode::Follow
+        } else {
+            PeakLabelMode::Docked
+        };
+        state.fade_peak(Some((peak_text(), [0.5, 0.5])), 0.0);
+        state
+    }
+
     #[test]
     fn turned_peak_label_stays_upright_inside_pane() {
-        let peak = PeakLabel {
-            text: ["A4", "440 Hz"]
-                .map(|text| Plain::new(peak_text(text, 0).with_content(text.into()))),
-            label_pos: [0.3, 0.5],
-            marker_pos: [0.3, 0.5],
-            opacity: 1.0,
-        };
-        let bounds = Rectangle::new(Point::new(5.0, 7.0), Size::new(400.0, 300.0));
-        let upright = peak_label_layout(bounds, QuarterTurn::default(), &peak).unwrap();
-        for rotation in [1, 2, -1] {
-            let layout = peak_label_layout(bounds, QuarterTurn::new(rotation), &peak).unwrap();
-            assert_eq!(
-                layout.rect.size(),
-                upright.rect.size(),
-                "rotation={rotation}"
-            );
-            assert!(layout.rect.is_within(&bounds), "rotation={rotation}");
+        let range = (DISPLAY_MIN_HZ, 24_000.0);
+        let bounds = Rectangle::new(Point::new(5.0, 7.0), Size::new(500.0, 300.0));
+        for follows in [false, true] {
+            let mut upright = None;
+            for rotation in [0, 1, 2, -1] {
+                let mut state = with_peak(follows);
+                state.settings.rotation = rotation;
+                state.ensure_x_cache(range.0, range.1, &[0.0, range.1]);
+                state.layout_grid_labels(bounds, range);
+                let pane = state.place_peak(bounds).unwrap().pane;
+                let context = format!("follows={follows}, rotation={rotation}");
+                assert!(pane.is_within(&bounds), "{context}");
+                assert_eq!(
+                    pane.size(),
+                    *upright.get_or_insert(pane.size()),
+                    "{context}"
+                );
+                let turn = state.turn();
+                let mut labels = state.grid_labels.iter();
+                assert!(
+                    follows
+                        || labels.all(|label| {
+                            !pane.intersects(&turn.to_screen(bounds, label.bounds))
+                        }),
+                    "{context}"
+                );
+                let headroom = turn.to_frame(bounds, pane.center()).y;
+                assert!(
+                    follows || headroom < turn.frame(bounds).center_y(),
+                    "{context}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn docked_peak_label_changes_corner_only_to_uncover_its_peak() {
+        let bounds = Rectangle::new(Point::new(5.0, 7.0), Size::new(400.0, 300.0));
+        let range = (DISPLAY_MIN_HZ, 24_000.0);
+        let mut state = with_peak(false);
+        state.ensure_x_cache(range.0, range.1, &[0.0, range.1]);
+        state.layout_grid_labels(bounds, range);
+        let mut dock = |marker_pos| {
+            state.peak.as_mut().unwrap().marker_pos = marker_pos;
+            state.place_peak(bounds).unwrap().pane
+        };
+        let right = dock([0.5, 0.5]).x;
+        let left = dock([0.9, 0.85]).x;
+        assert!(left < right);
+        assert_eq!(dock([0.5, 0.5]).x, left);
+        assert_eq!(dock([0.1, 0.85]).x, right);
+        assert_eq!(dock([0.9, 0.99]).x, left);
+        let tall_middle = dock([0.5, 0.99]);
+        let peak_x = bounds.center_x();
+        assert!(peak_x < tall_middle.x || peak_x > tall_middle.x + tall_middle.width);
+    }
+
+    #[test]
+    fn following_peak_label_stays_clear_of_its_peak() {
+        let bounds = Rectangle::new(Point::new(5.0, 7.0), Size::new(500.0, 300.0));
+        let mut state = with_peak(true);
+        let mut sides = Vec::new();
+        for step in (1..100).chain((1..100).rev()) {
+            state.fade_peak(Some((peak_text(), [step as f32 / 100.0, 0.5])), 10.0);
+            let PeakLayout { pane, caret } = state.place_peak(bounds).unwrap();
+            let ring = Rectangle::new(caret - iced::Vector::new(6.0, 1.0), Size::new(13.0, 7.0));
+            assert!(!pane.intersects(&ring), "step={step}");
+            sides.push(state.peak.as_ref().unwrap().on_left);
+        }
+        sides.dedup();
+        assert_eq!(sides, [false, true, false]);
     }
 
     #[test]

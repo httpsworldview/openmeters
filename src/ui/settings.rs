@@ -31,7 +31,7 @@ fn quarter_turn_label(rotation: i8) -> String {
 fn quarter_turn_slider<'a, M: Clone + 'a>(
     rotation: i8,
     on_change: impl Fn(i8) -> M + 'a,
-) -> iced::widget::Column<'a, M> {
+) -> iced::widget::Row<'a, M> {
     slider!(
         "Rotation",
         f32::from(rotation),

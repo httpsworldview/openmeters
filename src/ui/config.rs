@@ -13,17 +13,17 @@ use crate::ui::theme;
 use crate::ui::widgets::palette_editor::{PaletteChange, PaletteEditor, PaletteEvent};
 use crate::ui::widgets::scroll_glow::{ScrollEvent, ScrollGlow};
 use crate::ui::widgets::{
-    Disclosure, SliderRange, action_button, card, chip, pick, selectable_button, split, toggle,
+    Disclosure, SliderRange, action_button, card, chip, dropdown, field, input, pick,
+    selectable_button, toggle,
 };
 use crate::visuals::registry::VisualManager;
-use iced::alignment::Vertical;
 use iced::widget::text::IntoFragment;
-use iced::widget::{Column, Grid, Text, column, container, pick_list, row, text, text_input};
+use iced::widget::{Grid, Text, column, container, row, text};
 use iced::{Color, Element, Length};
 use std::sync::Arc;
 
 const GRID_COLUMNS: usize = 2;
-const MAX_DEVICE_NAME_LEN: usize = 48;
+const MAX_DEVICE_NAME_LEN: usize = 40;
 const REGISTRY_UNAVAILABLE_MESSAGE: &str = "PipeWire unavailable; reconnecting...";
 
 #[derive(Clone, PartialEq, Eq)]
@@ -181,8 +181,10 @@ impl ConfigPage {
         manager: &VisualManager,
         bar_outputs: Option<&BarOutputs>,
     ) -> Element<'_, ConfigMessage> {
+        let mode = self.settings.borrow().data.capture_mode;
         let content = column![
-            self.render_capture_card(),
+            self.render_capture_card(mode),
+            (mode == CaptureMode::Applications).then(|| self.render_applications_card()),
             self.render_visuals_card(manager),
             self.render_global_card(),
             bar_outputs.map(|outputs| self.render_bar_card(outputs)),
@@ -192,19 +194,15 @@ impl ConfigPage {
         self.scroll.vertical(content, ConfigMessage::Scrolled)
     }
 
-    fn render_capture_card(&self) -> container::Container<'_, ConfigMessage> {
-        let mode = self.settings.borrow().data.capture_mode;
+    fn render_capture_card(&self, mode: CaptureMode) -> Element<'_, ConfigMessage> {
         let content = form!(
             pick("Mode", CaptureMode::ALL, mode, ConfigMessage::CaptureModeChanged);
-            match mode {
-                CaptureMode::Applications => self.render_applications_section(),
-                CaptureMode::Device => self.render_device_section().into(),
-            };
+            (mode == CaptureMode::Device).then(|| self.render_device_section());
         );
         card("Audio Capture", content)
     }
 
-    fn render_applications_section(&self) -> Element<'_, ConfigMessage> {
+    fn render_applications_card(&self) -> Element<'_, ConfigMessage> {
         let applications = self
             .capture_view
             .as_ref()
@@ -220,17 +218,14 @@ impl ConfigPage {
             ("unavailable", REGISTRY_UNAVAILABLE_MESSAGE)
         };
         let summary = || {
-            let disabled_count = applications
+            if applications.is_empty() {
+                return [chip(empty_status)];
+            }
+            let enabled = applications
                 .iter()
-                .filter(|application| disabled.contains(&application.identity))
+                .filter(|application| !disabled.contains(&application.identity))
                 .count();
-            let status = if applications.is_empty() {
-                empty_status.to_owned()
-            } else {
-                format!("{} total", applications.len())
-            };
-            let muted = (disabled_count > 0).then(|| format!("{disabled_count} disabled"));
-            [Some(status), muted].into_iter().flatten().map(chip)
+            [chip(format!("{enabled} of {} enabled", applications.len()))]
         };
         let body = || -> Element<'_, _> {
             if applications.is_empty() {
@@ -249,12 +244,11 @@ impl ConfigPage {
         };
         self.disclosure
             .card("Applications", summary, ConfigMessage::ToggleSection, body)
-            .into()
     }
 
-    fn render_device_section(&self) -> Column<'_, ConfigMessage> {
+    fn render_device_section(&self) -> Element<'_, ConfigMessage> {
         let Some(view) = &self.capture_view else {
-            return column![note(REGISTRY_UNAVAILABLE_MESSAGE)];
+            return note(REGISTRY_UNAVAILABLE_MESSAGE).into();
         };
         let choices = self.device_choices(view);
         let selected_token = self.settings.borrow().data.last_device_name.clone();
@@ -262,20 +256,13 @@ impl ConfigPage {
             .iter()
             .find(|opt| opt.selection == selected_token)
             .cloned();
-        let picker = pick_list(choices, selected, |opt| {
+        let picker = dropdown(choices, selected, |opt| {
             ConfigMessage::CaptureDeviceChanged(opt.selection)
-        })
-        .text_size(theme::BODY_TEXT_SIZE)
-        .width(Length::Fill);
-
-        column![
-            container(picker).width(Length::Fill).clip(true),
-            note("Direct device capture. Per-application taps disabled."),
-        ]
-        .spacing(6)
+        });
+        field("Device", container(picker).clip(true)).into()
     }
 
-    fn render_appearance_card(&self) -> container::Container<'_, ConfigMessage> {
+    fn render_appearance_card(&self) -> Element<'_, ConfigMessage> {
         let active = self.settings.borrow().active_theme().cloned();
         let summary = || {
             let name = active.as_ref().map_or(BUILTIN_THEME, ThemeName::as_str);
@@ -283,21 +270,17 @@ impl ConfigPage {
         };
         let body = || {
             let selected = ThemeChoice(active.clone());
-            let picker = pick_list(self.theme_choices.as_slice(), Some(selected), |choice| {
+            let picker = dropdown(self.theme_choices.as_slice(), Some(selected), |choice| {
                 ConfigMessage::ThemeChanged(choice.0)
-            })
-            .text_size(theme::BODY_TEXT_SIZE)
-            .width(Length::Fill);
+            });
 
             let save = active.clone().map(ConfigMessage::SaveTheme);
-            let save_btn = action_button("Save", save).padding([4, 8]);
+            let save_btn = action_button("Save", save);
 
-            let save_as_input = text_input("New theme name...", &self.save_theme_name)
-                .on_input(ConfigMessage::ThemeNameInput)
-                .size(theme::BODY_TEXT_SIZE)
-                .width(Length::Fill);
+            let save_as_input = input("New theme name...", &self.save_theme_name)
+                .on_input(ConfigMessage::ThemeNameInput);
             let save_as = ThemeName::new(&self.save_theme_name).map(ConfigMessage::SaveTheme);
-            let save_as_btn = action_button("Save as", save_as).padding([4, 8]);
+            let save_as_btn = action_button("Save as", save_as);
 
             form!(
                 row![picker, save_btn].spacing(theme::CONTROL_GAP);
@@ -309,18 +292,16 @@ impl ConfigPage {
             .card("Appearance", summary, ConfigMessage::ToggleSection, body)
     }
 
-    fn render_global_card(&self) -> container::Container<'_, ConfigMessage> {
+    fn render_global_card(&self) -> Element<'_, ConfigMessage> {
         use ConfigMessage::{
             DecorationsToggled as Decorations, VisualFrameRateChanged as FrameRate,
         };
         let data = &self.settings.borrow().data;
-        let frame_rate = data.visual_frame_rate;
-        let frame_rate = pick("Frame rate", VisualFrameRate::ALL, frame_rate, FrameRate);
-        let decorations = toggle("Window decorations", data.decorations, Decorations);
-        card(
-            "Global",
-            split(frame_rate, decorations).align_y(Vertical::Center),
-        )
+        let content = form!(
+            pick("Frame rate", VisualFrameRate::ALL, data.visual_frame_rate, FrameRate);
+            toggle("Window decorations", data.decorations, Decorations);
+        );
+        card("Global", content)
     }
 
     pub(in crate::ui) fn show_background(&mut self) {
@@ -334,7 +315,7 @@ impl ConfigPage {
         self.theme_choices = self.settings.borrow().themes();
     }
 
-    fn render_bar_card(&self, outputs: &BarOutputs) -> container::Container<'_, ConfigMessage> {
+    fn render_bar_card(&self, outputs: &BarOutputs) -> Element<'_, ConfigMessage> {
         use ConfigMessage::{
             BarAlignmentChanged as Alignment, BarHeightChanged, BarModeToggled, BarMonitorChanged,
         };
@@ -362,17 +343,15 @@ impl ConfigPage {
                 format!("{height} px")
             );
             content = content
-                .push(split(monitor, alignment))
+                .push(monitor)
                 .push(status.map(|status| note(status).width(Length::Fill)))
+                .push(alignment)
                 .push(height_slider);
         }
         card("Bar Mode", content)
     }
 
-    fn render_visuals_card(
-        &self,
-        manager: &VisualManager,
-    ) -> container::Container<'_, ConfigMessage> {
+    fn render_visuals_card(&self, manager: &VisualManager) -> Element<'_, ConfigMessage> {
         let summary = || {
             let enabled = manager.slots().filter(|slot| slot.enabled).count();
             let total = manager.slots().count();
@@ -435,12 +414,10 @@ fn note<'a>(content: impl IntoFragment<'a>) -> Text<'a> {
 fn toggle_grid<'a>(
     items: impl Iterator<Item = (String, bool, ConfigMessage)>,
 ) -> Grid<'a, ConfigMessage> {
-    let buttons = items.map(|(name, enabled, message)| {
-        let state = if enabled { "enabled" } else { "disabled" };
-        selectable_button(format!("{name} ({state})"), enabled, message).into()
-    });
+    let buttons =
+        items.map(|(name, enabled, message)| selectable_button(name, enabled, message).into());
     Grid::with_children(buttons)
         .columns(GRID_COLUMNS)
-        .spacing(6)
+        .spacing(theme::CONTROL_GAP)
         .height(Length::Shrink)
 }

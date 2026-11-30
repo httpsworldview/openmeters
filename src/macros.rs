@@ -156,3 +156,76 @@ macro_rules! widget_method {
 }
 
 pub(super) use widget_method;
+
+macro_rules! delegate_widget {
+    ($field:tt, $message:ty) => {
+        fn tag(&self) -> iced::advanced::widget::tree::Tag {
+            self.$field.as_widget().tag()
+        }
+
+        fn state(&self) -> iced::advanced::widget::tree::State {
+            self.$field.as_widget().state()
+        }
+
+        fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+            self.$field.as_widget().children()
+        }
+
+        fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+            self.$field.as_widget().diff(tree);
+        }
+
+        fn size(&self) -> iced::Size<iced::Length> {
+            self.$field.as_widget().size()
+        }
+
+        fn layout(
+            &mut self,
+            tree: &mut iced::advanced::widget::Tree,
+            renderer: &iced::Renderer,
+            limits: &iced::advanced::layout::Limits,
+        ) -> iced::advanced::layout::Node {
+            self.$field.as_widget_mut().layout(tree, renderer, limits)
+        }
+
+        fn operate(
+            &mut self,
+            tree: &mut iced::advanced::widget::Tree,
+            layout: iced::advanced::Layout<'_>,
+            renderer: &iced::Renderer,
+            operation: &mut dyn iced::advanced::widget::Operation,
+        ) {
+            self.$field
+                .as_widget_mut()
+                .operate(tree, layout, renderer, operation);
+        }
+
+        fn mouse_interaction(
+            &self,
+            tree: &iced::advanced::widget::Tree,
+            layout: iced::advanced::Layout<'_>,
+            cursor: iced::advanced::mouse::Cursor,
+            viewport: &iced::Rectangle,
+            renderer: &iced::Renderer,
+        ) -> iced::advanced::mouse::Interaction {
+            self.$field
+                .as_widget()
+                .mouse_interaction(tree, layout, cursor, viewport, renderer)
+        }
+
+        fn overlay<'b>(
+            &'b mut self,
+            tree: &'b mut iced::advanced::widget::Tree,
+            layout: iced::advanced::Layout<'b>,
+            renderer: &iced::Renderer,
+            viewport: &iced::Rectangle,
+            translation: iced::Vector,
+        ) -> Option<iced::advanced::overlay::Element<'b, $message, iced::Theme, iced::Renderer>> {
+            self.$field
+                .as_widget_mut()
+                .overlay(tree, layout, renderer, viewport, translation)
+        }
+    };
+}
+
+pub(super) use delegate_widget;
