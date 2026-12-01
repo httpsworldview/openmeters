@@ -173,7 +173,7 @@ impl SpectrumProcessor {
         debug_assert_eq!(self.a_weighting_db.len(), bins);
 
         let traces = || (0..TRACE_COUNT).filter(|&trace| active[trace]);
-        let mut windows = traces()
+        let windows = traces()
             .map(|trace| {
                 self.queues[trace]
                     .len()
@@ -182,25 +182,23 @@ impl SpectrumProcessor {
             })
             .min()
             .unwrap_or(0);
-        let mut hops = 0;
+        let mut skipped = 0;
         // Without averaging only the newest window shows.
         if self.config.averaging == AveragingMode::None {
-            hops = windows.saturating_sub(1);
-            traces().for_each(|trace| self.queues[trace].advance(hops * hop));
-            windows -= hops;
+            skipped = windows.saturating_sub(1);
+            traces().for_each(|trace| self.queues[trace].advance(skipped * hop));
         }
-        for remaining in (0..windows).rev() {
+        for remaining in (0..windows - skipped).rev() {
             traces().for_each(|trace| {
                 self.process_trace_window(trace, dt_seconds, floor, remaining == 0);
             });
         }
-        hops += windows;
 
-        if hops > 0 {
+        if windows > 0 {
             self.snapshot.floor_db = floor;
-            self.snapshot.elapsed = hops as f32 * dt_seconds;
+            self.snapshot.elapsed = windows as f32 * dt_seconds;
         }
-        hops > 0
+        windows > 0
     }
 
     fn process_trace_window(&mut self, trace: usize, dt_seconds: f32, floor: f32, publish: bool) {

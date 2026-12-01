@@ -227,26 +227,6 @@ fn fading(points: &[(f32, f32)], alpha: f32) -> impl Iterator<Item = (f32, f32, 
         .map(move |(&(l, r), age)| (l, r, alpha * age as f32 / count))
 }
 
-fn projected_line(
-    out: &mut Vec<SdfInstance>,
-    projection: Projection,
-    a: (f32, f32),
-    b: (f32, f32),
-    color: [f32; 4],
-    clip: ClipTransform,
-) {
-    for seg in 0..GRID_SEGMENTS {
-        let t0 = seg as f32 / GRID_SEGMENTS as f32;
-        let t1 = (seg + 1) as f32 / GRID_SEGMENTS as f32;
-        if let Some((p0, p1)) = projection.segment(
-            (lerp(a.0, b.0, t0), lerp(a.1, b.1, t0)),
-            (lerp(a.0, b.0, t1), lerp(a.1, b.1, t1)),
-        ) {
-            out.push(line_instance(p0, p1, color, color, GRID_LINE_WIDTH, clip));
-        }
-    }
-}
-
 impl StereometerParams {
     fn add_grid_vertices(
         &self,
@@ -263,8 +243,17 @@ impl StereometerParams {
             StereometerScale::Linear => &LINEAR_GUIDE_LEVELS,
             StereometerScale::Scaled => &SCALED_GUIDE_LEVELS,
         };
-        let mut add_line = |start, end| {
-            projected_line(vertices, projection, start, end, color, clip);
+        let mut add_line = |a: (f32, f32), b: (f32, f32)| {
+            for seg in 0..GRID_SEGMENTS {
+                let t0 = seg as f32 / GRID_SEGMENTS as f32;
+                let t1 = (seg + 1) as f32 / GRID_SEGMENTS as f32;
+                if let Some((p0, p1)) = projection.segment(
+                    (lerp(a.0, b.0, t0), lerp(a.1, b.1, t0)),
+                    (lerp(a.0, b.0, t1), lerp(a.1, b.1, t1)),
+                ) {
+                    vertices.push(line_instance(p0, p1, color, color, GRID_LINE_WIDTH, clip));
+                }
+            }
         };
         for &radius in levels {
             for (edge, &(x, y)) in GRID_CORNERS.iter().enumerate() {

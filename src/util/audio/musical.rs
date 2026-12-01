@@ -15,15 +15,9 @@ pub struct MusicalNote {
     pub midi_number: i32,
 }
 
-fn freq_to_midi(freq_hz: f32) -> Option<f32> {
-    let freq_hz = crate::util::finite_positive(freq_hz)?;
-    let m = A440_MIDI as f32 + SEMITONES_PER_OCTAVE as f32 * (freq_hz / A440_HZ).log2();
-    m.is_finite().then_some(m)
-}
-
 impl MusicalNote {
     pub fn from_frequency(freq_hz: f32) -> Option<Self> {
-        freq_to_midi(freq_hz).map(|m| Self::from_midi(m.round() as i32))
+        NoteInfo::from_frequency(freq_hz).map(|info| info.note)
     }
 
     pub fn from_midi(midi_number: i32) -> Self {
@@ -60,7 +54,9 @@ pub struct NoteInfo {
 
 impl NoteInfo {
     pub fn from_frequency(freq_hz: f32) -> Option<Self> {
-        freq_to_midi(freq_hz).map(|midi| Self {
+        let freq_hz = crate::util::finite_positive(freq_hz)?;
+        let midi = A440_MIDI as f32 + SEMITONES_PER_OCTAVE as f32 * (freq_hz / A440_HZ).log2();
+        midi.is_finite().then(|| Self {
             note: MusicalNote::from_midi(midi.round() as i32),
             cents: ((midi - midi.round()) * 100.0).round() as i32,
         })

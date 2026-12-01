@@ -289,7 +289,13 @@ impl CaptureState {
     ) -> Self {
         Self {
             tap: TapStream::new(core.clone(), writer, Rc::clone(&dirty)),
-            owned_links: OwnedLinks::new(core, Rc::clone(&dirty)),
+            owned_links: OwnedLinks {
+                core,
+                links: HashMap::new(),
+                desired: BTreeSet::new(),
+                dirty: Rc::clone(&dirty),
+                backoff: Rc::new(Cell::new(Backoff::IDLE)),
+            },
             dirty,
             stream_backoff: Backoff::IDLE,
             reported_truncation: 0,
@@ -398,16 +404,6 @@ struct OwnedLink {
 }
 
 impl OwnedLinks {
-    fn new(core: pw::core::CoreRc, dirty: Rc<Cell<bool>>) -> Self {
-        Self {
-            core,
-            links: HashMap::new(),
-            desired: BTreeSet::new(),
-            dirty,
-            backoff: Rc::new(Cell::new(Backoff::IDLE)),
-        }
-    }
-
     fn clear(&mut self) {
         self.links.clear();
         self.desired.clear();

@@ -113,20 +113,15 @@ pub(super) fn app_event(
             _ => None,
         };
     };
-    let (ctrl, shift, no_modifiers) =
-        (modifiers.control(), modifiers.shift(), modifiers.is_empty());
+    let ctrl = modifiers.control();
+    let plain = modifiers.is_empty() && status != event::Status::Captured;
     let action = match key {
-        Key::Character(ch) if ctrl && shift && ch.eq_ignore_ascii_case("h") => {
+        Key::Character(ch) if ctrl && modifiers.shift() && ch.eq_ignore_ascii_case("h") => {
             Some(Message::ToggleConfig)
         }
         Key::Named(keyboard::key::Named::Space) if ctrl => Some(Message::PopOutOrDock(window_id)),
-        Key::Character(ch) if no_modifiers && status != event::Status::Captured => {
-            if ch.eq_ignore_ascii_case("p") {
-                Some(Message::TogglePause)
-            } else {
-                ch.eq_ignore_ascii_case("q").then_some(Message::Quit)
-            }
-        }
+        Key::Character(ch) if plain && ch.eq_ignore_ascii_case("p") => Some(Message::TogglePause),
+        Key::Character(ch) if plain && ch.eq_ignore_ascii_case("q") => Some(Message::Quit),
         _ => None,
     };
     action.map(|action| Message::Shortcut(physical_key, Instant::now(), Box::new(action)))

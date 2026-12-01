@@ -47,10 +47,8 @@ impl PendingWrite {
     }
 
     fn commit(self) -> io::Result<()> {
-        self.temp
-            .persist(&self.target)
-            .map(|_| ())
-            .map_err(|err| err.error)
+        self.temp.persist(&self.target)?;
+        Ok(())
     }
 }
 
