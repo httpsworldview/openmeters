@@ -203,7 +203,11 @@ mod tests {
     fn theme_palettes_fit_the_visual_palette() {
         const DEFAULTS: [Color; 4] = [Color::BLACK; 4];
         const RAMP: [f32; 4] = [0.0, 0.25, 0.75, 1.0];
-        let palette = Palette::new(&DEFAULTS, &RAMP, &[]);
+        let palette = Palette {
+            defaults: &DEFAULTS,
+            default_positions: &RAMP,
+            labels: &[],
+        };
         let stops = [1, 2, 3, 4, 5].map(|value| Color::from_rgb8(value, value, value));
 
         assert_eq!(PaletteSettings::colors(None, &DEFAULTS), DEFAULTS);

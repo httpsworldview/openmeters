@@ -24,18 +24,6 @@ pub struct Palette {
 }
 
 impl Palette {
-    pub const fn new(
-        defaults: &'static [Color],
-        default_positions: &'static [f32],
-        labels: &'static [&'static str],
-    ) -> Self {
-        Self {
-            defaults,
-            default_positions,
-            labels,
-        }
-    }
-
     pub const fn for_kind(kind: VisualKind) -> Self {
         match kind {
             VisualKind::Spectrogram => spectrogram::PALETTE,
@@ -61,8 +49,11 @@ macro_rules! palette {
                 pub const DEFAULT_POSITIONS: [f32; $positions.len()] = $positions;
                 const _: () = assert!(matches!(DEFAULT_POSITIONS.len(), 2..=SIZE));
             )?
-            pub const PALETTE: super::Palette =
-                super::Palette::new(&COLORS, palette!(@positions $($positions)?), LABELS);
+            pub const PALETTE: super::Palette = super::Palette {
+                defaults: &COLORS,
+                default_positions: palette!(@positions $($positions)?),
+                labels: LABELS,
+            };
         }
     };
 }
