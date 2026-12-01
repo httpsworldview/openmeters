@@ -29,30 +29,24 @@ pub fn window_themes(background: Color) -> [Theme; 3] {
 }
 
 fn theme(background: Color) -> Theme {
-    Theme::custom_with_fn("OpenMeters Monochrome", palette(background), |base| {
-        let mut extended = Extended::generate(base);
-        extended.background.weak = extended.background.neutral;
-        extended
-    })
-}
-
-fn readable_text(background: Color) -> Color {
-    if palette::is_dark(background) {
+    let text = if palette::is_dark(background) {
         TEXT_PRIMARY
     } else {
         TEXT_DARK
-    }
-}
-
-fn palette(background: Color) -> palette::Palette {
-    palette::Palette {
+    };
+    let colors = palette::Palette {
         background,
-        text: readable_text(background),
+        text,
         primary: ACCENT_PRIMARY,
         success: ACCENT_SUCCESS,
         warning: ACCENT_SUCCESS,
         danger: ACCENT_DANGER,
-    }
+    };
+    Theme::custom_with_fn("OpenMeters Monochrome", colors, |base| {
+        let mut extended = Extended::generate(base);
+        extended.background.weak = extended.background.neutral;
+        extended
+    })
 }
 
 const STRUCTURE_LINE: f32 = 0.18;
