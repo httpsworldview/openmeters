@@ -19,6 +19,7 @@ pub(super) const RAMP_SIZE: usize = DEFAULT_POSITIONS.len();
 const MIN_BAR_COUNT: usize = 4;
 const LINE_THICKNESS: f32 = 1.0;
 const SECONDARY_LINE_THICKNESS: f32 = 0.75;
+const FLOOR_DROP: f32 = LINE_THICKNESS * 0.5 + 1.0;
 
 #[derive(Debug, Clone)]
 pub struct SpectrumParams {
@@ -75,7 +76,7 @@ impl SpectrumParams {
             points2,
             ..
         } = scratch;
-        let baseline = bounds.y + bounds.height;
+        let baseline = normalized_to_cartesian(bounds, [0.0, 0.0]).1;
         let project = |out: &mut Vec<(f32, f32)>, normalized: &[[f32; 2]]| {
             out.extend(
                 normalized
@@ -87,7 +88,8 @@ impl SpectrumParams {
         project(points, &self.normalized_points);
         project(points2, &self.secondary_points);
 
-        let ramp = |point: (f32, f32)| self.ramp_color((baseline - point.1) / bounds.height);
+        let ramp =
+            |point: (f32, f32)| self.ramp_color((baseline - point.1) / (baseline - bounds.y));
         let mut c0 = points.first().copied().map_or([0.0; 4], ramp);
         for &[p0, p1] in points.array_windows() {
             let c1 = ramp(p1);
@@ -125,8 +127,8 @@ impl SpectrumParams {
             .clamp(MIN_BAR_COUNT, pixel_budget.max(MIN_BAR_COUNT));
         let unit = bounds.width / bar_count as f32;
         let (bar_w, offset) = (unit * (1.0 - self.bar_gap), unit * self.bar_gap * 0.5);
-        let baseline = bounds.y + bounds.height;
         let y_at = |amp: f32| normalized_to_cartesian(bounds, [0.0, amp]).1;
+        let baseline = y_at(0.0);
         let secondary = (self.secondary_points.len() >= MIN_TRACE_POINTS)
             .then_some(self.secondary_points.as_ref());
 
@@ -171,7 +173,7 @@ impl SpectrumParams {
 }
 
 pub(super) fn normalized_to_cartesian(b: Rectangle, [x, y]: [f32; 2]) -> (f32, f32) {
-    (b.x + b.width * x, b.y + b.height * (1.0 - y))
+    (b.x + b.width * x, b.y + (b.height + FLOOR_DROP) * (1.0 - y))
 }
 
 fn sample_max(pts: &[[f32; 2]], t0: f32, t1: f32) -> f32 {
