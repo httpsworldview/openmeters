@@ -3,15 +3,15 @@
 
 use super::{
     DB_FLOOR_RANGE, FFT_OPTIONS, HOP_DIVISORS, get_closest_hop_divisor, quarter_turn_slider, set,
-    settings_messages, settings_pane, settings_view, update_fft_size, update_hop_divisor,
+    settings_messages, settings_pane, settings_view, tilt_slider, update_fft_size,
+    update_hop_divisor,
 };
 use crate::persistence::settings::SpectrogramSettings;
-use crate::ui::widgets::{SliderRange, chip, pick, toggle};
+use crate::ui::widgets::{chip, pick, toggle};
 use crate::util::audio::{Channel, FrequencyScale, WindowKind};
 use crate::visuals::options::PianoRollOverlay;
 
 const ZERO_PAD_OPTIONS: [usize; 6] = [1, 2, 4, 8, 16, 32];
-const TILT_RANGE: SliderRange = SliderRange::new(-6.0, 6.0, 0.5);
 
 settings_pane!(SpectrogramSettings);
 
@@ -32,8 +32,6 @@ settings_messages!(pane, settings, value {
 settings_view! {
     pane as settings {
         let hop_divisor = get_closest_hop_divisor(settings.fft_size.get(), settings.hop_size.get());
-        let tilt_db = settings.tilt_db.get();
-        let tilt = if tilt_db == 0.0 { "Off".to_string() } else { format!("{tilt_db:+.1} dB/oct") };
     }
     "Display" => form!(
         pick("Source", Channel::ALL, settings.source, Source);
@@ -43,7 +41,7 @@ settings_view! {
             settings.piano_roll_overlay, PianoRoll
         );
         slider!("Floor", settings.floor_db.get(), DB_FLOOR_RANGE, FloorDb, "{:.0} dB");
-        slider!("Spectral tilt", tilt_db, TILT_RANGE, TiltDb, tilt);
+        tilt_slider(settings.tilt_db.get(), TiltDb);
         quarter_turn_slider(settings.rotation, Rotation);
     );
     "Analysis" [[

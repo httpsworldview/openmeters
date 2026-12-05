@@ -272,7 +272,7 @@ impl WaveformSettings {
 
 visual_settings!(SpectrumSettings from SpectrumConfig {
     fft_size: FftSize, hop_size: NonZeroUsize, window: WindowKind, averaging: AveragingMode,
-    source: Channel, secondary_source: Channel, floor_db: NegativeDb,
+    source: Channel, secondary_source: Channel, floor_db: NegativeDb, tilt_db: Finite,
 } extra {
     frequency_scale: FrequencyScale = FrequencyScale::Logarithmic,
     reverse_frequency: bool = false, rotation: i8 = 0, show_grid: bool = true,

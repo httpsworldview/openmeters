@@ -23,6 +23,7 @@ const FFT_OPTIONS: [usize; 5] = [1024, 2048, 4096, 8192, 16384];
 const HOP_DIVISORS: [usize; 7] = [4, 6, 8, 16, 32, 64, 128];
 const QUARTER_TURNS: SliderRange = SliderRange::new(-1.0, 2.0, 1.0);
 const DB_FLOOR_RANGE: SliderRange = SliderRange::new(DB_FLOOR, NegativeDb::MAX, 1.0);
+const TILT_RANGE: SliderRange = SliderRange::new(-6.0, 6.0, 0.5);
 
 fn quarter_turn_label(rotation: i8) -> String {
     format!("{}\u{00b0}", i32::from(rotation) * 90)
@@ -39,6 +40,18 @@ fn quarter_turn_slider<'a, M: Clone + 'a>(
         move |value| on_change(value.round() as i8),
         quarter_turn_label(rotation)
     )
+}
+
+fn tilt_slider<'a, M: Clone + 'a>(
+    tilt_db: f32,
+    on_change: impl Fn(f32) -> M + 'a,
+) -> iced::widget::Row<'a, M> {
+    let label = if tilt_db == 0.0 {
+        "Off".to_string()
+    } else {
+        format!("{tilt_db:+.1} dB/oct")
+    };
+    slider!("Spectral tilt", tilt_db, TILT_RANGE, on_change, label)
 }
 
 fn fmt_ms(seconds: f32, decimals: usize) -> String {

@@ -19,6 +19,7 @@ pub const DEFAULT_SPECTRUM_TIME_CONSTANT: Seconds = Seconds::must(0.03);
 pub const DEFAULT_SPECTRUM_PEAK_DECAY: Finite = Finite::must(12.0);
 const TRACE_COUNT: usize = 2;
 const WEIGHTING_COUNT: usize = 2;
+const TILT_PIVOT_HZ: f32 = 1_000.0;
 
 pub type SpectrumTraceSnapshot = [Vec<f32>; WEIGHTING_COUNT];
 
@@ -42,6 +43,8 @@ crate::macros::default_struct! {
         pub source: Channel = Channel::Mid,
         pub secondary_source: Channel = Channel::Side,
         pub floor_db: NegativeDb = NegativeDb::must(DEFAULT_SPECTRUM_DB_FLOOR),
+        // dB per octave, applied when the traces are shown.
+        pub tilt_db: Finite = Finite::must(0.0),
     }
 }
 
@@ -134,23 +137,34 @@ impl SpectrumProcessor {
         self.reset_audio();
     }
 
+    // Tilt lifts levels from below the floor into view, so capture reaches that far under it.
+    fn capture_floor(&self) -> f32 {
+        let bins = &self.snapshot.frequency_bins;
+        let tilt = self.config.tilt_db.get();
+        let lift = [bins[1], bins[bins.len() - 1]]
+            .map(|frequency| tilt * tilt_octaves(bins, frequency))
+            .into_iter()
+            .fold(0.0, f32::max);
+        (self.config.floor_db.get() - lift).max(f32::MIN)
+    }
+
     fn reset_level_buffers(&mut self) {
         let bins = self.config.fft_size.get() / 2 + 1;
-        let floor = self.config.floor_db.get();
+        let floor = self.capture_floor();
         self.snapshot.floor_db = floor;
         for db in self.snapshot.traces.iter_mut().flatten() {
             db.clear();
             db.resize(bins, floor);
         }
-        self.reset_smoothing();
+        self.levels = Default::default();
+        self.update_state_floor();
     }
 
-    fn reset_smoothing(&mut self) {
-        let state_floor = smoothing_state_floor(&self.a_weighting_db, self.config.floor_db.get());
-        self.levels = std::array::from_fn(|_| SpectrumLevelBuffers {
-            state_floor,
-            ..Default::default()
-        });
+    fn update_state_floor(&mut self) {
+        let state_floor = smoothing_state_floor(&self.a_weighting_db, self.capture_floor());
+        for levels in &mut self.levels {
+            levels.state_floor = state_floor;
+        }
     }
 
     fn sources(&self) -> [Channel; TRACE_COUNT] {
@@ -167,7 +181,7 @@ impl SpectrumProcessor {
         let fft_size = self.config.fft_size.get();
         let hop = self.config.hop_size.get();
         let bins = fft_size / 2 + 1;
-        let floor = self.config.floor_db.get();
+        let floor = self.capture_floor();
         let dt_seconds = hop as f32 / self.config.sample_rate.hz();
         let active = self.active_traces();
         debug_assert_eq!(self.a_weighting_db.len(), bins);
@@ -255,8 +269,8 @@ impl SpectrumProcessor {
             != std::mem::discriminant(&config.averaging)
         {
             self.reset_level_buffers();
-        } else if old.floor_db != config.floor_db {
-            self.reset_smoothing();
+        } else if old.floor_db != config.floor_db || old.tilt_db != config.tilt_db {
+            self.update_state_floor();
         }
     }
 }
@@ -331,6 +345,12 @@ impl SpectrumLevelBuffers {
     }
 }
 
+// Octaves above the tilt's pivot. Frequencies outside the resolved non-DC bins tilt as the
+// nearest of them does.
+pub(super) fn tilt_octaves(bins: &[f32], frequency: f32) -> f32 {
+    (frequency.clamp(bins[1], bins[bins.len() - 1]) / TILT_PIVOT_HZ).log2()
+}
+
 pub(super) fn a_weight(freq_hz: f32) -> f32 {
     const C1: f64 = 20.598_997 * 20.598_997;
     const C2: f64 = 107.652_65 * 107.652_65;
@@ -371,22 +391,31 @@ mod tests {
                 config.hop_size = config
                     .hop_size
                     .saturating_mul(NonZeroUsize::new(2).unwrap());
+                config.tilt_db = Finite::must(-1.0);
             } else {
                 config.floor_db = NegativeDb::must(config.floor_db.get().next_down());
+                config.tilt_db = Finite::must(1.0);
             }
             processor.update_config(config);
+            let tilt = config.tilt_db.get();
+            let sample_rate = config.sample_rate.hz();
+            let lifted_hz = if tilt > 0.0 {
+                sample_rate / 2.0
+            } else {
+                sample_rate / config.fft_size.get() as f32
+            };
+            let floor = config.floor_db.get() - tilt * (lifted_hz / 1_000.0).log2();
             assert_eq!(processor.queues[0].len(), if resize { 0 } else { 2 });
             let bins = config.fft_size.get() / 2 + 1;
             if resize {
-                assert_eq!(processor.snapshot.floor_db, config.floor_db.get());
+                assert_eq!(processor.snapshot.floor_db, floor);
                 assert!(
                     processor
                         .snapshot
                         .traces
                         .iter()
                         .flatten()
-                        .all(|trace| trace.len() == bins
-                            && trace.iter().all(|&db| db == config.floor_db.get()))
+                        .all(|trace| trace.len() == bins && trace.iter().all(|&db| db == floor))
                 );
             } else {
                 assert_eq!(processor.snapshot.floor_db, previous.floor_db);
@@ -395,7 +424,7 @@ mod tests {
             }
             assert_eq!(
                 processor.levels[0].state_floor,
-                smoothing_state_floor(&processor.a_weighting_db, config.floor_db.get()),
+                smoothing_state_floor(&processor.a_weighting_db, floor),
             );
             assert!(
                 processor
@@ -411,7 +440,7 @@ mod tests {
                 ))
                 .unwrap();
             assert_eq!(snapshot.frequency_bins.len(), bins);
-            assert_eq!(snapshot.floor_db, config.floor_db.get());
+            assert_eq!(snapshot.floor_db, floor);
             assert!(
                 snapshot
                     .traces
@@ -468,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn averaging_follows_each_audio_hop_and_resets_on_mode_changes() {
+    fn averaging_follows_each_audio_hop_and_resets_only_on_mode_changes() {
         use AveragingMode::*;
         let exponential = |retention_per_second: f32| Exponential {
             time_constant: Seconds::must(-1.0 / retention_per_second.ln()),
@@ -508,6 +537,11 @@ mod tests {
             for hops in [1, 4] {
                 processor.reset_audio();
                 for (chunk, expected) in samples.chunks(hops * 8).zip(powers.chunks(hops)) {
+                    // Positive tilt keeps the floor of bins below the pivot.
+                    processor.update_config(SpectrumConfig {
+                        tilt_db: Finite::must(processor.config().tilt_db.get() + 1.0),
+                        ..processor.config()
+                    });
                     let snapshot = processor
                         .process_block(&AudioBlock::fallback(chunk, 1, rate))
                         .unwrap();

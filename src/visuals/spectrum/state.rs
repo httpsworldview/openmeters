@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use super::processor::{SpectrumSnapshot, SpectrumTraceSnapshot, a_weight, trace_slots};
+use super::processor::{
+    SpectrumSnapshot, SpectrumTraceSnapshot, a_weight, tilt_octaves, trace_slots,
+};
 use super::render::{MIN_TRACE_POINTS, RAMP_SIZE, SpectrumParams, normalized_to_cartesian};
 use crate::persistence::settings::SpectrumSettings;
 use crate::util::audio::musical::NoteInfo;
@@ -79,6 +81,7 @@ crate::macros::default_struct! {
         effective_range: Option<(f32, f32)> = None,
         x_cache_key: (usize, u32, FrequencyScale, bool) = (0, 0, FrequencyScale::default(), false),
         x_cache: Vec<f32> = Vec::new(),
+        bin_octaves: Vec<f32> = Vec::new(),
         grid_ticks: Vec<GridTick> = Vec::new(),
         grid_labels: Vec<GridLabelLayout> = Vec::new(),
         grid_layout_key: Option<GridLayoutKey> = None,
@@ -147,11 +150,11 @@ impl SpectrumState {
             build_single_points_into(
                 points,
                 settings,
-                min_f,
-                max_f,
+                (min_f, max_f),
                 snap,
                 trace_db(&snap.traces[trace], weighting),
                 &self.x_cache,
+                &self.bin_octaves,
             );
         }
         let peak = slots[0]
@@ -183,6 +186,9 @@ impl SpectrumState {
                 .chain([max_f])
                 .map(view_x(settings, range)),
         );
+        self.bin_octaves.clear();
+        self.bin_octaves
+            .extend(bins.iter().map(|&bin| tilt_octaves(bins, bin)));
         self.grid_ticks.clear();
         let exponents = MIN_GRID_HZ.log10().floor() as i32..=max_f.log10().ceil() as i32;
         self.grid_ticks.extend(
@@ -291,7 +297,9 @@ impl SpectrumState {
             SpectrumWeightingMode::Raw => (m, "dBFS"),
         };
         let x = view_x(&self.settings, (min_f, max_f))(f);
-        let y = level(m, self.settings.floor_db.get());
+        // peak and level are measured un-tilted on purpose.
+        let tilt = self.settings.tilt_db.get() * tilt_octaves(bins, f);
+        let y = level(m + tilt, self.settings.floor_db.get());
         if y < MIN_NORMALIZED_LEVEL {
             return None;
         }
@@ -502,31 +510,38 @@ fn trace_db(trace: &SpectrumTraceSnapshot, mode: SpectrumWeightingMode) -> &[f32
 fn build_single_points_into(
     out: &mut Vec<[f32; 2]>,
     settings: &SpectrumSettings,
-    min_f: f32,
-    max_f: f32,
+    range: (f32, f32),
     snap: &SpectrumSnapshot,
     db: &[f32],
     x_cache: &[f32],
+    bin_octaves: &[f32],
 ) {
     let bins = &snap.frequency_bins;
     let floor = settings.floor_db.get();
-    let mut push = |x, m: f32| {
+    let tilt = settings.tilt_db.get();
+    // Levels at the captured floor are unknown, so tilt leaves them at rest.
+    let mut push = |x, m: f32, octaves: f32| {
         let y = if m <= snap.floor_db {
             0.0
         } else {
-            level(m, floor)
+            level(m + tilt * octaves, floor)
         };
         if y.is_finite() {
             out.push([x, y]);
         }
     };
 
-    let interior = interior_bins(bins, (min_f, max_f));
-    push(x_cache[0], value_at(bins, db, min_f));
-    for (&x, &m) in x_cache[1..x_cache.len() - 1].iter().zip(&db[interior]) {
-        push(x, m);
+    let interior = interior_bins(bins, range);
+    let end = |frequency| (value_at(bins, db, frequency), tilt_octaves(bins, frequency));
+    let (m, octaves) = end(range.0);
+    push(x_cache[0], m, octaves);
+    let inner = x_cache[1..x_cache.len() - 1].iter();
+    let levels = db[interior.clone()].iter().zip(&bin_octaves[interior]);
+    for (&x, (&m, &octaves)) in inner.zip(levels) {
+        push(x, m, octaves);
     }
-    push(x_cache[x_cache.len() - 1], value_at(bins, db, max_f));
+    let (m, octaves) = end(range.1);
+    push(x_cache[x_cache.len() - 1], m, octaves);
     if settings.reverse_frequency {
         out.reverse();
     }
@@ -756,7 +771,13 @@ fn draw_peak(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::audio::Channel;
+    use crate::domain::visuals::VisualKind;
+    use crate::dsp::{AudioFormat, SampleRate};
+    use crate::persistence::settings::VisualConfig;
+    use crate::util::Finite;
+    use crate::util::audio::{Channel, NegativeDb, sine_wave};
+    use crate::visuals::registry::{VisualContent, VisualManager};
+    use std::rc::Rc;
 
     #[test]
     fn secondary_trace_renders_without_primary_source() {
@@ -809,7 +830,7 @@ mod tests {
                 .as_ref()
                 .map(|p| (p.readout.content(), p.marker_pos, p.label_pos))
         };
-        let changes: [fn(&mut SpectrumSettings); 8] = [
+        let changes: [fn(&mut SpectrumSettings); 9] = [
             |s| s.reverse_frequency = true,
             |s| s.rotation = 1,
             |s| s.rotation = -1,
@@ -818,6 +839,7 @@ mod tests {
             |s| s.weighting_mode = SpectrumWeightingMode::Raw,
             |s| s.secondary_weighting_mode = SpectrumWeightingMode::Raw,
             |s| s.peak_label = PeakLabelMode::Off,
+            |s| s.tilt_db = Finite::must(4.5),
         ];
         for change in changes {
             let mut settings = baseline;
@@ -840,12 +862,6 @@ mod tests {
 
     #[test]
     fn view_changes_reach_cached_spectrum_without_new_audio() {
-        use crate::domain::visuals::VisualKind;
-        use crate::dsp::AudioFormat;
-        use crate::persistence::settings::VisualConfig;
-        use crate::util::audio::NegativeDb;
-        use crate::visuals::registry::{VisualContent, VisualManager};
-
         let mut settings = SpectrumSettings {
             peak_label: PeakLabelMode::Docked,
             ..Default::default()
@@ -854,39 +870,59 @@ mod tests {
         let mut manager = VisualManager::default();
         manager.apply_config(VisualConfig::Spectrum(settings));
         manager.set_enabled(VisualKind::Spectrum, true);
-        let format = AudioFormat::fallback(1, crate::dsp::SampleRate::DEFAULT);
-        manager.ingest_samples(
-            &crate::util::audio::sine_wave(1_000.0, 48_000.0, settings.fft_size.get(), 0.5),
-            format,
-        );
+        let fft_size = settings.fft_size.get();
+        let format = AudioFormat::fallback(1, SampleRate::DEFAULT);
+        // Tilt draws the quieter 8 kHz tone above the 1 kHz one, but the label stays on the louder.
+        let tone = |frequency, amplitude| sine_wave(frequency, 48_000.0, fft_size, amplitude);
+        let samples: Vec<f32> = tone(1_000.0, 0.5)
+            .into_iter()
+            .zip(tone(8_000.0, 0.125))
+            .map(|(a, b)| a + b)
+            .collect();
+        manager.ingest_samples(&samples, format);
         let state = manager
             .slots()
             .find_map(|slot| match &slot.content {
-                VisualContent::Spectrum(state) => Some(std::rc::Rc::clone(state)),
+                VisualContent::Spectrum(state) => Some(Rc::clone(state)),
                 _ => None,
             })
             .unwrap();
         let original = state.borrow().points.clone();
+        let bin_hz = SampleRate::DEFAULT.hz() / fft_size as f32;
+        let bins: Vec<f32> = (0..=fft_size / 2).map(|bin| bin as f32 * bin_hz).collect();
+        let range = state.borrow().effective_range.unwrap();
+        let octaves: Vec<f32> = std::iter::once(range.0)
+            .chain(bins[interior_bins(&bins, range)].iter().copied())
+            .chain([range.1])
+            .map(|frequency| tilt_octaves(&bins, frequency))
+            .collect();
         let content = state.borrow().peak.as_ref().unwrap().readout.content();
         assert!(original[0].len() > 2 && original[0].iter().any(|point| point[1] > 0.5));
         assert!(original[0].array_windows().all(|[a, b]| a[0] < b[0]));
         for (floor, peak_visible) in [(-60.0, true), (-3.0, false), (-140.0, true), (-120.0, true)]
         {
-            for (reverse, rotation) in [(false, 0), (true, 1), (false, 2), (true, -1)] {
+            for (reverse, rotation, tilt) in [
+                (false, 0, 0.0),
+                (true, 1, 6.0),
+                (false, 2, -6.0),
+                (true, -1, 0.0),
+            ] {
                 settings.floor_db = NegativeDb::must(floor);
                 settings.reverse_frequency = reverse;
                 settings.rotation = rotation;
+                settings.tilt_db = Finite::must(tilt);
                 manager.apply_config(VisualConfig::Spectrum(settings));
                 let state = state.borrow();
                 for (before, after) in original.iter().zip(&state.points) {
                     let mut expected: Vec<_> = before
                         .iter()
-                        .map(|&[x, y]| {
+                        .zip(&octaves)
+                        .map(|(&[x, y], octaves)| {
                             let db = original_floor + y * -original_floor;
                             let y = if y == 0.0 {
                                 0.0
                             } else {
-                                ((db - floor) / -floor).clamp(0.0, 1.0)
+                                ((db + tilt * octaves - floor) / -floor).clamp(0.0, 1.0)
                             };
                             [if reverse { 1.0 - x } else { x }, y]
                         })
@@ -897,7 +933,10 @@ mod tests {
                     assert_eq!(after.len(), expected.len());
                     for (actual, expected) in after.iter().zip(expected) {
                         assert_eq!(actual[0], expected[0]);
-                        assert!((actual[1] - expected[1]).abs() < 1.0e-6, "floor={floor}");
+                        assert!(
+                            (actual[1] - expected[1]).abs() < 1.0e-6,
+                            "floor={floor} tilt={tilt}"
+                        );
                     }
                 }
                 assert_eq!(
@@ -1111,8 +1150,7 @@ mod tests {
         build_single_points_into(
             &mut points,
             &SpectrumSettings::default(),
-            20.0,
-            40.0,
+            (20.0, 40.0),
             &SpectrumSnapshot {
                 floor_db: -120.0,
                 frequency_bins: vec![0.0, 20.0, 30.0, 40.0],
@@ -1120,6 +1158,7 @@ mod tests {
             },
             &[0.0, f32::NAN, -10.0, f32::INFINITY],
             &[0.0, 0.5, 1.0],
+            &[0.0; 4],
         );
 
         assert_eq!(points.len(), 2);

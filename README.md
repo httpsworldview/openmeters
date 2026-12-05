@@ -62,6 +62,7 @@ open an issue or pull request.
   - Selectable primary and secondary source: left, right, mid, side,
     or none.
   - Raw or IEC 61672-1 A-weighted display.
+  - Adjustable spectral tilt in dB per octave.
   - Peak label with frequency, note, and level.
   - No averaging, exponential averaging, or peak hold.
   - ERB, logarithmic, and linear frequency scales.

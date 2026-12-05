@@ -3,8 +3,8 @@
 
 use super::{
     DB_FLOOR_RANGE, FFT_OPTIONS, HOP_DIVISORS, fmt_ms, get_closest_hop_divisor, quarter_turn_label,
-    quarter_turn_slider, set, settings_messages, settings_pane, settings_view, update_fft_size,
-    update_hop_divisor,
+    quarter_turn_slider, set, settings_messages, settings_pane, settings_view, tilt_slider,
+    update_fft_size, update_hop_divisor,
 };
 use crate::persistence::settings::SpectrumSettings;
 use crate::ui::widgets::{SliderRange, chip, pick, toggle};
@@ -89,6 +89,7 @@ settings_messages!(pane, settings, value {
     ShowGrid(bool) => set(&mut settings.show_grid, value);
     PeakLabel(PeakLabelMode) => set(&mut settings.peak_label, value);
     FloorDb(f32) => settings.floor_db.set(value);
+    TiltDb(f32) => settings.tilt_db.set(value);
     BarCount(usize) => set(&mut settings.bar_count, value);
     BarGap(f32) => settings.bar_gap.set(value);
 });
@@ -130,6 +131,7 @@ settings_view! {
         pick("Averaging", AvgMode::ALL, avg_mode, Averaging);
         averaging;
         slider!("Noise floor", settings.floor_db.get(), DB_FLOOR_RANGE, FloorDb, "{:.0} dB");
+        tilt_slider(settings.tilt_db.get(), TiltDb);
     );
     "Analysis" [[
         chip(format!("FFT {}", settings.fft_size.get())),
