@@ -2,23 +2,29 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::processor::{
-    SpectrumSnapshot, SpectrumTraceSnapshot, a_weight, tilt_octaves, trace_slots,
+    SpectrumSnapshot, SpectrumTraceSnapshot, a_weight, tilt_octaves, tilt_span, trace_slots,
 };
-use super::render::{MIN_TRACE_POINTS, RAMP_SIZE, SpectrumParams, normalized_to_cartesian};
+use super::render::{
+    MIN_TRACE_POINTS, RAMP_SIZE, SpectrumParams, cartesian_to_normalized, normalized_to_cartesian,
+};
 use crate::persistence::settings::SpectrumSettings;
-use crate::util::audio::musical::NoteInfo;
-use crate::util::audio::{DISPLAY_MIN_HZ, FrequencyScale, WindowKind, fmt_freq, smoothing_weight};
+use crate::util::audio::{
+    Channel, DISPLAY_MIN_HZ, FrequencyScale, WindowKind, fmt_freq, smoothing_weight,
+};
 use crate::util::color::{color_to_rgba, with_alpha};
 use crate::util::lerp;
 use crate::visuals::options::{PeakLabelMode, SpectrumDisplayMode, SpectrumWeightingMode};
 use crate::visuals::palettes::{self, spectrum::SIZE as PALETTE_SIZE};
 use crate::visuals::render::common::{QuarterTurn, fill_rect, text as raw_text};
-use crate::visuals::render::readout::Readout;
-use iced::advanced::Renderer as _;
+use crate::visuals::render::readout::{self, Inspect, Readout};
 use iced::advanced::graphics::text::Paragraph;
 use iced::advanced::text::{Paragraph as _, Renderer as _};
+use iced::advanced::widget::Tree;
+use iced::advanced::{Layout, Renderer as _, Widget, mouse};
 use iced::theme::palette::is_dark;
-use iced::{Color, Point, Rectangle, Size};
+use iced::{Color, Element, Length, Point, Rectangle, Size};
+use iced_wgpu::primitive::Renderer as _;
+use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
@@ -47,8 +53,7 @@ struct PeakLabel {
     stacked: bool,
 }
 
-type PeakText = [String; 3];
-type PeakUpdate = (PeakText, [f32; 2]);
+type PeakUpdate = (readout::Lines, [f32; 2]);
 type GridTick = (f32, bool, Option<Paragraph>);
 #[derive(Clone, Copy)]
 struct GridLabelLayout {
@@ -78,10 +83,13 @@ crate::macros::default_struct! {
         spare_points: [SharedPoints; 2] = std::array::repeat(Arc::clone(&EMPTY_POINTS)),
         geometry: crate::visuals::GeometryKey = crate::visuals::GeometryKey::new(),
         peak: Option<PeakLabel> = None,
+        tooltip: Readout = Readout::default(),
+        pub(in crate::visuals) inspected: bool = false,
         effective_range: Option<(f32, f32)> = None,
         x_cache_key: (usize, u32, FrequencyScale, bool) = (0, 0, FrequencyScale::default(), false),
         x_cache: Vec<f32> = Vec::new(),
         bin_octaves: Vec<f32> = Vec::new(),
+        tilt_span: [f32; 2] = [0.0; 2],
         grid_ticks: Vec<GridTick> = Vec::new(),
         grid_labels: Vec<GridLabelLayout> = Vec::new(),
         grid_layout_key: Option<GridLayoutKey> = None,
@@ -103,6 +111,10 @@ impl SpectrumState {
 
     fn turn(&self) -> QuarterTurn {
         QuarterTurn::new(self.settings.rotation)
+    }
+
+    fn tilt_at(&self, frequency: f32) -> f32 {
+        self.settings.tilt_db.get() * tilt_octaves(self.tilt_span, frequency)
     }
 
     pub fn reset_audio(&mut self) {
@@ -186,9 +198,10 @@ impl SpectrumState {
                 .chain([max_f])
                 .map(view_x(settings, range)),
         );
+        self.tilt_span = tilt_span(bins);
         self.bin_octaves.clear();
         self.bin_octaves
-            .extend(bins.iter().map(|&bin| tilt_octaves(bins, bin)));
+            .extend(bins.iter().map(|&bin| tilt_octaves(self.tilt_span, bin)));
         self.grid_ticks.clear();
         let exponents = MIN_GRID_HZ.log10().floor() as i32..=max_f.log10().ceil() as i32;
         self.grid_ticks.extend(
@@ -284,28 +297,48 @@ impl SpectrumState {
     ) -> Option<PeakUpdate> {
         const MIN_NORMALIZED_LEVEL: f32 = 0.08;
         let bins = &snap.frequency_bins;
-        let db = trace_db(trace, self.settings.weighting_mode);
+        let weighting = self.settings.weighting_mode;
+        let db = trace_db(trace, weighting);
         let (bin, range) = peak_bin(bins, db, min_f, max_f)?;
         if db[bin] <= snap.floor_db {
             return None;
         }
         // Weighting would skew the window's shape, so interpolate the raw trace and weight after.
         let raw = trace_db(trace, SpectrumWeightingMode::Raw);
-        let (f, m) = interpolated_peak(bins, raw, bin, range, self.settings.window);
-        let (m, unit) = match self.settings.weighting_mode {
-            SpectrumWeightingMode::AWeighted => (m + a_weight(f), "dBFS(A)"),
-            SpectrumWeightingMode::Raw => (m, "dBFS"),
-        };
+        let (f, mut m) = interpolated_peak(bins, raw, bin, range, self.settings.window);
+        if weighting == SpectrumWeightingMode::AWeighted {
+            m += a_weight(f);
+        }
         let x = view_x(&self.settings, (min_f, max_f))(f);
         // peak and level are measured un-tilted on purpose.
-        let tilt = self.settings.tilt_db.get() * tilt_octaves(bins, f);
-        let y = level(m + tilt, self.settings.floor_db.get());
+        let y = level(m + self.tilt_at(f), self.settings.floor_db.get());
         if y < MIN_NORMALIZED_LEVEL {
             return None;
         }
-        let note = NoteInfo::from_frequency(f)?.fmt_note_cents();
-        let level = format!("{m:>5.1} {unit}");
-        Some(([note, fmt_freq(f, " "), level], [x, y]))
+        Some((level_lines(f, m, weighting)?, [x, y]))
+    }
+
+    // The frequency and un-tilted level drawn at `cursor`.
+    fn point_at(&self, cursor: Point, bounds: Rectangle) -> Option<(f32, f32)> {
+        let (min_f, max_f) = self.effective_range?;
+        let (settings, turn) = (&self.settings, self.turn());
+        let [x, y] = cartesian_to_normalized(turn.frame(bounds), turn.to_frame(bounds, cursor));
+        let x = orient(settings, x);
+        let frequency = settings.frequency_scale.freq_at(min_f, max_f, x);
+        let db = lerp(settings.floor_db.get(), MAX_DB, y) - self.tilt_at(frequency);
+        Some((frequency, db))
+    }
+
+    fn inspection_lines(&self, cursor: Point, bounds: Rectangle) -> Option<readout::Lines> {
+        let (frequency, db) = self.point_at(cursor, bounds)?;
+        let settings = &self.settings;
+        // In the unit the peak label uses, or the secondary trace's when it is the only one.
+        let weighting = if settings.source != Channel::None {
+            settings.weighting_mode
+        } else {
+            settings.secondary_weighting_mode
+        };
+        level_lines(frequency, db, weighting)
     }
 
     fn fade_peak(&mut self, incoming: Option<PeakUpdate>, elapsed: f32) {
@@ -410,30 +443,73 @@ impl SpectrumState {
     }
 }
 
-crate::visuals::visualization_widget!(Spectrum, SpectrumState, |this, r, th, b| {
-    let mut state = this.state.borrow_mut();
-    let grid_range = state.effective_range.filter(|_| state.settings.show_grid);
-    if let Some(range) = grid_range {
-        state.layout_grid_labels(b, range);
-    }
+struct Spectrum<'a> {
+    state: &'a RefCell<SpectrumState>,
+}
 
-    let Some(params) = state.visual_params(b, th) else {
-        return;
-    };
-    let peak_layout = state.place_peak(b);
-    if let Some(range) = grid_range {
-        r.with_layer(b, |r| {
-            draw_grid_lines(r, th, b, range, &state);
-            draw_grid_labels(r, th, b, &state);
-        });
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrum<'_> {
+    crate::macros::widget_method!(state Inspect);
+    crate::macros::widget_method!(layout
+        Size::new(Length::Fill, Length::Fill),
+        |limits| limits.resolve(Length::Fill, Length::Fill, Size::ZERO)
+    );
+
+    crate::macros::widget_method!(update Message; _this; tree, event, layout, cursor, _, _, shell, _ => {
+        if tree.state.downcast_mut::<Inspect>().update(event, cursor, layout.bounds()) {
+            shell.request_redraw();
+        }
+    });
+
+    crate::macros::widget_method!(draw this; tree, r, th, _, layout, cursor, _ => {
+        let b = layout.bounds();
+        let inspection = tree.state.downcast_ref::<Inspect>().position(cursor, b);
+        let mut state = this.state.borrow_mut();
+        state.inspected = inspection.is_some();
+        let grid_range = state.effective_range.filter(|_| state.settings.show_grid);
+        if let Some(range) = grid_range {
+            state.layout_grid_labels(b, range);
+        }
+
+        if let Some(params) = state.visual_params(b, th) {
+            let peak_layout = state.place_peak(b).filter(|_| inspection.is_none());
+            if let Some(range) = grid_range {
+                r.with_layer(b, |r| {
+                    draw_grid_lines(r, th, b, range, &state);
+                    draw_grid_labels(r, th, b, &state);
+                });
+            }
+            r.with_layer(b, |r| r.draw_primitive(b, params));
+            if let Some((peak, layout)) = state.peak.as_ref().zip(peak_layout) {
+                let peak_color = state.palette[PEAK_PALETTE_INDEX];
+                let turn = state.turn();
+                r.with_layer(b, |r| draw_peak(r, th, b, turn, peak, layout, peak_color));
+            }
+        }
+        if let Some(point) = inspection {
+            let lines = state.inspection_lines(point, b);
+            state.tooltip.draw_inspection(r, th, lines, b, b, point);
+        }
+    });
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _: &Rectangle,
+        _: &iced::Renderer,
+    ) -> mouse::Interaction {
+        tree.state
+            .downcast_ref::<Inspect>()
+            .interaction(cursor, layout.bounds())
     }
-    r.with_layer(b, |r| r.draw_primitive(b, params));
-    if let Some((peak, layout)) = state.peak.as_ref().zip(peak_layout) {
-        let peak_color = state.palette[PEAK_PALETTE_INDEX];
-        let turn = state.turn();
-        r.with_layer(b, |r| draw_peak(r, th, b, turn, peak, layout, peak_color));
-    }
-});
+}
+
+pub(in crate::visuals) fn widget<'a, Message: 'a>(
+    state: &'a RefCell<SpectrumState>,
+) -> Element<'a, Message> {
+    Element::new(Spectrum { state })
+}
 
 fn value_at(bins: &[f32], mags: &[f32], f: f32) -> f32 {
     let i = bins.partition_point(|&bin| bin < f);
@@ -500,6 +576,18 @@ fn interpolated_peak(
     (frequency.max(0.0), level as f32)
 }
 
+fn level_lines(
+    frequency: f32,
+    db: f32,
+    weighting: SpectrumWeightingMode,
+) -> Option<readout::Lines> {
+    let unit = match weighting {
+        SpectrumWeightingMode::AWeighted => "dBFS(A)",
+        SpectrumWeightingMode::Raw => "dBFS",
+    };
+    readout::lines(frequency, format!("{db:>5.1} {unit}"))
+}
+
 fn trace_db(trace: &SpectrumTraceSnapshot, mode: SpectrumWeightingMode) -> &[f32] {
     &trace[match mode {
         SpectrumWeightingMode::AWeighted => 0,
@@ -531,8 +619,8 @@ fn build_single_points_into(
         }
     };
 
-    let interior = interior_bins(bins, range);
-    let end = |frequency| (value_at(bins, db, frequency), tilt_octaves(bins, frequency));
+    let (interior, span) = (interior_bins(bins, range), tilt_span(bins));
+    let end = |frequency| (value_at(bins, db, frequency), tilt_octaves(span, frequency));
     let (m, octaves) = end(range.0);
     push(x_cache[0], m, octaves);
     let inner = x_cache[1..x_cache.len() - 1].iter();
@@ -558,13 +646,14 @@ fn level(db: f32, floor: f32) -> f32 {
 
 fn view_x(settings: &SpectrumSettings, (min_f, max_f): (f32, f32)) -> impl Fn(f32) -> f32 {
     let pos_of = settings.frequency_scale.positioner(min_f, max_f);
-    move |frequency| {
-        let t = pos_of(frequency).clamp(0.0, 1.0);
-        if settings.reverse_frequency {
-            1.0 - t
-        } else {
-            t
-        }
+    move |frequency| orient(settings, pos_of(frequency).clamp(0.0, 1.0))
+}
+
+fn orient(settings: &SpectrumSettings, t: f32) -> f32 {
+    if settings.reverse_frequency {
+        1.0 - t
+    } else {
+        t
     }
 }
 
@@ -775,7 +864,7 @@ mod tests {
     use crate::dsp::{AudioFormat, SampleRate};
     use crate::persistence::settings::VisualConfig;
     use crate::util::Finite;
-    use crate::util::audio::{Channel, NegativeDb, sine_wave};
+    use crate::util::audio::{NegativeDb, sine_wave};
     use crate::visuals::registry::{VisualContent, VisualManager};
     use std::rc::Rc;
 
@@ -825,6 +914,7 @@ mod tests {
         };
         state.apply_snapshot(&snapshot);
         let original = state.points.clone();
+        let bounds = Rectangle::new(Point::new(5.0, 7.0), Size::new(400.0, 300.0));
         let peak = |s: &SpectrumState| {
             s.peak
                 .as_ref()
@@ -854,6 +944,15 @@ mod tests {
             assert_ne!(state.geometry.revision, revision);
             assert_eq!(state.points, expected.points);
             assert_eq!(peak(&state), peak(&expected));
+            // A point reads back as the frequency and level drawn there.
+            let (frequency, db) = (9_000.0, -40.0);
+            let x = view_x(&settings, state.effective_range.unwrap())(frequency);
+            let y = level(db + state.tilt_at(frequency), settings.floor_db.get());
+            let turn = state.turn();
+            let (x, y) = normalized_to_cartesian(turn.frame(bounds), [x, y]);
+            let cursor = turn.to_screen(bounds, Rectangle::new(Point::new(x, y), Size::ZERO));
+            let read = state.point_at(cursor.position(), bounds).unwrap();
+            assert!((read.0 - frequency).abs() < 1.0 && (read.1 - db).abs() < 0.01);
             state.update_view_settings(&baseline, &snapshot);
             assert_eq!(state.points, original);
             assert!(state.peak.is_some());
@@ -894,7 +993,7 @@ mod tests {
         let octaves: Vec<f32> = std::iter::once(range.0)
             .chain(bins[interior_bins(&bins, range)].iter().copied())
             .chain([range.1])
-            .map(|frequency| tilt_octaves(&bins, frequency))
+            .map(|frequency| tilt_octaves(tilt_span(&bins), frequency))
             .collect();
         let content = state.borrow().peak.as_ref().unwrap().readout.content();
         assert!(original[0].len() > 2 && original[0].iter().any(|point| point[1] > 0.5));
@@ -1053,7 +1152,7 @@ mod tests {
         assert!(!state.grid_labels.is_empty());
     }
 
-    fn peak_text() -> PeakText {
+    fn peak_text() -> readout::Lines {
         ["B5 -2", "987 Hz", "-19.3 dB"].map(String::from)
     }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use iced::Rectangle;
+use iced::{Point, Rectangle};
 use std::sync::Arc;
 
 use crate::util::color::{lerp_rgba, ramp_segment, rgba_scale_alpha};
@@ -174,6 +174,13 @@ impl SpectrumParams {
 
 pub(super) fn normalized_to_cartesian(b: Rectangle, [x, y]: [f32; 2]) -> (f32, f32) {
     (b.x + b.width * x, b.y + (b.height + FLOOR_DROP) * (1.0 - y))
+}
+
+pub(super) fn cartesian_to_normalized(b: Rectangle, p: Point) -> [f32; 2] {
+    [
+        (p.x - b.x) / b.width,
+        1.0 - (p.y - b.y) / (b.height + FLOOR_DROP),
+    ]
 }
 
 fn sample_max(pts: &[[f32; 2]], t0: f32, t1: f32) -> f32 {

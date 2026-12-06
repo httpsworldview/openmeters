@@ -143,6 +143,12 @@ visuals! {
         spectrum::SpectrumProcessor, SpectrumState;
         ignores_audio(ignores_audio);
         buffered_signal(has_buffered_signal);
+        pre_ingest(p, s) {
+            let mut cfg = p.config();
+            if set_if_changed(&mut cfg.hold, s.borrow().inspected) {
+                p.update_config(cfg);
+            }
+        };
         config(cfg);
         apply(p, s, set) {
             s.borrow_mut().update_view_settings(set, p.snapshot());

@@ -7,8 +7,8 @@ use super::processor::{
 use super::render::{PendingColumns, SPECTROGRAM_PALETTE_SIZE, SpectrogramParams};
 use crate::persistence::settings::SpectrogramSettings;
 use crate::util::{
-    audio::musical::{MusicalNote, NoteInfo},
-    audio::{DISPLAY_MIN_HZ, FrequencyScale, fmt_duration, fmt_freq},
+    audio::musical::MusicalNote,
+    audio::{DISPLAY_MIN_HZ, FrequencyScale, fmt_duration},
     color::{color_to_rgba, lerp_color, rgba_scale_alpha, with_alpha},
     lerp, unpoison,
 };
@@ -17,7 +17,7 @@ use crate::visuals::palettes;
 use crate::visuals::render::common::{
     QuarterTurn, fill_bordered_rect, fill_rect, scroll_delta_lines, text as raw_text,
 };
-use crate::visuals::render::readout::Readout;
+use crate::visuals::render::readout::{self, Inspect, Readout};
 use iced::advanced::graphics::text::Paragraph;
 use iced::advanced::text::{Paragraph as _, Renderer as _};
 use iced::advanced::widget::Tree;
@@ -28,7 +28,6 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 const SPECTROGRAM_OPACITY: f32 = 0.95;
-const TOOLTIP_OFFSET: f32 = 12.0;
 const PIANO_ROLL_WIDTH: f32 = 18.0;
 const PIANO_STRIP_WIDTH: f32 = 24.0;
 const PIANO_STRIP_ALPHA: f32 = 0.55;
@@ -226,44 +225,50 @@ impl SpectrogramState {
         })
     }
 
-    fn frequency_at_cursor(
-        &self,
-        cursor: Point,
-        bounds: Rectangle,
-        uv_range: [f32; 2],
-    ) -> Option<f32> {
-        let freq_norm = self.freq_axis_norm(cursor, bounds)?;
-        let tex_uv = uv_range[0] + freq_norm * (uv_range[1] - uv_range[0]);
+    fn frequency_at_cursor(&self, cursor: Point, bounds: Rectangle, uv_range: [f32; 2]) -> f32 {
+        let [min, max] = uv_range;
+        let uv = lerp(min, max, self.freq_axis_norm(cursor, bounds));
         let (min_f, nyq) = display_axis(self.sample_rate);
-        crate::util::finite_positive(self.settings.frequency_scale.freq_at(min_f, nyq, tex_uv))
+        self.settings.frequency_scale.freq_at(min_f, nyq, uv)
     }
 
     fn turn(&self) -> QuarterTurn {
         QuarterTurn::new(self.settings.rotation)
     }
 
-    // Cursor offset in the unturned frame, and the frame size.
-    fn frame_cursor(&self, cursor: Point, bounds: Rectangle) -> Option<(Vector, Size)> {
+    // Cursor offset in the unturned frame, and the frame size. `cursor` must be over `bounds`.
+    fn frame_cursor(&self, cursor: Point, bounds: Rectangle) -> (Vector, Size) {
         let turn = self.turn();
-        bounds.contains(cursor).then(|| {
-            let offset = turn.to_frame(bounds, cursor) - bounds.position();
-            (offset, turn.frame_size(bounds.size()))
-        })
+        let offset = turn.to_frame(bounds, cursor) - bounds.position();
+        (offset, turn.frame_size(bounds.size()))
     }
 
     // Pre-zoom/pan frequency UV [0, 1].
-    fn freq_axis_norm(&self, cursor: Point, bounds: Rectangle) -> Option<f32> {
-        let (offset, size) = self.frame_cursor(cursor, bounds)?;
-        let norm = 1.0 - offset.y / size.height;
-        norm.is_finite().then(|| norm.clamp(0.0, 1.0))
+    fn freq_axis_norm(&self, cursor: Point, bounds: Rectangle) -> f32 {
+        let (offset, size) = self.frame_cursor(cursor, bounds);
+        (1.0 - offset.y / size.height).clamp(0.0, 1.0)
     }
 
     // 1 column = 1 logical pixel on the time axis, matching the shader.
     fn time_ago_at_cursor(&self, cursor: Point, bounds: Rectangle) -> Option<f32> {
-        let (offset, size) = self.frame_cursor(cursor, bounds)?;
+        let (offset, size) = self.frame_cursor(cursor, bounds);
         let age = size.width - offset.x;
         (age < self.history.col_count as f32)
             .then(|| (age * self.hop_size as f32 + self.edge_delay as f32) / self.sample_rate)
+    }
+
+    fn inspection_lines(
+        &self,
+        cursor: Point,
+        bounds: Rectangle,
+        uv_range: [f32; 2],
+    ) -> Option<readout::Lines> {
+        let freq = self.frequency_at_cursor(cursor, bounds, uv_range);
+        let age = self.time_ago_at_cursor(cursor, bounds).map_or_else(
+            || String::from("--"),
+            |seconds| format!("{} ago", fmt_duration(seconds)),
+        );
+        readout::lines(freq, age)
     }
 }
 
@@ -278,17 +283,19 @@ struct InteractionState {
     gesture: Gesture,
 }
 
-#[derive(Clone, Copy, Default)]
 enum Gesture {
-    #[default]
-    Idle,
-    // The left button is held on the point to read out.
-    Inspect,
+    Inspect(Inspect),
     Pan {
         button: mouse::Button,
         origin: f32,
         start_pan: f32,
     },
+}
+
+impl Default for Gesture {
+    fn default() -> Self {
+        Self::Inspect(Inspect::default())
+    }
 }
 
 impl SpectrogramState {
@@ -313,47 +320,6 @@ impl SpectrogramState {
 
 struct Spectrogram<'a> {
     state: &'a RefCell<SpectrogramState>,
-}
-
-fn place_tooltip(area: Rectangle, cursor: Point, size: Size) -> Point {
-    let place = |cursor: f32, size: f32, start: f32, extent: f32| {
-        let end = start + extent;
-        let (after, before) = (cursor + TOOLTIP_OFFSET, cursor - TOOLTIP_OFFSET - size);
-        if after + size <= end {
-            after.max(start)
-        } else if before >= start {
-            before.min(end - size)
-        } else if end - cursor > cursor - start {
-            (end - size).max(start)
-        } else {
-            start
-        }
-    };
-    Point::new(
-        place(cursor.x, size.width, area.x, area.width),
-        place(cursor.y, size.height, area.y, area.height),
-    )
-}
-
-fn layout_tooltip(
-    bounds: Rectangle,
-    tooltip_bounds: Rectangle,
-    cursor: Point,
-    readout: &Readout,
-) -> (Point, bool) {
-    let (area, stacked) = [
-        (tooltip_bounds, true),
-        (tooltip_bounds, false),
-        (bounds, true),
-        (bounds, false),
-    ]
-    .into_iter()
-    .find(|&(area, stacked)| {
-        let size = readout.size(stacked);
-        size.width <= area.width && size.height <= area.height
-    })
-    .unwrap_or((bounds, true));
-    (place_tooltip(area, cursor, readout.size(stacked)), stacked)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -424,49 +390,6 @@ fn piano_key_spans(
 }
 
 impl Spectrogram<'_> {
-    fn draw_crosshair(
-        renderer: &mut iced::Renderer,
-        theme: &iced::Theme,
-        bounds: Rectangle,
-        cursor: Point,
-    ) {
-        let color = theme.extended_palette().background.base.text;
-        // wlroots truncates the pointer position, but quad snapping would round it.
-        let (x, y) = (cursor.x.floor(), cursor.y.floor());
-        for rect in [
-            Rectangle::new(Point::new(x, bounds.y), Size::new(1.0, bounds.height)),
-            Rectangle::new(Point::new(bounds.x, y), Size::new(bounds.width, 1.0)),
-        ] {
-            fill_rect(renderer, rect, color);
-        }
-    }
-
-    fn draw_tooltip(
-        state: &mut SpectrogramState,
-        renderer: &mut iced::Renderer,
-        theme: &iced::Theme,
-        bounds: Rectangle,
-        tooltip_bounds: Rectangle,
-        cursor: Point,
-        uv_range: [f32; 2],
-    ) {
-        let Some(freq) = state.frequency_at_cursor(cursor, bounds, uv_range) else {
-            return;
-        };
-        let Some(info) = NoteInfo::from_frequency(freq) else {
-            return;
-        };
-        let age = state.time_ago_at_cursor(cursor, bounds).map_or_else(
-            || String::from("--"),
-            |seconds| format!("{} ago", fmt_duration(seconds)),
-        );
-
-        let readout = &mut state.tooltip;
-        readout.update(&[info.fmt_note_cents(), fmt_freq(freq, " "), age]);
-        let (origin, stacked) = layout_tooltip(bounds, tooltip_bounds, cursor, readout);
-        readout.draw(renderer, theme, origin, stacked, 1.0);
-    }
-
     fn draw_piano_roll(
         state: &mut SpectrogramState,
         renderer: &mut iced::Renderer,
@@ -503,7 +426,7 @@ impl Spectrogram<'_> {
             (time_org, time_org, time_org + strip_width)
         };
         let selected = cursor
-            .and_then(|c| state.frequency_at_cursor(c, bounds, uv_range))
+            .map(|c| state.frequency_at_cursor(c, bounds, uv_range))
             .and_then(MusicalNote::from_frequency);
         let pal = theme.extended_palette();
         let white = lerp_color(pal.background.weak.color, Color::WHITE, 0.5);
@@ -579,26 +502,21 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrogram<'_> {
         let st = tree.state.downcast_mut::<InteractionState>();
         let b = layout.bounds();
         match event {
-            iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if !matches!(st.gesture, Gesture::Idle) {
-                    shell.request_redraw();
-                }
-                if let Gesture::Pan { origin, start_pan, .. } = st.gesture {
-                    let state = &mut *this.state.borrow_mut();
-                    let turn = state.turn();
-                    let moved = turn.to_frame(b, *position).y - origin;
-                    state.set_pan(start_pan + moved / turn.frame(b).height / state.zoom);
-                }
-            }
-            iced::Event::Mouse(mouse::Event::CursorLeft) if !matches!(st.gesture, Gesture::Idle) => {
-                st.gesture = Gesture::Idle;
+            iced::Event::Mouse(mouse::Event::CursorMoved { position })
+                if let Gesture::Pan { origin, start_pan, .. } = st.gesture => {
+                let state = &mut *this.state.borrow_mut();
+                let turn = state.turn();
+                let moved = turn.to_frame(b, *position).y - origin;
+                state.set_pan(start_pan + moved / turn.frame(b).height / state.zoom);
                 shell.request_redraw();
             }
+            iced::Event::Mouse(mouse::Event::CursorLeft)
+                if matches!(st.gesture, Gesture::Pan { .. }) => st.gesture = Gesture::default(),
             iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => st.modifiers = *m,
             iced::Event::Mouse(mouse::Event::WheelScrolled { delta }) if st.modifiers.control() => {
                 if let Some(pos) = cursor.position_over(b) {
                     let mut state = this.state.borrow_mut();
-                    let freq_norm = state.freq_axis_norm(pos, b).unwrap_or(0.5);
+                    let freq_norm = state.freq_axis_norm(pos, b);
                     state.zoom_at(freq_norm, ZOOM_STEP.powf(scroll_delta_lines(*delta)));
                     // Re-anchor a drag in progress, or its next move would undo the zoom.
                     if let Gesture::Pan { origin, start_pan, .. } = &mut st.gesture {
@@ -613,10 +531,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrogram<'_> {
                     || (*button == mouse::Button::Left && st.modifiers.control()) => {
                 let state = this.state.borrow();
                 let panning = matches!(st.gesture, Gesture::Pan { .. });
-                if let Some(pos) = cursor
-                    .position()
-                    .filter(|p| b.contains(*p) && state.zoom > MIN_ZOOM && !panning)
-                {
+                if state.zoom > MIN_ZOOM && !panning && let Some(pos) = cursor.position_over(b) {
                     st.gesture = Gesture::Pan {
                         button: *button,
                         origin: state.turn().to_frame(b, pos).y,
@@ -627,19 +542,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrogram<'_> {
             }
             iced::Event::Mouse(mouse::Event::ButtonReleased(released))
                 if matches!(st.gesture, Gesture::Pan { button, .. } if button == *released) => {
-                st.gesture = Gesture::Idle;
+                st.gesture = Gesture::default();
             }
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                if !matches!(st.gesture, Gesture::Pan { .. })
-                    && cursor.is_over(b) => {
-                    st.gesture = Gesture::Inspect;
-                    shell.request_redraw();
-                }
-            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-                if matches!(st.gesture, Gesture::Inspect) => {
-                    st.gesture = Gesture::Idle;
-                    shell.request_redraw();
-                }
+            _ if let Gesture::Inspect(inspect) = &mut st.gesture
+                && inspect.update(event, cursor, b) => {
+                shell.request_redraw();
+            }
             _ => {}
         }
     });
@@ -652,8 +560,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrogram<'_> {
         let uv_y_range = state.uv_y_range();
         let piano_roll = state.settings.piano_roll_overlay;
         let interaction = tree.state.downcast_ref::<InteractionState>();
-        let inspecting = matches!(interaction.gesture, Gesture::Inspect);
-        let inspection = cursor.position_over(bounds).filter(|_| inspecting);
+        let inspection = match &interaction.gesture {
+            Gesture::Inspect(inspect) => inspect.position(cursor, bounds),
+            Gesture::Pan { .. } => None,
+        };
         if let Some(p) = state.visual_params(bounds, uv_y_range) {
             renderer.draw_primitive(bounds, p);
         }
@@ -666,10 +576,8 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrogram<'_> {
             });
         }
         if let Some(c) = inspection {
-            renderer.with_layer(bounds, |r| {
-                Self::draw_crosshair(r, theme, bounds, c);
-                Self::draw_tooltip(&mut state, r, theme, bounds, tooltip_bounds, c, uv_y_range);
-            });
+            let lines = state.inspection_lines(c, bounds, uv_y_range);
+            state.tooltip.draw_inspection(renderer, theme, lines, bounds, tooltip_bounds, c);
         }
     });
 
@@ -682,11 +590,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrogram<'_> {
         _: &iced::Renderer,
     ) -> mouse::Interaction {
         let interaction = tree.state.downcast_ref::<InteractionState>();
-        match interaction.gesture {
+        match &interaction.gesture {
+            Gesture::Inspect(inspect) => inspect.interaction(cursor, layout.bounds()),
             Gesture::Pan { .. } => mouse::Interaction::Grabbing,
-            _ if !cursor.is_over(layout.bounds()) => mouse::Interaction::default(),
-            Gesture::Inspect => mouse::Interaction::Hidden,
-            Gesture::Idle => mouse::Interaction::Crosshair,
         }
     }
 }

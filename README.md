@@ -64,6 +64,7 @@ open an issue or pull request.
   - Raw or IEC 61672-1 A-weighted display.
   - Adjustable spectral tilt in dB per octave.
   - Peak label with frequency, note, and level.
+  - Click-and-hold crosshair with frequency, note, and level tooltip.
   - No averaging, exponential averaging, or peak hold.
   - ERB, logarithmic, and linear frequency scales.
   - Line or bar display with adjustable color map.
@@ -192,6 +193,12 @@ reach out via E-Mail.
 | left click+hold | Show the crosshair and frequency/note/time tooltip; highlight the corresponding piano key in yellow. |
 | `ctrl+scroll up/down` | Zoom the frequency axis. |
 | `middle click+drag` or `ctrl+left click+drag` | Pan the frequency axis while zoomed in. |
+
+### Spectrum analyzer
+
+| Binding | Action |
+| --- | --- |
+| left click+hold | Show the crosshair and frequency/note/level tooltip; hold the traces' peaks. |
 
 ### Loudness
 

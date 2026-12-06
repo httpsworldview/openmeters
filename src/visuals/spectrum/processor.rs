@@ -40,6 +40,8 @@ crate::macros::default_struct! {
         pub hop_size: NonZeroUsize = DEFAULT_SPECTRUM_HOP_SIZE,
         pub window: WindowKind = WindowKind::Hann,
         pub averaging: AveragingMode = AveragingMode::None,
+        // Keeps every peak, whatever the averaging, while the traces are inspected.
+        pub hold: bool = false,
         pub source: Channel = Channel::Mid,
         pub secondary_source: Channel = Channel::Side,
         pub floor_db: NegativeDb = NegativeDb::must(DEFAULT_SPECTRUM_DB_FLOOR),
@@ -139,10 +141,10 @@ impl SpectrumProcessor {
 
     // Tilt lifts levels from below the floor into view, so capture reaches that far under it.
     fn capture_floor(&self) -> f32 {
-        let bins = &self.snapshot.frequency_bins;
+        let span = tilt_span(&self.snapshot.frequency_bins);
         let tilt = self.config.tilt_db.get();
-        let lift = [bins[1], bins[bins.len() - 1]]
-            .map(|frequency| tilt * tilt_octaves(bins, frequency))
+        let lift = span
+            .map(|frequency| tilt * tilt_octaves(span, frequency))
             .into_iter()
             .fold(0.0, f32::max);
         (self.config.floor_db.get() - lift).max(f32::MIN)
@@ -164,6 +166,16 @@ impl SpectrumProcessor {
         let state_floor = smoothing_state_floor(&self.a_weighting_db, self.capture_floor());
         for levels in &mut self.levels {
             levels.state_floor = state_floor;
+        }
+    }
+
+    fn averaging(&self) -> AveragingMode {
+        if self.config.hold {
+            AveragingMode::PeakHold {
+                decay_per_second: Finite::must(0.0),
+            }
+        } else {
+            self.config.averaging
         }
     }
 
@@ -198,7 +210,7 @@ impl SpectrumProcessor {
             .unwrap_or(0);
         let mut skipped = 0;
         // Without averaging only the newest window shows.
-        if self.config.averaging == AveragingMode::None {
+        if self.averaging() == AveragingMode::None {
             skipped = windows.saturating_sub(1);
             traces().for_each(|trace| self.queues[trace].advance(skipped * hop));
         }
@@ -216,9 +228,10 @@ impl SpectrumProcessor {
     }
 
     fn process_trace_window(&mut self, trace: usize, dt_seconds: f32, floor: f32, publish: bool) {
+        let mode = self.averaging();
         let fft = self.fft.as_mut().expect("spectrum FFT prepared");
         self.levels[trace].update_outputs(
-            self.config.averaging,
+            mode,
             fft.powers(&mut self.queues[trace]),
             publish.then_some(&mut self.snapshot.traces[trace]),
             &self.a_weighting_db,
@@ -306,7 +319,8 @@ impl SpectrumLevelBuffers {
         }
         let state_floor = f64::from(self.state_floor);
         match mode {
-            AveragingMode::None => {}
+            // A released hold leaves peaks that the next one must not start from.
+            AveragingMode::None => self.smoothed_power.clear(),
             AveragingMode::Exponential { time_constant } => {
                 let weight = f64::from(smoothing_weight(dt_seconds, time_constant.get()));
                 for (avg, power) in self.smoothed_power.iter_mut().zip(powers.iter_mut()) {
@@ -345,10 +359,14 @@ impl SpectrumLevelBuffers {
     }
 }
 
-// Octaves above the tilt's pivot. Frequencies outside the resolved non-DC bins tilt as the
-// nearest of them does.
-pub(super) fn tilt_octaves(bins: &[f32], frequency: f32) -> f32 {
-    (frequency.clamp(bins[1], bins[bins.len() - 1]) / TILT_PIVOT_HZ).log2()
+// The lowest and highest non-DC bins.
+pub(super) fn tilt_span(bins: &[f32]) -> [f32; 2] {
+    [bins[1], bins[bins.len() - 1]]
+}
+
+// Octaves above the tilt's pivot. Frequencies outside the span tilt as its nearest end does.
+pub(super) fn tilt_octaves([lowest, highest]: [f32; 2], frequency: f32) -> f32 {
+    (frequency.clamp(lowest, highest) / TILT_PIVOT_HZ).log2()
 }
 
 pub(super) fn a_weight(freq_hz: f32) -> f32 {
@@ -528,6 +546,7 @@ mod tests {
         ] {
             processor.update_config(SpectrumConfig {
                 averaging: mode,
+                hold: false,
                 ..processor.config()
             });
             let reset = processor
@@ -552,6 +571,27 @@ mod tests {
                         "{mode:?}, {hops} hops: {actual} vs {expected} dB"
                     );
                 }
+            }
+            // A hold keeps every hop's peak, and its release resumes the mode from them.
+            processor.reset_audio();
+            for (hold, chunk, expected) in [
+                (true, &samples[..16], 1.0),
+                (false, &samples[8..16], powers[1]),
+                (true, &samples[16..], powers[1].max(0.25)),
+            ] {
+                processor.update_config(SpectrumConfig {
+                    hold,
+                    ..processor.config()
+                });
+                let snapshot = processor
+                    .process_block(&AudioBlock::fallback(chunk, 1, rate))
+                    .unwrap();
+                let expected = (10.0 * f32::log10(expected)).max(-100.0);
+                let actual = snapshot.traces[0][1][1];
+                assert!(
+                    (actual - expected).abs() < 1.0e-5,
+                    "{mode:?}, hold {hold}: {actual} vs {expected} dB"
+                );
             }
             processor.process_block(&AudioBlock::fallback(&samples[..8], 1, rate));
         }
