@@ -2,9 +2,8 @@
 // Copyright (C) 2026 Maika Namuo
 
 use crate::dsp::{AudioBlock, SampleRate};
-use crate::util::audio::{Channel, MAX_DSP_BUFFER_LEN, mean_f32, smoothing_weight};
+use crate::util::audio::{Channel, MAX_DSP_BUFFER_LEN, RealFftPair, mean_f32, smoothing_weight};
 use crate::util::{Finite, lerp};
-use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc};
@@ -48,31 +47,6 @@ crate::macros::default_struct! {
     }
 }
 
-struct PeriodFft {
-    forward: Arc<dyn RealToComplex<f32>>,
-    inverse: Arc<dyn ComplexToReal<f32>>,
-    input: Vec<f32>,
-    spectrum: Vec<Complex<f32>>,
-    scratch: Vec<Complex<f32>>,
-}
-
-impl PeriodFft {
-    fn new(size: usize) -> Self {
-        let mut planner = RealFftPlanner::new();
-        let forward = planner.plan_fft_forward(size);
-        let inverse = planner.plan_fft_inverse(size);
-        let scratch =
-            vec![Complex::default(); forward.get_scratch_len().max(inverse.get_scratch_len())];
-        Self {
-            input: forward.make_input_vec(),
-            spectrum: forward.make_output_vec(),
-            scratch,
-            forward,
-            inverse,
-        }
-    }
-}
-
 #[derive(Debug, PartialEq)]
 enum Miss {
     Quiet,
@@ -83,7 +57,7 @@ enum Miss {
 struct PeriodEstimator {
     periodicity: Vec<f32>,
     energy_prefix: Vec<f64>,
-    fft: Option<PeriodFft>,
+    fft: Option<RealFftPair>,
 }
 
 impl PeriodEstimator {
@@ -140,13 +114,13 @@ impl PeriodEstimator {
     fn compute_periodicity(&mut self, samples: &[f32], mean: f32, max_lag: usize) {
         let fft_size = (samples.len() + max_lag).next_power_of_two();
         let fft = match &mut self.fft {
-            Some(fft) if fft.input.len() == fft_size => fft,
-            slot => slot.insert(PeriodFft::new(fft_size)),
+            Some(fft) if fft.len() == fft_size => fft,
+            slot => slot.insert(RealFftPair::new(fft_size)),
         };
         let (periodicity, energy_prefix) = (&mut self.periodicity, &mut self.energy_prefix);
         energy_prefix.resize(samples.len() + 1, 0.0);
         let mut energy = 0.0_f64;
-        for ((dst, &sample), prefix) in fft.input[..samples.len()]
+        for ((dst, &sample), prefix) in fft.signal()[..samples.len()]
             .iter_mut()
             .zip(samples)
             .zip(&mut energy_prefix[1..])
@@ -156,26 +130,19 @@ impl PeriodEstimator {
             energy += f64::from(centered) * f64::from(centered);
             *prefix = energy;
         }
-        fft.input[samples.len()..].fill(0.0);
+        fft.signal()[samples.len()..].fill(0.0);
 
-        fft.forward
-            .process_with_scratch(&mut fft.input, &mut fft.spectrum, &mut fft.scratch)
-            .expect("internally sized period FFT buffers");
-
-        for bin in &mut fft.spectrum {
+        for bin in fft.forward() {
             *bin = Complex::new(bin.norm_sqr(), 0.0);
         }
-
-        fft.inverse
-            .process_with_scratch(&mut fft.spectrum, &mut fft.input, &mut fft.scratch)
-            .expect("internally sized period inverse FFT buffers");
+        let autocorrelations = fft.inverse();
 
         let norm = 1.0 / fft_size as f64;
         periodicity.resize(max_lag + 1, 0.0);
         let total_energy = energy_prefix[samples.len()];
         let energies = energy_prefix.iter().zip(energy_prefix.iter().rev());
         for ((value, &autocorrelation), (&right, &left)) in
-            periodicity.iter_mut().zip(&fft.input).zip(energies)
+            periodicity.iter_mut().zip(autocorrelations).zip(energies)
         {
             let denom = left + (total_energy - right);
             *value = (2.0 * f64::from(autocorrelation) * norm / denom) as f32;

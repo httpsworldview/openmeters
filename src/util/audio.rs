@@ -12,7 +12,7 @@ pub(crate) use self::level::LN_TO_DB;
 pub use self::{
     frequency::{DISPLAY_MIN_HZ, FrequencyScale},
     level::{DB_FLOOR, db_to_power, power_to_db},
-    window::{DcHistory, HopQueue, WindowKind, WindowedFft, dc_power_scale},
+    window::{DcHistory, HopQueue, RealFftPair, WindowKind, WindowedFft, dc_power_scale},
 };
 pub(crate) use self::{
     level::{flush_denormal_f32, flush_denormal_f64},

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex32};
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
 use std::{collections::VecDeque, sync::Arc};
 
 crate::macros::choice_enum!(pub enum WindowKind {
@@ -329,6 +329,53 @@ impl WindowedFft {
             *power = ((re * re + im * im) * f64::from(*norm)).min(f64::from(f32::MAX)) as f32;
         }
         powers
+    }
+}
+
+// A real transform and its unnormalized inverse over one pair of buffers. Each direction
+// leaves its input clobbered.
+pub struct RealFftPair {
+    forward: Arc<dyn RealToComplex<f32>>,
+    inverse: Arc<dyn ComplexToReal<f32>>,
+    signal: Vec<f32>,
+    spectrum: Vec<Complex32>,
+    scratch: Vec<Complex32>,
+}
+
+impl RealFftPair {
+    pub fn new(len: usize) -> Self {
+        let mut planner = RealFftPlanner::new();
+        let (forward, inverse) = (planner.plan_fft_forward(len), planner.plan_fft_inverse(len));
+        let scratch_len = forward.get_scratch_len().max(inverse.get_scratch_len());
+        Self {
+            signal: forward.make_input_vec(),
+            spectrum: forward.make_output_vec(),
+            scratch: vec![Complex32::ZERO; scratch_len],
+            forward,
+            inverse,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.signal.len()
+    }
+
+    pub fn signal(&mut self) -> &mut [f32] {
+        &mut self.signal
+    }
+
+    pub fn forward(&mut self) -> &mut [Complex32] {
+        self.forward
+            .process_with_scratch(&mut self.signal, &mut self.spectrum, &mut self.scratch)
+            .expect("internally sized FFT buffers");
+        &mut self.spectrum
+    }
+
+    pub fn inverse(&mut self) -> &[f32] {
+        self.inverse
+            .process_with_scratch(&mut self.spectrum, &mut self.signal, &mut self.scratch)
+            .expect("internally sized FFT buffers and real DC and Nyquist bins");
+        &self.signal
     }
 }
 

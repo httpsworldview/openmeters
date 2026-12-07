@@ -3,11 +3,10 @@
 
 use crate::dsp::{AudioBlock, SampleRate};
 use crate::util::audio::{
-    Channel, DB_FLOOR, DcHistory, FftSize, HopQueue, MAX_DSP_BUFFER_LEN, WindowKind, WindowedFft,
-    dc_power_scale, kaiser, normalized_blackman_harris, power_to_db, weighted_mean,
+    Channel, DB_FLOOR, DcHistory, FftSize, HopQueue, MAX_DSP_BUFFER_LEN, RealFftPair, WindowKind,
+    WindowedFft, dc_power_scale, kaiser, normalized_blackman_harris, power_to_db, weighted_mean,
 };
 use bytemuck::{Pod, Zeroable};
-use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 use std::num::NonZeroUsize;
@@ -497,14 +496,10 @@ impl Reassignment {
 // impulse times within a sample. Successive windows overlap, so values are kept while windows
 // read them, and overlap-save blocks compute only those each hop reveals.
 struct Quadrature {
-    forward: Arc<dyn RealToComplex<f32>>,
-    inverse: Arc<dyn ComplexToReal<f32>>,
+    fft: RealFftPair,
     reach: usize,
     // The kernel's spectrum, odd and so imaginary, with the inverse's scale folded in.
     gains: Vec<f32>,
-    block: Vec<f32>,
-    spectrum: Vec<Complex32>,
-    scratch: Vec<Complex32>,
     // Values from the queue's stream position `start` on.
     values: Vec<f32>,
     start: u64,
@@ -518,30 +513,21 @@ impl Quadrature {
         let needed = outputs + 2 * reach;
         let lengths = [2, 6, 18].map(|unit| needed.div_ceil(unit).next_power_of_two() * unit);
         let len = lengths.into_iter().fold(usize::MAX, usize::min);
-        let mut planner = RealFftPlanner::new();
-        let (forward, inverse) = (planner.plan_fft_forward(len), planner.plan_fft_inverse(len));
-        let mut kernel = forward.make_input_vec();
+        let mut fft = RealFftPair::new(len);
+        let kernel = fft.signal();
         for tap in (1..half).step_by(2) {
             let taper = kaiser(8.0, tap as f64 / half as f64);
             let value = (taper / (core::f64::consts::PI * tap as f64)) as f32;
             kernel[tap] = value;
             kernel[len - tap] = -value;
         }
-        let mut spectrum = forward.make_output_vec();
-        forward
-            .process(&mut kernel, &mut spectrum)
-            .expect("internally sized Hilbert kernel");
-        let scratch_len = forward.get_scratch_len().max(inverse.get_scratch_len());
         Self {
-            gains: spectrum
+            gains: fft
+                .forward()
                 .iter()
                 .map(|bin| 2.0 * bin.im / len as f32)
                 .collect(),
-            block: kernel,
-            spectrum,
-            scratch: vec![Complex32::ZERO; scratch_len],
-            forward,
-            inverse,
+            fft,
             reach,
             values: Vec::new(),
             start: 0,
@@ -561,25 +547,21 @@ impl Quadrature {
             (self.start, stale) = (first, 0);
         }
         while next <= last {
-            let count = (last + 1 - next).min(self.block.len() - 2 * self.reach);
+            let fft = &mut self.fft;
+            let count = (last + 1 - next).min(fft.len() - 2 * self.reach);
             let input = &audio[next - self.reach..next + count + self.reach];
-            let (block, padding) = self.block.split_at_mut(input.len());
+            let (block, padding) = fft.signal().split_at_mut(input.len());
             block.copy_from_slice(input);
             padding.fill(0.0);
-            self.forward
-                .process_with_scratch(&mut self.block, &mut self.spectrum, &mut self.scratch)
-                .expect("internally sized Hilbert blocks");
-            for (bin, &gain) in self.spectrum.iter_mut().zip(&self.gains) {
+            let spectrum = fft.forward();
+            for (bin, &gain) in spectrum.iter_mut().zip(&self.gains) {
                 *bin = Complex32::new(-bin.im * gain, bin.re * gain);
             }
             // An odd kernel passes neither DC nor Nyquist, even where a bin overflowed.
-            let nyquist = self.spectrum.len() - 1;
-            (self.spectrum[0], self.spectrum[nyquist]) = (Complex32::ZERO, Complex32::ZERO);
-            self.inverse
-                .process_with_scratch(&mut self.spectrum, &mut self.block, &mut self.scratch)
-                .expect("internally sized Hilbert blocks");
+            let nyquist = spectrum.len() - 1;
+            (spectrum[0], spectrum[nyquist]) = (Complex32::ZERO, Complex32::ZERO);
             self.values
-                .extend_from_slice(&self.block[self.reach..][..count]);
+                .extend_from_slice(&fft.inverse()[self.reach..][..count]);
             next += count;
         }
         &self.values[stale..][..taps.len()]
