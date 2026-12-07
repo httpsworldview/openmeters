@@ -329,10 +329,7 @@ impl Analysis {
             Self::Classic(_) => (ColumnKind::Classic, window_size),
         };
 
-        let ready = audio
-            .len()
-            .checked_sub(read_len)
-            .map_or(0, |extra| extra / hop_size + 1);
+        let ready = audio.ready_windows(read_len, config.hop_size);
         let retained = history_columns(kind, points as u32, config.history_length);
         let skip = ready.saturating_sub(retained);
         let mut output = Vec::with_capacity(ready.min(retained));
@@ -402,7 +399,7 @@ impl Reassignment {
             lookahead,
             quadrature: Quadrature::new(lookahead, config.hop_size.get().min(base_window.len())),
             dc_weights: normalized_blackman_harris(read_len),
-            edge_bins: (config.window.cosine_terms().len() * padding)
+            edge_bins: (config.window.main_lobe_half_width() * padding)
                 .min(fft_size.saturating_sub(2) / 4),
             power_scale: reassigned_power_scale(&base_window, fft_size),
             bin_scale: dc_power_scale(&window),

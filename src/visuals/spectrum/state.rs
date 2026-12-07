@@ -543,7 +543,7 @@ fn interpolated_peak(
     range: Range<usize>,
     window: WindowKind,
 ) -> (f32, f32) {
-    let reach = window.cosine_terms().len();
+    let reach = window.main_lobe_half_width();
     let first = range.start.max(start.saturating_sub(reach));
     let last = (range.end - 1).min(start + reach);
     let mut bin = start;

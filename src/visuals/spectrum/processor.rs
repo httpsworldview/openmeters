@@ -200,12 +200,7 @@ impl SpectrumProcessor {
 
         let traces = || (0..TRACE_COUNT).filter(|&trace| active[trace]);
         let windows = traces()
-            .map(|trace| {
-                self.queues[trace]
-                    .len()
-                    .checked_sub(fft_size)
-                    .map_or(0, |extra| extra / hop + 1)
-            })
+            .map(|trace| self.queues[trace].ready_windows(fft_size, self.config.hop_size))
             .min()
             .unwrap_or(0);
         let mut skipped = 0;

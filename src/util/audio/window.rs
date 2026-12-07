@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Maika Namuo
 
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, num::NonZeroUsize, sync::Arc};
 
 crate::macros::choice_enum!(pub enum WindowKind {
     Rectangular => "Rectangular",
@@ -14,7 +14,7 @@ crate::macros::choice_enum!(pub enum WindowKind {
 
 impl WindowKind {
     // Periodic window: sum of terms[k] * cos(2 pi k n / len).
-    pub(crate) const fn cosine_terms(self) -> &'static [f64] {
+    const fn cosine_terms(self) -> &'static [f64] {
         match self {
             Self::Rectangular => &[1.0],
             Self::Hann => &[0.5, -0.5],
@@ -22,6 +22,11 @@ impl WindowKind {
             Self::Blackman => &[0.42, -0.5, 0.08],
             Self::BlackmanHarris => &[0.35875, -0.48829, 0.14128, -0.01168],
         }
+    }
+
+    // Bins from the main lobe's peak to its first null.
+    pub(crate) const fn main_lobe_half_width(self) -> usize {
+        self.cosine_terms().len()
     }
 
     // |W(offset) / W(0)| for a tone `offset` bins away, in the large-length limit.
@@ -208,8 +213,16 @@ impl HopQueue {
         self.debt
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.samples.len()
+    }
+
+    pub fn ready_windows(&self, window_len: usize, hop: NonZeroUsize) -> usize {
+        self.samples
+            .len()
+            .checked_sub(window_len)
+            .map_or(0, |extra| extra / hop + 1)
     }
 
     pub fn has_signal(&self) -> bool {
