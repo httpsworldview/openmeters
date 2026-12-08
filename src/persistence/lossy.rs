@@ -3,6 +3,7 @@
 
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use tracing::warn;
 
 pub(super) fn object(value: Value, scope: &str) -> Option<Map<String, Value>> {
@@ -64,6 +65,50 @@ pub(super) fn value<T: DeserializeOwned>(value: Value, scope: &str) -> Option<T>
     T::deserialize(value)
         .inspect_err(|err| warn!("[settings] invalid {scope}: {err}"))
         .ok()
+}
+
+pub(super) fn keyed<K: DeserializeOwned + Ord + Copy, T>(
+    map: &mut Map<String, Value>,
+    key: &str,
+    out: &mut BTreeMap<K, T>,
+    scope: &str,
+    mut parse: impl FnMut(K, Value, &str) -> Option<T>,
+) {
+    let Some(value) = map.remove(key) else {
+        return;
+    };
+    let scope = format!("{scope}.{key}");
+    let Some(map) = object(value, &scope) else {
+        return;
+    };
+    *out = map
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let scope = format!("{scope}.{key}");
+            let key = self::value(Value::String(key), &scope)?;
+            parse(key, value, &scope).map(|value| (key, value))
+        })
+        .collect();
+}
+
+pub(super) fn list<T: DeserializeOwned>(
+    map: &mut Map<String, Value>,
+    key: &str,
+    out: &mut Vec<T>,
+    scope: &str,
+) {
+    let Some(value) = map.remove(key) else {
+        return;
+    };
+    let Value::Array(items) = value else {
+        warn!("[settings] {scope}.{key} must be an array");
+        return;
+    };
+    let item = format!("{scope}.{key} item");
+    *out = items
+        .into_iter()
+        .filter_map(|value| self::value(value, &item))
+        .collect();
 }
 
 macro_rules! fields {

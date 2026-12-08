@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::document::Stored;
+use super::lossy;
 use super::palette::{ColorSetting, PaletteSettings};
-use super::{lossy, visuals::visual_map};
 use crate::domain::visuals::VisualKind;
 use crate::visuals::palettes::Palette;
 use serde::Serialize;
@@ -71,7 +71,7 @@ impl Stored for ThemeFile {
     fn read_fields(map: &mut Map<String, Value>, out: &mut Self, scope: &str) {
         lossy::fields!(map, out, scope; name, author, background);
         let palettes = &mut out.palettes;
-        visual_map(map, scope, "palettes", palettes, |kind, value, scope| {
+        lossy::keyed(map, "palettes", palettes, scope, |kind, value, scope| {
             PaletteSettings::decode(value, &Palette::for_kind(kind), scope)
         });
     }

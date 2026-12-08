@@ -23,7 +23,6 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use tracing::warn;
 
 crate::macros::bounded! {
     // A pane's share of the row when it resizes.
@@ -57,22 +56,15 @@ crate::macros::default_struct! {
 impl VisualSettings {
     pub(super) fn read_fields(map: &mut Map<String, Value>, out: &mut Self, scope: &str) {
         let modules = ModuleSettings::from_value_lossy;
-        visual_map(map, scope, "modules", &mut out.modules, modules);
-        if let Some(value) = map.remove("order") {
-            out.order = visual_order(value, &format!("{scope}.order"));
-        }
+        lossy::keyed(map, "modules", &mut out.modules, scope, modules);
+        lossy::list(map, "order", &mut out.order, scope);
         let basis = |_, value, scope: &str| lossy::value(value, scope);
-        visual_map(map, scope, "width_basis", &mut out.width_basis, basis);
-        visual_map(
-            map,
-            scope,
-            "popouts",
-            &mut out.popouts,
-            |_, value, scope| {
-                let popout = PopoutWindowSettings::default();
-                lossy::read(value, scope, popout, PopoutWindowSettings::read_fields)
-            },
-        );
+        lossy::keyed(map, "width_basis", &mut out.width_basis, scope, basis);
+        let popout = |_, value, scope: &str| {
+            let popout = PopoutWindowSettings::default();
+            lossy::read(value, scope, popout, PopoutWindowSettings::read_fields)
+        };
+        lossy::keyed(map, "popouts", &mut out.popouts, scope, popout);
     }
 
     pub(crate) fn config(&self, kind: VisualKind) -> VisualConfig {
@@ -109,42 +101,6 @@ impl VisualSettings {
         let kind = config.kind();
         self.module_mut(kind).config = config;
     }
-}
-
-pub(super) fn visual_map<T>(
-    map: &mut Map<String, Value>,
-    scope: &str,
-    key: &str,
-    out: &mut BTreeMap<VisualKind, T>,
-    mut parse: impl FnMut(VisualKind, Value, &str) -> Option<T>,
-) {
-    let Some(value) = map.remove(key) else {
-        return;
-    };
-    let scope = format!("{scope}.{key}");
-    let Some(map) = lossy::object(value, &scope) else {
-        return;
-    };
-    *out = map
-        .into_iter()
-        .filter_map(|(key, value)| {
-            let scope = format!("{scope}.{key}");
-            let kind = lossy::value(Value::String(key), &scope)?;
-            parse(kind, value, &scope).map(|value| (kind, value))
-        })
-        .collect();
-}
-
-fn visual_order(value: Value, scope: &str) -> Vec<VisualKind> {
-    let Value::Array(items) = value else {
-        warn!("[settings] {scope} must be an array");
-        return Vec::new();
-    };
-    let item = format!("{scope} item");
-    items
-        .into_iter()
-        .filter_map(|value| lossy::value(value, &item))
-        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
