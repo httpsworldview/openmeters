@@ -7,6 +7,7 @@ use super::stream::TapStream;
 use super::transport::{CaptureWriter, StreamStatus};
 use super::{Command, DynError, PublicState};
 use crate::domain::routing::CaptureConfig;
+use crate::util::set_if_changed;
 use pipewire as pw;
 use pw::metadata::Metadata;
 use pw::properties::properties;
@@ -242,7 +243,7 @@ fn run_session(
             errors += 1;
             warn!("[pipewire] loop iteration failed (errno={})", -result);
             if errors >= MAX_LOOP_ERRORS {
-                return Err(std::io::Error::other("PipeWire server stopped responding").into());
+                return Err("PipeWire server stopped responding".into());
             }
             thread::sleep(Duration::from_millis(25 << errors.min(5)));
         } else {
@@ -250,7 +251,7 @@ fn run_session(
         }
 
         if let Some(message) = fatal.borrow_mut().take() {
-            return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, message).into());
+            return Err(message.into());
         }
 
         for command in queued(commands) {
@@ -411,8 +412,7 @@ impl OwnedLinks {
     }
 
     fn apply(&mut self, desired: BTreeSet<LinkSpec>, now: Instant) {
-        if self.desired != desired {
-            self.desired = desired;
+        if set_if_changed(&mut self.desired, desired) {
             let mut retry = self.backoff.get();
             retry.restart();
             self.backoff.set(retry);

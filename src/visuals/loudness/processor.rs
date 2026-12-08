@@ -3,6 +3,7 @@
 
 use crate::dsp::{AudioBlock, ChannelPosition, MAX_AUDIO_CHANNELS, RunningMeans, SampleRate};
 use crate::util::audio::{flush_denormal_f64, kaiser};
+use crate::util::set_if_changed;
 use std::{f64::consts::PI, sync::LazyLock};
 
 // BS.1770 LUFS offset.
@@ -397,8 +398,7 @@ impl LoudnessProcessor {
 
     pub fn process_block(&mut self, block: &AudioBlock<'_>) -> (LoudnessSnapshot, Programme) {
         let sample_rate = block.sample_rate;
-        if self.config.sample_rate != sample_rate {
-            self.config.sample_rate = sample_rate;
+        if set_if_changed(&mut self.config.sample_rate, sample_rate) {
             self.weighting = k_weighting_coefficients(f64::from(sample_rate.get()));
             self.channels.clear();
         }

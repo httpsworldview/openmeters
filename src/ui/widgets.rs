@@ -7,11 +7,12 @@ pub(super) mod pane_grid;
 pub(super) mod scroll_glow;
 
 use crate::ui::theme;
+use crate::visuals::render::common::fill_bordered_rect;
 use iced::{
     Color, Element,
     Length::{Fill, Shrink},
     Padding, Rectangle, Renderer, Theme,
-    advanced::{Renderer as _, Widget, renderer::Quad},
+    advanced::Widget,
     alignment::{Horizontal, Vertical},
     mouse, padding,
     widget::{
@@ -148,12 +149,9 @@ impl<M> Widget<M, Theme, Renderer> for Frame<'_, M> {
         let top = header.center_y().round();
         let height = if this.open { bounds.y + bounds.height - top } else { 1.0 };
         let color = theme::frame_line(theme, this.toggles && cursor.is_over(header));
-        let line = Quad {
-            bounds: Rectangle { y: top, height, ..bounds },
-            border: iced::border::color(color).width(1),
-            ..Quad::default()
-        };
-        renderer.fill_quad(line, Color::TRANSPARENT);
+        let line = Rectangle { y: top, height, ..bounds };
+        let border = iced::border::color(color).width(1);
+        fill_bordered_rect(renderer, line, Color::TRANSPARENT, border, true);
         this.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
     });
 }

@@ -114,6 +114,12 @@ macro_rules! widget_method {
             iced::advanced::layout::Node::new($resolved)
         }
     };
+    (layout $size:expr) => {
+        $crate::macros::widget_method!(layout $size, |limits| {
+            let size: iced::Size<iced::Length> = $size;
+            limits.resolve(size.width, size.height, iced::Size::ZERO)
+        });
+    };
     (state $state:ty) => {
         fn tag(&self) -> iced::advanced::widget::tree::Tag {
             iced::advanced::widget::tree::Tag::of::<$state>()

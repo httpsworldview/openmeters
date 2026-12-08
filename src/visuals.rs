@@ -12,8 +12,7 @@ macro_rules! visualization_widget {
 
         impl<M> iced::advanced::widget::Widget<M, iced::Theme, iced::Renderer> for $widget<'_> {
             $crate::macros::widget_method!(layout
-                iced::Size::new(iced::Length::Fill, iced::Length::Fill),
-                |limits| limits.resolve(iced::Length::Fill, iced::Length::Fill, iced::Size::ZERO)
+                iced::Size::new(iced::Length::Fill, iced::Length::Fill)
             );
 
             $($crate::macros::widget_method!(update M; this; _, event, layout, cursor, _, _, shell, _ => {

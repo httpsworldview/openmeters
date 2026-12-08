@@ -12,7 +12,7 @@ use crate::util::audio::{
     Channel, DISPLAY_MIN_HZ, FrequencyScale, WindowKind, fmt_freq, smoothing_weight,
 };
 use crate::util::color::{color_to_rgba, with_alpha};
-use crate::util::lerp;
+use crate::util::{lerp, set_if_changed};
 use crate::visuals::options::{PeakLabelMode, SpectrumDisplayMode, SpectrumWeightingMode};
 use crate::visuals::palettes::{self, spectrum::SIZE as PALETTE_SIZE};
 use crate::visuals::render::common::{QuarterTurn, fill_rect, text as raw_text};
@@ -231,10 +231,9 @@ impl SpectrumState {
             reverse: self.settings.reverse_frequency,
             turn: self.turn(),
         };
-        if self.grid_layout_key == Some(key) {
+        if !set_if_changed(&mut self.grid_layout_key, Some(key)) {
             return;
         }
-        self.grid_layout_key = Some(key);
         self.grid_labels.clear();
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
             return;
@@ -449,10 +448,7 @@ struct Spectrum<'a> {
 
 impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrum<'_> {
     crate::macros::widget_method!(state Inspect);
-    crate::macros::widget_method!(layout
-        Size::new(Length::Fill, Length::Fill),
-        |limits| limits.resolve(Length::Fill, Length::Fill, Size::ZERO)
-    );
+    crate::macros::widget_method!(layout Size::new(Length::Fill, Length::Fill));
 
     crate::macros::widget_method!(update Message; _this; tree, event, layout, cursor, _, _, shell, _ => {
         if tree.state.downcast_mut::<Inspect>().update(event, cursor, layout.bounds()) {

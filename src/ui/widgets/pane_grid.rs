@@ -11,6 +11,7 @@ use iced::{Element, Event, Length, Point, Rectangle, Size, keyboard};
 
 use crate::domain::visuals::VisualKind;
 use crate::util::color::with_alpha;
+use crate::util::set_if_changed;
 use crate::visuals::render::common::{fill_bordered_rect, fill_rect};
 
 pub type Pane = VisualKind;
@@ -350,8 +351,7 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
 
 impl<'a, Message: 'a> PaneGrid<'a, Message> {
     fn hover(&self, state: &mut Interaction, pane: Option<Pane>, shell: &mut Shell<'_, Message>) {
-        if state.cursor_over != pane {
-            state.cursor_over = pane;
+        if set_if_changed(&mut state.cursor_over, pane) {
             shell.publish((self.on_hover)(pane));
         }
     }

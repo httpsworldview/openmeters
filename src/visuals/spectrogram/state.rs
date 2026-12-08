@@ -493,10 +493,7 @@ impl Spectrogram<'_> {
 
 impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrogram<'_> {
     crate::macros::widget_method!(state InteractionState);
-    crate::macros::widget_method!(layout
-        Size::new(Length::Fill, Length::Fill),
-        |limits| limits.resolve(Length::Fill, Length::Fill, Size::ZERO)
-    );
+    crate::macros::widget_method!(layout Size::new(Length::Fill, Length::Fill));
 
     crate::macros::widget_method!(update Message; this; tree, event, layout, cursor, _, _, shell, _ => {
         let st = tree.state.downcast_mut::<InteractionState>();

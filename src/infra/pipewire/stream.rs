@@ -11,7 +11,7 @@ use spa::buffer::ChunkFlags;
 use spa::buffer::meta::{MetaHeader, MetaHeaderFlags};
 use spa::pod::Pod;
 use std::cell::{Cell, RefCell};
-use std::io::{self, Cursor};
+use std::io::Cursor;
 use std::rc::Rc;
 use tracing::{error, info};
 
@@ -148,8 +148,7 @@ impl Session {
             .register()?;
 
         let format = format_pod(config.layout.positions())?;
-        let mut params =
-            [Pod::from_bytes(&format).ok_or_else(|| io::Error::other("invalid format pod"))?];
+        let mut params = [Pod::from_bytes(&format).ok_or("invalid format pod")?];
         let flags = pw::stream::StreamFlags::MAP_BUFFERS;
         stream.connect(spa::utils::Direction::Input, None, flags, &mut params)?;
         stream.set_active(true)?;

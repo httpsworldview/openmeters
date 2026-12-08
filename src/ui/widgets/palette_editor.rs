@@ -350,11 +350,10 @@ impl PaletteEditor {
             .align_y(Vertical::Center),
             area(Channel::SatVal),
             area(Channel::Hue),
-            column![
-                field("Hex", Element::new(HexInput(hex.into()))),
-                field("Opacity", opacity),
-            ]
-            .spacing(ui_theme::CONTROL_GAP),
+            form! {
+                field("Hex", Element::new(HexInput(hex.into())));
+                field("Opacity", opacity);
+            },
         ]
         .spacing(ui_theme::SECTION_GAP);
         Some(content.into())
@@ -396,8 +395,7 @@ struct Swatch {
 
 impl Widget<PaletteEvent, iced::Theme, iced::Renderer> for Swatch {
     crate::macros::widget_method!(layout
-        Size::new(Length::Fixed(SWATCH_SIZE.0), Length::Fixed(SWATCH_SIZE.1)),
-        |limits| limits.resolve(SWATCH_SIZE.0, SWATCH_SIZE.1, Size::ZERO)
+        Size::new(Length::Fixed(SWATCH_SIZE.0), Length::Fixed(SWATCH_SIZE.1))
     );
 
     crate::macros::widget_method!(draw this; _, renderer, theme, _, layout, _, _ => {
@@ -650,10 +648,7 @@ fn nearest_handle(
 impl Widget<PaletteEvent, iced::Theme, iced::Renderer> for &PaletteEditor {
     crate::macros::widget_method!(state Option<(usize, f32)>);
 
-    crate::macros::widget_method!(layout
-        Size::new(Length::Fill, Length::Fixed(TOTAL_HEIGHT)),
-        |limits| limits.resolve(Length::Fill, Length::Fixed(TOTAL_HEIGHT), Size::ZERO)
-    );
+    crate::macros::widget_method!(layout Size::new(Length::Fill, Length::Fixed(TOTAL_HEIGHT)));
 
     crate::macros::widget_method!(update PaletteEvent; this; tree, event, layout, cursor, _, _, shell, _ => {
         let editor = *this;
