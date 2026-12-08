@@ -171,6 +171,7 @@ new rebuild suffix. Try to avoid moving tags.
 ```text
 src/domain.rs              shared capture policy and visual identifiers
 src/dsp.rs                 AudioBlock and small DSP types
+src/macros.rs              choice enum, default struct, bounded value, and widget impl macros
 src/meter.rs               capture timeline, silence handling, and DSP batching
 src/util/                  low-level audio math, color, and musical helpers
 src/infra/pipewire/        owned PipeWire graph, tap policy, stream, and audio transport
