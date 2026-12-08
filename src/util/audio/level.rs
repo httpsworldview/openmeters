@@ -3,6 +3,7 @@
 
 pub const DB_FLOOR: f32 = -140.0;
 pub const LN_TO_DB: f32 = 4.342_944_8;
+pub const DB_TO_LOG2: f32 = 0.1 * core::f32::consts::LOG2_10;
 
 // Flush tiny normals too: stop recursive state well below audibility before it
 // becomes subnormal.
@@ -27,7 +28,6 @@ pub fn power_to_db(power: f32, floor: f32) -> f32 {
 }
 
 pub fn db_to_power(db: f32) -> f32 {
-    const DB_TO_LOG2: f32 = 0.1 * core::f32::consts::LOG2_10;
     (db * DB_TO_LOG2).exp2()
 }
 

@@ -6,9 +6,15 @@ const LN_TO_DB: f32 = 4.342944819;
 const DB_TO_LOG2: f32 = 0.3321928095;
 // Rg16Float cannot hold -140 dB power in one channel; G is a scaled fallback.
 const LOW_POWER_SCALE: f32 = 16777216.0;
-const INV_LOW_POWER_SCALE: f32 = 0.000000059604644775390625;
+const INV_LOW_POWER_SCALE: f32 = 1.0 / LOW_POWER_SCALE;
 const F16_MAX: f32 = 65504.0;
 const LOG_KNEE_HZ: f32 = 20.0;
+// Glasberg & Moore (1990).
+const ERB_SCALE: f32 = 21.4;
+const ERB_KNEE_HZ: f32 = 228.8;
+const TILT_PIVOT_HZ: f32 = 1000.0;
+const SCALE_LOGARITHMIC: u32 = 1u;
+const SCALE_ERB: u32 = 2u;
 
 const DB_STORE_LO: f32 = -144.0;
 const DB_STORE_HI: f32 = 12.0;
@@ -16,12 +22,11 @@ const DB_STORE_RANGE: f32 = DB_STORE_HI - DB_STORE_LO;
 
 const DB_ANALYSIS_FLOOR: f32 = -140.0;
 const DB_FLOOR_EPS: f32 = 0.01;
-// DB_ANALYSIS_FLOOR + DB_FLOOR_EPS in linear power.
-const ANALYSIS_POWER_EPS: f32 = 1.0023052e-14;
+const ANALYSIS_POWER_EPS: f32 = exp2((DB_ANALYSIS_FLOOR + DB_FLOOR_EPS) * DB_TO_LOG2);
 
 struct Uniforms {
     freq_axis: vec2<f32>,           // (scaled_min, inverse scaled display span)
-    freq_scale: u32,                // 0=linear, 1=log, 2=erb
+    freq_scale: u32,                // SCALE_LOGARITHMIC, SCALE_ERB, or linear
     points_per_col: u32,
 
     history_length: u32,
@@ -75,9 +80,8 @@ struct ReassignedPoint { time_offset: f32, freq_hz: f32, power: f32 }
 fn freq_to_norm(hz: f32) -> f32 {
     var scaled: f32;
     switch u.freq_scale {
-        case 1u: { scaled = asinh(hz / LOG_KNEE_HZ); }
-        // Glasberg & Moore (1990)
-        case 2u: { scaled = 21.4 * log(1.0 + hz / 228.8) * LOG10_E; }
+        case SCALE_LOGARITHMIC: { scaled = asinh(hz / LOG_KNEE_HZ); }
+        case SCALE_ERB: { scaled = ERB_SCALE * log(1.0 + hz / ERB_KNEE_HZ) * LOG10_E; }
         default: { scaled = hz; }
     }
     return (scaled - u.freq_axis.x) * u.freq_axis.y;
@@ -183,8 +187,8 @@ fn fs_clear() -> @location(0) vec2<f32> {
 fn norm_to_freq(norm: f32) -> f32 {
     let scaled = u.freq_axis.x + norm / u.freq_axis.y;
     switch u.freq_scale {
-        case 1u: { return LOG_KNEE_HZ * sinh(scaled); }
-        case 2u: { return 228.8 * (pow(10.0, scaled / 21.4) - 1.0); }
+        case SCALE_LOGARITHMIC: { return LOG_KNEE_HZ * sinh(scaled); }
+        case SCALE_ERB: { return ERB_KNEE_HZ * (pow(10.0, scaled / ERB_SCALE) - 1.0); }
         default: { return scaled; }
     }
 }
@@ -230,12 +234,12 @@ fn fs_classic(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> 
     let bin0 = u32(floor(bin_f));
     let bin1 = min(bin0 + 1u, max_bin);
     var mag = mix(unpack_mag(slot, bin0), unpack_mag(slot, bin1), fract(bin_f));
-    // dB/octave tilt relative to 1 kHz. Do not lift floor bins.
+    // dB/octave tilt about the pivot. Do not lift floor bins.
     if u.tilt_db != 0.0 {
         if !(mag > DB_ANALYSIS_FLOOR + DB_FLOOR_EPS) {
             return vec4<f32>(0.0);
         }
-        mag += u.tilt_db * log2(freq_hz / 1000.0);
+        mag += u.tilt_db * log2(freq_hz / TILT_PIVOT_HZ);
     }
     return shade_db(mag);
 }
@@ -258,7 +262,7 @@ fn fs_accum(in: AccumOutput) -> @location(0) vec2<f32> {
         if !(power > ANALYSIS_POWER_EPS) {
             return vec2<f32>(0.0);
         }
-        power *= exp2(u.tilt_db * log2(in.freq_hz / 1000.0) * DB_TO_LOG2);
+        power *= exp2(u.tilt_db * log2(in.freq_hz / TILT_PIVOT_HZ) * DB_TO_LOG2);
     }
     return vec2<f32>(power, power * LOW_POWER_SCALE);
 }

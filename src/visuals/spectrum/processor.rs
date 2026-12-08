@@ -4,8 +4,8 @@
 use crate::dsp::{AudioBlock, SampleRate};
 use crate::util::Finite;
 use crate::util::audio::{
-    Channel, DcHistory, FftSize, HopQueue, NegativeDb, Seconds, WindowKind, WindowedFft,
-    db_to_power, power_to_db, smoothing_weight,
+    Channel, DcHistory, FftSize, HopQueue, NegativeDb, Seconds, TILT_PIVOT_HZ, WindowKind,
+    WindowedFft, db_to_power, power_to_db, smoothing_weight,
 };
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
@@ -19,7 +19,6 @@ pub const DEFAULT_SPECTRUM_TIME_CONSTANT: Seconds = Seconds::must(0.03);
 pub const DEFAULT_SPECTRUM_PEAK_DECAY: Finite = Finite::must(12.0);
 const TRACE_COUNT: usize = 2;
 const WEIGHTING_COUNT: usize = 2;
-const TILT_PIVOT_HZ: f32 = 1_000.0;
 
 pub type SpectrumTraceSnapshot = [Vec<f32>; WEIGHTING_COUNT];
 
@@ -417,7 +416,7 @@ mod tests {
             } else {
                 sample_rate / config.fft_size.get() as f32
             };
-            let floor = config.floor_db.get() - tilt * (lifted_hz / 1_000.0).log2();
+            let floor = config.floor_db.get() - tilt * (lifted_hz / TILT_PIVOT_HZ).log2();
             assert_eq!(processor.queues[0].len(), if resize { 0 } else { 2 });
             let bins = config.fft_size.get() / 2 + 1;
             if resize {

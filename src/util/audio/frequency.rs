@@ -10,6 +10,10 @@ crate::macros::choice_enum!(#[derive(Default)] #[repr(u32)] pub enum FrequencySc
 });
 
 pub const LOG_KNEE_HZ: f32 = 20.0;
+// Glasberg & Moore (1990).
+pub const ERB_SCALE: f32 = 21.4;
+pub const ERB_KNEE_HZ: f32 = 228.8;
+pub const TILT_PIVOT_HZ: f32 = 1_000.0;
 // Lower display bound, independent of FFT bin spacing.
 pub const DISPLAY_MIN_HZ: f32 = 1.0;
 
@@ -28,7 +32,7 @@ impl FrequencyScale {
         match self {
             Self::Linear => hz,
             Self::Logarithmic => (hz / LOG_KNEE_HZ).asinh(),
-            Self::Erb => 21.4 * (1.0 + hz / 228.8).log10(),
+            Self::Erb => ERB_SCALE * (1.0 + hz / ERB_KNEE_HZ).log10(),
         }
     }
 
@@ -36,7 +40,7 @@ impl FrequencyScale {
         match self {
             Self::Linear => x,
             Self::Logarithmic => LOG_KNEE_HZ * x.sinh(),
-            Self::Erb => 228.8 * (10.0f32.powf(x / 21.4) - 1.0),
+            Self::Erb => ERB_KNEE_HZ * (10.0f32.powf(x / ERB_SCALE) - 1.0),
         }
     }
 }

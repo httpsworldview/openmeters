@@ -7,12 +7,15 @@ mod frequency;
 mod level;
 mod window;
 
-#[cfg(test)]
-pub(crate) use self::level::LN_TO_DB;
 pub use self::{
-    frequency::{DISPLAY_MIN_HZ, FrequencyScale},
+    frequency::{DISPLAY_MIN_HZ, FrequencyScale, TILT_PIVOT_HZ},
     level::{DB_FLOOR, db_to_power, power_to_db},
     window::{DcHistory, HopQueue, RealFftPair, WindowKind, WindowedFft, dc_power_scale},
+};
+#[cfg(test)]
+pub(crate) use self::{
+    frequency::{ERB_KNEE_HZ, ERB_SCALE, LOG_KNEE_HZ},
+    level::{DB_TO_LOG2, LN_TO_DB},
 };
 pub(crate) use self::{
     level::{flush_denormal_f32, flush_denormal_f64},
@@ -80,9 +83,6 @@ pub fn fmt_duration(seconds: f32) -> String {
     let seconds = seconds.round() as u64;
     format!("{} min {} s", seconds / 60, seconds % 60)
 }
-
-#[cfg(test)]
-pub use self::frequency::LOG_KNEE_HZ;
 
 #[cfg(test)]
 pub fn sine_wave(frequency: f32, sample_rate: f32, count: usize, amplitude: f32) -> Vec<f32> {

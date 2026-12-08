@@ -1249,14 +1249,23 @@ mod tests {
     #[test]
     fn shader_mirrors_the_constants_and_uniform_layout() {
         use super::super::processor::{CLASSIC_DB_STORE_HI, CLASSIC_DB_STORE_LO};
-        use crate::util::audio::{DB_FLOOR, LN_TO_DB, LOG_KNEE_HZ};
+        use crate::util::audio::{
+            DB_FLOOR, DB_TO_LOG2, ERB_KNEE_HZ, ERB_SCALE, FrequencyScale, LN_TO_DB, LOG_KNEE_HZ,
+            TILT_PIVOT_HZ,
+        };
         use crate::visuals::render::common::{shader_constant, shader_module};
         use wgpu::naga::Literal::{F32, U32};
 
         let module = shader_module(include_str!("../render/shaders/spectrogram.wgsl"));
         for (name, value) in [
             ("LOG_KNEE_HZ", F32(LOG_KNEE_HZ)),
+            ("ERB_SCALE", F32(ERB_SCALE)),
+            ("ERB_KNEE_HZ", F32(ERB_KNEE_HZ)),
+            ("TILT_PIVOT_HZ", F32(TILT_PIVOT_HZ)),
+            ("SCALE_LOGARITHMIC", U32(FrequencyScale::Logarithmic as u32)),
+            ("SCALE_ERB", U32(FrequencyScale::Erb as u32)),
             ("LN_TO_DB", F32(LN_TO_DB)),
+            ("DB_TO_LOG2", F32(DB_TO_LOG2)),
             ("DB_STORE_LO", F32(CLASSIC_DB_STORE_LO)),
             ("DB_STORE_HI", F32(CLASSIC_DB_STORE_HI)),
             ("DB_ANALYSIS_FLOOR", F32(DB_FLOOR)),
