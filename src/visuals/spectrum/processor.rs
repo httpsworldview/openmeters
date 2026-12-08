@@ -158,14 +158,6 @@ impl SpectrumProcessor {
             db.resize(bins, floor);
         }
         self.levels = Default::default();
-        self.update_state_floor();
-    }
-
-    fn update_state_floor(&mut self) {
-        let state_floor = smoothing_state_floor(&self.a_weighting_db, self.capture_floor());
-        for levels in &mut self.levels {
-            levels.state_floor = state_floor;
-        }
     }
 
     fn averaging(&self) -> AveragingMode {
@@ -276,8 +268,6 @@ impl SpectrumProcessor {
             != std::mem::discriminant(&config.averaging)
         {
             self.reset_level_buffers();
-        } else if old.floor_db != config.floor_db || old.tilt_db != config.tilt_db {
-            self.update_state_floor();
         }
     }
 }
@@ -286,7 +276,6 @@ impl SpectrumProcessor {
 struct SpectrumLevelBuffers {
     // An f32 average stalls short of its target once each step falls under half an ulp.
     smoothed_power: Vec<f64>,
-    state_floor: f32,
 }
 
 fn smoothing_state_floor(weighting_db: &[f32], floor: f32) -> f32 {
@@ -311,7 +300,7 @@ impl SpectrumLevelBuffers {
             self.smoothed_power
                 .extend(powers.iter().map(|&power| f64::from(power)));
         }
-        let state_floor = f64::from(self.state_floor);
+        let state_floor = f64::from(smoothing_state_floor(weighting_db, floor));
         match mode {
             // A released hold leaves peaks that the next one must not start from.
             AveragingMode::None => self.smoothed_power.clear(),
@@ -434,10 +423,6 @@ mod tests {
                 assert_eq!(processor.snapshot.frequency_bins, previous.frequency_bins);
                 assert_eq!(processor.snapshot.traces, previous.traces);
             }
-            assert_eq!(
-                processor.levels[0].state_floor,
-                smoothing_state_floor(&processor.a_weighting_db, floor),
-            );
             assert!(
                 processor
                     .levels
@@ -722,7 +707,6 @@ mod tests {
         ] {
             let mut buffers = SpectrumLevelBuffers {
                 smoothed_power: vec![f64::from(db_to_power(-101.0)), 0.0],
-                state_floor: smoothing_state_floor(&[0.0, 1.2], -100.0),
             };
             let mut outputs = [vec![-100.0; 2], vec![-100.0; 2]];
             for _ in 0..20 {
