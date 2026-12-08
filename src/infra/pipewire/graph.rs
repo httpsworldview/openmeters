@@ -493,11 +493,11 @@ fn metadata_name(type_hint: Option<&str>, value: &str) -> Option<Arc<str>> {
     let json = type_hint.is_some_and(|hint| hint.eq_ignore_ascii_case("Spa:String:JSON"))
         || value.starts_with('{');
     if !json {
-        return (!value.is_empty()).then(|| value.into());
+        return arc_property(Some(value));
     }
     match serde_json::from_str::<serde_json::Value>(value).ok()? {
-        serde_json::Value::Object(map) => map.get("name")?.as_str().map(Arc::from),
-        serde_json::Value::String(value) => Some(value.into()),
+        serde_json::Value::Object(map) => arc_property(map.get("name")?.as_str()),
+        serde_json::Value::String(value) => arc_property(Some(&value)),
         _ => None,
     }
 }
