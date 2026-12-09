@@ -32,7 +32,7 @@ struct Uniforms {
     history_length: u32,
     col_count: u32,
     rotation: u32,
-    ring_origin: u32,               // reassigned: frame x is stored at texel (x + ring_origin) % ring_width
+    ring_origin: u32,               // reassigned: scrolled x is stored at texel (x + ring_origin) % ring_width
 
     bounds: vec4<f32>,              // (x, y, w, h) physical pixels
     clip_scale: vec2<f32>,          // (2/viewport_w, 2/viewport_h)
@@ -49,8 +49,10 @@ struct Uniforms {
     page_slot_mask: u32,
     scroll_phase: f32,              // reassigned: splat x offset that keeps scrolls whole-pixel
     ring_width: u32,                // reassigned: accumulation width, the view plus a margin
-    image_start: f32,               // reassigned: frame x where the accumulation starts showing
+    image_start: f32,               // reassigned: scrolled x where the accumulation starts showing
     page_shift: u32,                // reassigned: where a page tag's stride begins
+    loop_offsets: vec2<f32>,        // reassigned: frame x to scrolled x, left and right of the loop cursor
+    loop_columns: vec2<u32>,        // classic: (the loop cursor's column, period); period 0 scrolls
 
     // (pos1, pos2, pos3, spread0), (spread1, spread2, spread3, spread4).
     // Stops 0 and 4 are constant 0.0 / 1.0
@@ -62,13 +64,6 @@ struct AccumOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) power: f32,
     @location(1) @interpolate(flat) freq_hz: f32,
-}
-
-struct ResolveOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) accum_pos: vec2<f32>,
-    // (origin, width) of the accumulation ring
-    @location(1) @interpolate(flat) ring: vec2<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -159,19 +154,8 @@ fn vs_accum(
 }
 
 @vertex
-fn vs_classic(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
+fn vs_bounds(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
     return quad_clip((quad_corner(vertex) + vec2<f32>(0.5)) * u.bounds.zw);
-}
-
-@vertex
-fn vs_resolve(@builtin(vertex_index) vertex: u32) -> ResolveOutput {
-    let local = (quad_corner(vertex) + vec2<f32>(0.5)) * u.bounds.zw;
-    let ext = extents();
-    // Cover only the image: texels left of it may hold splats of evicted columns.
-    var frame = unrotate(local, ext);
-    frame.x = max(frame.x, min(u.image_start, ext.x));
-    let ring = vec2<f32>(f32(u.ring_origin), f32(u.ring_width));
-    return ResolveOutput(quad_clip(rotate(frame, ext)), frame, ring);
 }
 
 @vertex
@@ -202,25 +186,22 @@ fn unrotate(local: vec2<f32>, ext: vec2<f32>) -> vec2<f32> {
     }
 }
 
-fn rotate(frame: vec2<f32>, ext: vec2<f32>) -> vec2<f32> {
-    switch u.rotation {
-        case 1u: { return vec2<f32>(ext.y - frame.y, frame.x); }
-        case 2u: { return ext - frame; }
-        case 3u: { return vec2<f32>(frame.y, ext.x - frame.x); }
-        default: { return frame; }
-    }
-}
-
 @fragment
 fn fs_classic(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let ext = extents();
     let pos = unrotate(position.xy - u.bounds.xy, ext);
-    let age_f = floor((ext.x - pos.x) / u.scale_factor);
-    if age_f < 0.0 || age_f >= f32(u.col_count) {
+    var age = u32((ext.x - pos.x) / u.scale_factor);
+    let period = u.loop_columns.y;
+    if period != 0u {
+        // Columns tile the frame from its left edge, the newest left of the cursor.
+        let column = u32(pos.x / u.scale_factor) % period;
+        age = (u.loop_columns.x + period - 1u - column) % period;
+    }
+    if age >= u.col_count {
         return vec4<f32>(0.0);
     }
     let hl = u.history_length;
-    let slot = (u.newest_col + hl - u32(age_f)) % hl;
+    let slot = (u.newest_col + hl - age) % hl;
 
     let zoomed = 1.0 - pos.y / ext.y;
     let freq_norm = u.uv_y_range.x + zoomed / u.inv_uv_range;
@@ -268,9 +249,19 @@ fn fs_accum(in: AccumOutput) -> @location(0) vec2<f32> {
 }
 
 @fragment
-fn fs_resolve(in: ResolveOutput) -> @location(0) vec4<f32> {
-    let x = in.accum_pos.x + in.ring.x;
-    let texel = vec2<i32>(vec2<f32>(select(x, x - in.ring.y, x >= in.ring.y), in.accum_pos.y));
+fn fs_resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let ext = extents();
+    let pos = unrotate(position.xy - u.bounds.xy, ext);
+    // The rounded loop offsets differ by up to ceil(ext.x), so wrapping there keeps x >= 0.
+    let shifted = pos.x + u.loop_offsets.x;
+    let scrolled = select(shifted, pos.x + u.loop_offsets.y, shifted >= ceil(ext.x));
+    // Show only the image: texels left of it may hold splats of evicted columns.
+    if scrolled < u.image_start {
+        return vec4<f32>(0.0);
+    }
+    let x = scrolled + f32(u.ring_origin);
+    let width = f32(u.ring_width);
+    let texel = vec2<i32>(vec2<f32>(select(x, x - width, x >= width), pos.y));
     let scaled = textureLoad(accum_tex, texel, 0).rg;
     let scaled_low_power = scaled.g > 0.0 && scaled.g < F16_MAX;
     let power = select(scaled.r, scaled.g * INV_LOW_POWER_SCALE, scaled_low_power)

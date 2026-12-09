@@ -249,6 +249,7 @@ visual_settings!(SpectrogramSettings from SpectrogramConfig {
     tilt_db: Finite = Finite::must(4.5),
     piano_roll_overlay: PianoRollOverlay = PianoRollOverlay::default(),
     rotation: i8 = 0,
+    looping: bool = false,
 });
 
 visual_settings!(StereometerSettings from StereometerConfig {

@@ -25,6 +25,7 @@ settings_messages!(pane, settings, value {
     FloorDb(f32) => settings.floor_db.set(value);
     TiltDb(f32) => settings.tilt_db.set(value);
     Rotation(i8) => set(&mut settings.rotation, value);
+    Looping(bool) => set(&mut settings.looping, value);
     ZeroPadding(usize) => set(&mut settings.zero_padding_factor, value);
     PianoRoll(PianoRollOverlay) => set(&mut settings.piano_roll_overlay, value);
 });
@@ -43,6 +44,7 @@ settings_view! {
         slider!("Floor", settings.floor_db.get(), DB_FLOOR_RANGE, FloorDb, "{:.0} dB");
         tilt_slider(settings.tilt_db.get(), TiltDb);
         quarter_turn_slider(settings.rotation, Rotation);
+        toggle("Loop", settings.looping, Looping);
     );
     "Analysis" [[
         Some(chip(format!("FFT {}", settings.fft_size.get()))),

@@ -73,6 +73,7 @@ pub struct SpectrogramParams {
     pub tilt_db: f32,
     pub uv_y_range: [f32; 2],
     pub turn: QuarterTurn,
+    pub looping: Option<(f32, f64)>,
 }
 
 impl SpectrogramParams {
@@ -117,7 +118,11 @@ impl Primitive for SpectrogramParams {
             && uniforms.accumulation_key() == old.accumulation_key()
             && uniforms.col_count == (old.col_count + columns).min(hl)
             && uniforms.newest_col == (old.newest_col + columns) % hl;
-        res.plan(&mut uniforms, appended.then_some(columns));
+        res.columns += u64::from(columns);
+        res.plan(&mut uniforms, appended);
+        if let Some((period, position)) = self.looping {
+            uniforms.set_loop(self.col_kind, period, position);
+        }
         if crate::util::set_if_changed(&mut res.uniform_cache, uniforms) {
             queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         }
@@ -147,12 +152,11 @@ impl Primitive for SpectrogramParams {
                 match std::mem::replace(&mut state.pending, Pending::Idle) {
                     Pending::Idle => {}
                     Pending::Redraw => r.accumulate(pipeline, encoder, accum, None, counts),
-                    Pending::Scroll { scroll, .. } => {
+                    Pending::Scroll(scroll) => {
                         r.accumulate(pipeline, encoder, accum, Some(&scroll), counts);
                     }
                 }
-                state.origin = r.uniform_cache.ring_origin;
-                state.phase = r.uniform_cache.scroll_phase;
+                (state.origin, state.columns) = (r.uniform_cache.ring_origin, r.columns);
                 (&pipeline.resolve, &accum.bg)
             }
             RingStorage::Classic { .. } if self.points_per_column < 2 => return,
@@ -210,6 +214,8 @@ mirrored_struct! {
         ring_width: u32,
         image_start: f32,
         page_shift: u32,
+        loop_offsets: [f32; 2],
+        loop_columns: [u32; 2],
         stops: [[f32; 4]; 2],
         palette: [[f32; 4]; SPECTROGRAM_PALETTE_SIZE],
     }
@@ -240,6 +246,24 @@ impl Uniforms {
             self.scale_factor,
             self.tilt_db,
         )
+    }
+
+    fn set_loop(&mut self, kind: ColumnKind, period: f32, position: f64) {
+        match kind {
+            ColumnKind::Classic => {
+                let column = position.rem_euclid(f64::from(period));
+                self.loop_columns = [column as u32, period as u32];
+            }
+            ColumnKind::Reassigned => {
+                let width = f64::from(self.extents()[0]);
+                let sf = f64::from(self.scale_factor);
+                let phase = f64::from(self.scroll_phase);
+                let cursor = (position * sf + phase).rem_euclid(width);
+                let wrapped = cursor - phase < f64::from(self.live_columns()) * sf;
+                let right = if wrapped { -cursor } else { -2.0 * width };
+                self.loop_offsets = [width - cursor, right].map(|x| (x + 0.5).floor() as f32);
+            }
+        }
     }
 
     fn from_params(p: &SpectrogramParams, viewport: [f32; 2], sf: f32) -> Self {
@@ -276,6 +300,8 @@ impl Uniforms {
             ring_width: 0,
             image_start: 0.0,
             page_shift: hl.next_power_of_two().trailing_zeros(),
+            loop_offsets: [0.0; 2],
+            loop_columns: [0; 2],
             stops: [
                 [pos1, pos2, pos3, spread0],
                 [spread1, spread2, spread3, spread4],
@@ -366,14 +392,14 @@ impl primitive::Pipeline for Pipeline {
             contents: bytemuck::cast_slice(&indices),
             usage: wgpu::BufferUsages::INDEX,
         });
-        let pipeline = |label, vertex_entry, fragment_entry, data: &DataLayout| {
+        let pipeline = |label, fragment_entry, data: &DataLayout| {
             create_render_pipeline(
                 device,
                 format,
                 RenderPipelineSpec {
                     label,
                     shader: &shader,
-                    vertex_entry,
+                    vertex_entry: "vs_bounds",
                     topology: wgpu::PrimitiveTopology::TriangleStrip,
                     fragment_entry,
                     buffers: &[],
@@ -386,13 +412,11 @@ impl primitive::Pipeline for Pipeline {
         Self {
             resolve: pipeline(
                 "Spectrogram resolve pipeline",
-                "vs_resolve",
                 "fs_resolve",
                 &layouts.resolve,
             ),
             classic: pipeline(
                 "Spectrogram classic pipeline",
-                "vs_classic",
                 "fs_classic",
                 &layouts.classic,
             ),
@@ -701,23 +725,17 @@ enum Pending {
     Idle,
     #[default]
     Redraw,
-    // `columns` appended, and the scroll that splats them in place.
-    Scroll {
-        columns: u32,
-        scroll: Scroll,
-    },
+    Scroll(Scroll),
 }
 
-// Moves the ring origin to `origin` and the splats to `phase`, clears the right strip, then
-// splats each piece within its scissor.
+// Moves the origin to `origin`, clears the right strip, then splats each piece in its scissor.
 struct Scroll {
     origin: u32,
-    phase: f32,
     pieces: Vec<Piece>,
 }
 
 struct Piece {
-    // Frame pixel columns, stored one texture width left when `wrapped`.
+    // Scrolled pixel columns, stored one texture width left when `wrapped`.
     px: Range<u32>,
     wrapped: bool,
     // The right strip is cleared; the rest of the image keeps its scrolled content.
@@ -729,9 +747,9 @@ struct Piece {
 #[derive(Default)]
 struct Accumulation {
     pending: Pending,
-    // Ring origin and scroll phase left by the last accumulation.
+    // Ring origin left by the last accumulation, and the columns uploaded by then.
     origin: u32,
-    phase: f32,
+    columns: u64,
 }
 
 struct AccumTarget {
@@ -747,6 +765,7 @@ struct Resources {
     uniform_cache: Uniforms,
     ring: ColumnRing,
     accum: Option<AccumTarget>,
+    columns: u64,
     classic_upload_scratch: Vec<u16>,
     // Per slot splat x extent in columns, and the farthest right edge among them.
     spans: Vec<[f32; 2]>,
@@ -771,13 +790,14 @@ impl Resources {
             uniform_cache: Uniforms::zeroed(),
             ring,
             accum: None,
+            columns: 0,
             classic_upload_scratch: Vec::new(),
             spans: vec![NO_SPAN; p.ring_capacity as usize],
             reach: f32::NEG_INFINITY,
         }
     }
 
-    fn plan(&mut self, u: &mut Uniforms, appended: Option<u32>) {
+    fn plan(&mut self, u: &mut Uniforms, appended: bool) {
         let (spans, Some(accum)) = (&self.spans, &mut self.accum) else {
             return;
         };
@@ -785,21 +805,13 @@ impl Resources {
             crate::util::unpoison(accum.state.get_mut()),
             accum.tex.width(),
         );
-        let owed = match s.pending {
-            Pending::Idle => Some(0),
-            Pending::Redraw => None,
-            Pending::Scroll { columns, .. } => Some(columns),
-        };
-        s.pending = match owed.zip(appended) {
+        u.scroll_phase = scroll_pixels(self.columns, u.scale_factor).1 as f32;
+        let scrollable = appended && !matches!(s.pending, Pending::Redraw);
+        s.pending = match scrollable.then_some(self.columns - s.columns) {
             None => Pending::Redraw,
-            Some((0, 0)) => Pending::Idle,
-            Some((owed, appended)) => {
-                let columns = owed.saturating_add(appended);
-                match plan_scroll(spans, self.reach, u, s, width, columns) {
-                    Some(scroll) => Pending::Scroll { columns, scroll },
-                    None => Pending::Redraw,
-                }
-            }
+            Some(0) => Pending::Idle,
+            Some(_) => plan_scroll(spans, self.reach, u, s, width, self.columns)
+                .map_or(Pending::Redraw, Pending::Scroll),
         };
         if matches!(s.pending, Pending::Redraw) {
             // Uploads only extend the reach; a redraw is the time to tighten it.
@@ -808,10 +820,10 @@ impl Resources {
                 .map(|span| span[1])
                 .fold(f32::NEG_INFINITY, f32::max);
         }
-        (u.ring_origin, u.scroll_phase) = match &s.pending {
-            Pending::Idle => (s.origin, s.phase),
-            Pending::Redraw => (0, s.phase),
-            Pending::Scroll { scroll, .. } => (scroll.origin, scroll.phase),
+        u.ring_origin = match &s.pending {
+            Pending::Idle => s.origin,
+            Pending::Redraw => 0,
+            Pending::Scroll(scroll) => scroll.origin,
         };
         u.ring_width = width;
         u.image_start = image_start(u, self.reach);
@@ -1114,16 +1126,23 @@ fn time_span(points: &[SpectrogramPoint]) -> [f32; 2] {
     lanes.into_iter().chain(times).fold(NO_SPAN, merge)
 }
 
-// First frame column of the image, where the resolve starts showing it: evicted columns splat
-// only left of it. It is past zero only when the history budget keeps fewer columns than the
-// view spans, and it never decreases between redraws, as the reach only grows.
+// First scrolled column of the image, where the resolve starts showing it: evicted columns
+// splat only left of it. It is past zero only when the history budget keeps fewer columns than
+// the view spans, and it never decreases between redraws, as the reach only grows.
 fn image_start(u: &Uniforms, reach: f32) -> f32 {
     // Rightmost evicted splat edge at any phase.
     let edge = u.extents()[0] + 0.5 - (u.history_length as f32 - reach) * u.scale_factor;
     edge.ceil().max(0.0)
 }
 
-// Plans scrolling the accumulation `last` left by `columns` appended columns; None when the
+// Whole pixels that `columns` uploaded columns scroll, and the phase that carries the remainder,
+// within half a pixel. In f64, as f32 loses the fraction once the columns run long.
+fn scroll_pixels(columns: u64, sf: f32) -> (f64, f64) {
+    let exact = columns as f64 * f64::from(sf);
+    (exact.round(), exact.round() - exact)
+}
+
+// Plans scrolling the accumulation `last` left to hold `columns` uploaded columns; None when the
 // image would not span the scroll, or a full redraw would splat no more columns.
 fn plan_scroll(
     spans: &[[f32; 2]],
@@ -1131,21 +1150,17 @@ fn plan_scroll(
     u: &Uniforms,
     last: &Accumulation,
     width: u32,
-    columns: u32,
+    columns: u64,
 ) -> Option<Scroll> {
     let (hl, sf, live) = (u.history_length, u.scale_factor, u.live_columns());
-    // Scroll whole pixels and carry the remainder in the phase, within half a pixel.
-    let advance = columns as f32 * sf;
-    let shift = (advance - last.phase).round();
-    let phase = last.phase + shift - advance;
-    let ext_x = u.extents()[0] - phase;
-    let start = image_start(u, reach);
-    if start >= width as f32 - shift {
+    let shift = (scroll_pixels(columns, sf).0 - scroll_pixels(last.columns, sf).0) as u32;
+    let ext_x = u.extents()[0] - u.scroll_phase;
+    let start = image_start(u, reach) as u32;
+    if start >= width.saturating_sub(shift) {
         return None;
     }
-    let (shift, start) = (shift as u32, start as u32);
     let (origin, right) = ((last.origin + shift) % width, width - shift);
-    // Frame columns from `cut` on wrap past the texture edge.
+    // Scrolled columns from `cut` on wrap past the texture edge.
     let cut = width - origin;
     let mut pieces: Vec<Piece> = [(start..right, false), (right..width, true)]
         .into_iter()
@@ -1164,7 +1179,8 @@ fn plan_scroll(
         .filter(|piece| !piece.px.is_empty())
         .collect();
     // Only new columns: the ring margin keeps the right strip past older splats.
-    for age in (0..columns.min(live)).rev() {
+    let new = (columns - last.columns).min(u64::from(live)) as u32;
+    for age in (0..new).rev() {
         let slot = (u.newest_col + hl - age) % hl;
         let [lo, hi] = spans[slot as usize].map(|edge| ext_x - (age as f32 - edge) * sf);
         for piece in &mut pieces {
@@ -1181,11 +1197,7 @@ fn plan_scroll(
         .flat_map(|piece| &piece.runs)
         .map(|run| run.len())
         .sum();
-    (drawn < live as usize).then_some(Scroll {
-        origin,
-        phase,
-        pieces,
-    })
+    (drawn < live as usize).then_some(Scroll { origin, pieces })
 }
 
 fn create_ring(
@@ -1325,7 +1337,7 @@ mod tests {
         for sf in [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
             for tenths in 10..20_000 {
                 let width = tenths as f32 / 10.0;
-                let requested = width.round() as usize;
+                let requested = width.ceil() as usize;
                 let u = Uniforms {
                     bounds: [0.0, 0.0, width * sf, sf],
                     history_length: history_columns(ColumnKind::Reassigned, 1, requested) as u32,
@@ -1333,6 +1345,88 @@ mod tests {
                     ..Uniforms::zeroed()
                 };
                 assert_eq!(image_start(&u, reach), 0.0, "{width} wide at scale {sf}");
+            }
+        }
+    }
+
+    #[test]
+    fn looping_keeps_drawn_pixels_on_their_texels() {
+        let hl = 1024;
+        let spans = vec![NO_SPAN; hl as usize];
+        for sf in [1.0, 1.1, 1.25, 4.0 / 3.0, 1.5, 1.75, 2.0] {
+            // The first begins empty, and 102 columns leave its cursor a fraction of a pixel from
+            // the far edge: at some scales the phase carries it around before they span the frame.
+            for (width, edge, start) in [(102.2, 0.0, 0.0), (333.3, 0.3, 1e6 + 57.37)] {
+                let ext: f32 = width * sf;
+                // The frame plus a margin that holds any scroll below.
+                let ring = ext.ceil() as u32 + 32;
+                let mut u = Uniforms {
+                    bounds: [0.0, 0.0, ext, sf],
+                    history_length: hl,
+                    col_count: (start as u32).min(hl),
+                    scale_factor: sf,
+                    ..Uniforms::zeroed()
+                };
+                // Pixel centers in the frame, as fs_resolve reads them.
+                let pixels: Vec<f32> = (0..=ext.ceil() as u32)
+                    .map(|px| px as f32 + 0.5 - edge)
+                    .filter(|x| (0.0..ext).contains(x))
+                    .collect();
+                let texels = |u: &Uniforms, origin: u32| -> Vec<Option<u32>> {
+                    let [left, right] = u.loop_offsets;
+                    let read = |x: f32| {
+                        let shifted = x + left;
+                        let scrolled = if shifted >= ext.ceil() {
+                            x + right
+                        } else {
+                            shifted
+                        };
+                        (scrolled >= 0.0).then(|| (scrolled + origin as f32) as u32 % ring)
+                    };
+                    pixels.iter().map(|&x| read(x)).collect()
+                };
+                let cursor = |position: f64, columns: u64| {
+                    position * f64::from(sf) + scroll_pixels(columns, sf).1
+                };
+                let (mut last, mut position) = (Accumulation::default(), start);
+                u.set_loop(ColumnKind::Reassigned, width, position);
+                let mut before = texels(&u, last.origin);
+                for columns in [1_u32, 2, 3, 1, 5].into_iter().cycle().take(600) {
+                    let from = cursor(position, last.columns);
+                    position += f64::from(columns);
+                    let columns = last.columns + u64::from(columns);
+                    u.col_count = (position as u32).min(hl);
+                    u.scroll_phase = scroll_pixels(columns, sf).1 as f32;
+                    let scroll = plan_scroll(&spans, f32::NEG_INFINITY, &u, &last, ring, columns)
+                        .expect("a scroll");
+                    u.set_loop(ColumnKind::Reassigned, width, position);
+                    let after = texels(&u, scroll.origin);
+                    let to = cursor(position, columns);
+                    let swept = to - from;
+                    // Past the first lap, give or take a column, every pixel shows the image.
+                    assert!(
+                        position < f64::from(width) + 1.0 || after.iter().all(Option::is_some),
+                        "{width} wide at scale {sf}, position {position}: a pixel shows nothing"
+                    );
+                    // Pixels the cursor did not pass keep their texels. The offsets round, and wrap
+                    // at the frame's last texel, so its pass reaches from half a pixel behind it to
+                    // a pixel and a half ahead.
+                    for ((&x, old), new) in pixels.iter().zip(&before).zip(&after) {
+                        let past = (f64::from(x) - from + 0.5).rem_euclid(f64::from(ext));
+                        assert!(
+                            past <= swept + 2.0 || old == new,
+                            "{width} wide at scale {sf}, position {position}: x {x} moved"
+                        );
+                        // In the first lap, give or take a column, those ahead of it show nothing.
+                        assert!(
+                            position + 1.0 >= f64::from(width)
+                                || f64::from(x) < to + 1.5
+                                || new.is_none(),
+                            "{width} wide at scale {sf}, position {position}: x {x} shows"
+                        );
+                    }
+                    (last.origin, last.columns, before) = (scroll.origin, columns, after);
+                }
             }
         }
     }

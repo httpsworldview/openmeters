@@ -54,6 +54,8 @@ open an issue or pull request.
     frequency" mode, or MiniMeters' "Sharper" mode.)
   - Click-and-hold crosshair with frequency, note, and time tooltip.
   - Piano-roll overlay.
+  - Loop mode: overwrites the oldest columns instead of scrolling. A
+    more static, less distracting view.
   - Frequency-axis zoom and pan.
   - ERB, logarithmic, and linear frequency scales.
   - Adjustable color map, stop positions, and stop spreads.
