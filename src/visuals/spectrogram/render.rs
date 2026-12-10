@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, Weak};
 use wgpu::util::DeviceExt as _;
 
 use crate::visuals::render::common::{
-    QuarterTurn, RenderPipelineSpec, begin_pass, create_buffer, create_render_pipeline,
+    LoopCursor, QuarterTurn, RenderPipelineSpec, begin_pass, create_buffer, create_render_pipeline,
 };
 
 use super::processor::{
@@ -73,7 +73,7 @@ pub struct SpectrogramParams {
     pub tilt_db: f32,
     pub uv_y_range: [f32; 2],
     pub turn: QuarterTurn,
-    pub looping: Option<(f32, f64)>,
+    pub looping: Option<LoopCursor>,
 }
 
 impl SpectrogramParams {
@@ -120,8 +120,8 @@ impl Primitive for SpectrogramParams {
             && uniforms.newest_col == (old.newest_col + columns) % hl;
         res.columns += u64::from(columns);
         res.plan(&mut uniforms, appended);
-        if let Some((period, position)) = self.looping {
-            uniforms.set_loop(self.col_kind, period, position);
+        if let Some(cursor) = self.looping {
+            uniforms.set_loop(self.col_kind, cursor);
         }
         if crate::util::set_if_changed(&mut res.uniform_cache, uniforms) {
             queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -248,17 +248,16 @@ impl Uniforms {
         )
     }
 
-    fn set_loop(&mut self, kind: ColumnKind, period: f32, position: f64) {
+    fn set_loop(&mut self, kind: ColumnKind, looping: LoopCursor) {
         match kind {
             ColumnKind::Classic => {
-                let column = position.rem_euclid(f64::from(period));
-                self.loop_columns = [column as u32, period as u32];
+                self.loop_columns = [looping.column() as u32, looping.period as u32];
             }
             ColumnKind::Reassigned => {
                 let width = f64::from(self.extents()[0]);
                 let sf = f64::from(self.scale_factor);
                 let phase = f64::from(self.scroll_phase);
-                let cursor = (position * sf + phase).rem_euclid(width);
+                let cursor = (looping.position * sf + phase).rem_euclid(width);
                 let wrapped = cursor - phase < f64::from(self.live_columns()) * sf;
                 let right = if wrapped { -cursor } else { -2.0 * width };
                 self.loop_offsets = [width - cursor, right].map(|x| (x + 0.5).floor() as f32);
@@ -1388,8 +1387,12 @@ mod tests {
                 let cursor = |position: f64, columns: u64| {
                     position * f64::from(sf) + scroll_pixels(columns, sf).1
                 };
+                let looping = |position| LoopCursor {
+                    period: f64::from(width),
+                    position,
+                };
                 let (mut last, mut position) = (Accumulation::default(), start);
-                u.set_loop(ColumnKind::Reassigned, width, position);
+                u.set_loop(ColumnKind::Reassigned, looping(position));
                 let mut before = texels(&u, last.origin);
                 for columns in [1_u32, 2, 3, 1, 5].into_iter().cycle().take(600) {
                     let from = cursor(position, last.columns);
@@ -1399,7 +1402,7 @@ mod tests {
                     u.scroll_phase = scroll_pixels(columns, sf).1 as f32;
                     let scroll = plan_scroll(&spans, f32::NEG_INFINITY, &u, &last, ring, columns)
                         .expect("a scroll");
-                    u.set_loop(ColumnKind::Reassigned, width, position);
+                    u.set_loop(ColumnKind::Reassigned, looping(position));
                     let after = texels(&u, scroll.origin);
                     let to = cursor(position, columns);
                     let swept = to - from;

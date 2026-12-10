@@ -3,7 +3,7 @@
 
 use super::{set, settings_messages, settings_pane, settings_view};
 use crate::persistence::settings::WaveformSettings;
-use crate::ui::widgets::{SliderRange, palette_editor::PaletteEditor, pick};
+use crate::ui::widgets::{SliderRange, palette_editor::PaletteEditor, pick, toggle};
 use crate::util::audio::Channel;
 use crate::visuals::options::{WaveformColorMode, WaveformHistoryMode};
 
@@ -37,6 +37,7 @@ settings_messages!(pane, settings, value {
         changed
     };
     HistoryMode(WaveformHistoryMode) => set(&mut settings.history_mode, value);
+    Looping(bool) => set(&mut settings.looping, value);
 });
 
 settings_view! {
@@ -47,6 +48,7 @@ settings_view! {
     );
     "Display" => form!(
         slider!("Scroll speed", settings.scroll_speed.get(), SPEED_RANGE, ScrollSpeed, "{:.0} px/s");
+        toggle("Loop", settings.looping, Looping);
         pick("Color mode", WaveformColorMode::ALL, settings.color_mode, ColorMode);
         pick("History", WaveformHistoryMode::ALL, settings.history_mode, HistoryMode);
         (settings.history_mode != WaveformHistoryMode::Off).then(|| slider!(

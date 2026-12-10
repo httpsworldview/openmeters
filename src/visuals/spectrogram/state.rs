@@ -15,7 +15,7 @@ use crate::util::{
 use crate::visuals::options::PianoRollOverlay;
 use crate::visuals::palettes;
 use crate::visuals::render::common::{
-    QuarterTurn, fill_bordered_rect, fill_rect, scroll_delta_lines, text as raw_text,
+    LoopCursor, QuarterTurn, fill_bordered_rect, fill_rect, scroll_delta_lines, text as raw_text,
 };
 use crate::visuals::render::readout::{self, Inspect, Readout};
 use iced::advanced::graphics::text::Paragraph;
@@ -67,8 +67,7 @@ crate::macros::default_struct! {
         slot_counts: Arc<[u32]> = Arc::from([]),
         pending: Arc<Mutex<PendingColumns>> = Arc::default(),
         quiescent_columns: u32 = 0,
-        // As SpectrogramParams::looping; the position advances with each column.
-        looping: Option<(f32, f64)> = None,
+        looping: Option<LoopCursor> = None,
     }
 }
 
@@ -129,8 +128,8 @@ impl SpectrogramHistory {
             pending.uploads.push_back(column);
             self.write_slot = (self.write_slot + 1) % self.ring_capacity;
             self.col_count = (self.col_count + 1).min(self.ring_capacity);
-            if let Some((_, position)) = &mut self.looping {
-                *position += 1.0;
+            if let Some(cursor) = &mut self.looping {
+                cursor.position += 1.0;
             }
         }
     }
@@ -231,30 +230,15 @@ impl SpectrogramState {
         })
     }
 
-    // Keeps the loop cursor's frame column across resizes, clamped to the far edge, so only
-    // the oldest columns, just ahead of it, are cut or uncovered. A new loop starts after the
-    // columns held, counted from the near edge: once they span the frame, that is the far edge,
-    // where scrolling left the newest column. It waits for a first column, as a cursor on the near
-    // edge reads as one on the far edge.
     fn anchor_loop(&mut self, frame_width: f32) {
         let history = &mut self.history;
         // Classic columns tile from the frame's left edge, and splats wrap at its right edge.
-        let period = match history.col_kind {
+        let period = f64::from(match history.col_kind {
             ColumnKind::Classic => frame_width.ceil(),
             ColumnKind::Reassigned => frame_width,
-        };
-        history.looping = match history.looping {
-            _ if !self.settings.looping || history.col_count == 0 => None,
-            Some((old, _)) if old == period => return,
-            anchor => {
-                let cursor = anchor.map_or(f64::from(history.col_count), |(old, position)| {
-                    let old = f64::from(old);
-                    let cursor = position.rem_euclid(old);
-                    if cursor > 0.0 { cursor } else { old }
-                });
-                Some((period, cursor.min(f64::from(period))))
-            }
-        };
+        });
+        let held = f64::from(history.col_count);
+        history.looping = LoopCursor::anchor(history.looping, self.settings.looping, period, held);
     }
 
     fn frequency_at_cursor(&self, cursor: Point, bounds: Rectangle, uv_range: [f32; 2]) -> f32 {
@@ -285,8 +269,8 @@ impl SpectrogramState {
     fn time_ago_at_cursor(&self, cursor: Point, bounds: Rectangle) -> Option<f32> {
         let (offset, size) = self.frame_cursor(cursor, bounds);
         let age = match self.history.looping {
-            Some((period, position)) => {
-                (position - f64::from(offset.x)).rem_euclid(f64::from(period)) as f32
+            Some(LoopCursor { period, position }) => {
+                (position - f64::from(offset.x)).rem_euclid(period) as f32
             }
             None => size.width - offset.x,
         };

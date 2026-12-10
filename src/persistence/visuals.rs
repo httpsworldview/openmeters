@@ -212,6 +212,7 @@ visual_settings!(WaveformSettings from WaveformConfig {
     channel_2: Channel = Channel::None,
     color_mode: WaveformColorMode = WaveformColorMode::default(),
     history_mode: WaveformHistoryMode = WaveformHistoryMode::default(),
+    looping: bool = false,
 });
 
 impl WaveformSettings {

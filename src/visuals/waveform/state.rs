@@ -6,7 +6,7 @@ use super::render::{WaveHistory, WaveformParams, column_count};
 use crate::persistence::settings::WaveformSettings;
 use crate::util::{color::color_to_rgba, unpoison};
 use crate::visuals::palettes;
-use crate::visuals::render::common::lane_bounds;
+use crate::visuals::render::common::{LoopCursor, lane_bounds};
 use iced::Color;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ crate::macros::default_struct! {
         snapshot_at: Instant = Instant::now(),
         pub(in crate::visuals) view_columns: usize = INITIAL_VIEW_COLUMNS,
         quiescent_columns: usize = 0,
+        looping: Option<LoopCursor> = None,
         palette: [Color; BAND_COUNT] = palettes::waveform::COLORS,
         settings: WaveformSettings = WaveformSettings::default(),
         keys: [u64; 2] = std::array::from_fn(|_| crate::visuals::next_key()),
@@ -36,6 +37,7 @@ impl WaveformState {
         self.scroll = (now, 0.0);
         self.snapshot_at = now;
         self.quiescent_columns = 0;
+        self.looping = None;
     }
 
     pub fn apply_snapshot(&mut self, update: WaveformUpdate<'_>) {
@@ -55,6 +57,10 @@ impl WaveformState {
         if update.reset {
             data.clear();
             self.quiescent_columns = 0;
+            self.looping = None;
+        }
+        if let Some(cursor) = &mut self.looping {
+            cursor.position += update.columns.len() as f64;
         }
         data.retain_back(max_columns);
         if data.capacity() < max_columns {
@@ -116,6 +122,9 @@ impl WaveformState {
         if bounds.width > 0.0 {
             self.view_columns = column_count(bounds.width);
         }
+        let held = unpoison(self.data.lock()).frames.len() as f64;
+        let period = self.view_columns as f64;
+        self.looping = LoopCursor::anchor(self.looping, self.settings.looping, period, held);
 
         let lanes = [self.settings.channel_1, self.settings.channel_2]
             .into_iter()
@@ -136,6 +145,7 @@ impl WaveformState {
                 },
                 color_mode: self.settings.color_mode,
                 history_mode: self.settings.history_mode,
+                looping: self.looping,
                 band_db_floor: self.settings.band_db_floor.get(),
                 palette: self.palette.map(color_to_rgba),
                 key: self.keys[ch],

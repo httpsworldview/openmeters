@@ -12,7 +12,7 @@ use crate::util::{
 use crate::visuals::options::{WaveformColorMode, WaveformHistoryMode};
 use crate::visuals::render::common::sdf_primitive;
 use crate::visuals::render::common::{
-    ClipTransform, GeometryScratch, amplitude_y, extend_filled_line, quad_instance,
+    ClipTransform, GeometryScratch, LoopCursor, amplitude_y, extend_filled_line, quad_instance,
 };
 use crate::visuals::waveform::processor::{
     BAND_COUNT, DERIVED_CHANNELS, MAX_COLUMN_CAPACITY, WAVEFORM_SILENCE_AMPLITUDE, WaveColumn,
@@ -36,6 +36,7 @@ pub struct WaveformParams {
     pub preview: WaveformPreview,
     pub color_mode: WaveformColorMode,
     pub history_mode: WaveformHistoryMode,
+    pub looping: Option<LoopCursor>,
     pub band_db_floor: f32,
     pub palette: [[f32; 4]; BAND_COUNT],
     pub key: u64,
@@ -114,13 +115,16 @@ impl WaveformParams {
             }
         }
         let data = &mut stored.frames;
-        let columns = column_count(self.bounds.width).min(data.len());
+        let period = self.looping.map_or_else(
+            || column_count(self.bounds.width),
+            |cursor| cursor.period as usize,
+        );
+        let columns = period.min(data.len());
         let start = data.len().saturating_sub(columns);
         let preview_columns = self.preview.columns.filter(|_| self.preview.progress > 0.0);
 
         let clip = ClipTransform::from_bounds(self.bounds);
         let col_width = COLUMN_WIDTH_PIXELS;
-        let right_edge = self.bounds.x + self.bounds.width;
 
         let history = match self.history_mode {
             WaveformHistoryMode::Off => None,
@@ -134,12 +138,27 @@ impl WaveformParams {
 
         let scroll_offset = preview_columns.map_or(0.0, |_| self.preview.progress * col_width);
 
-        let column_x = |i: usize| -> f32 {
-            let dist_steps = (columns - 1 - i) as f32;
-            right_edge - dist_steps * col_width - scroll_offset - col_width
+        let (edge, wrapped) = match self.looping.map(|cursor| cursor.column() as usize) {
+            Some(column) => (
+                self.bounds.x + column as f32 * col_width + scroll_offset,
+                columns.saturating_sub(column),
+            ),
+            None => (self.bounds.x + self.bounds.width, 0),
         };
-        let push_column = |vertices: &mut Vec<_>, x0, x1, column: WaveColumn, color| {
-            if let Some((y0, y1)) = sample_y_span(self.bounds, column.min, column.max) {
+        let lap = period as f32 * col_width;
+
+        let column_x = |i: usize| -> (f32, f32) {
+            let x1 = edge - scroll_offset - (columns - 1 - i) as f32 * col_width;
+            if i >= wrapped {
+                (x1 - col_width, x1)
+            } else {
+                ((x1 - col_width + lap).max(edge), x1 + lap)
+            }
+        };
+        let push_column = |vertices: &mut Vec<_>, (x0, x1), column: WaveColumn, color| {
+            if x0 < x1
+                && let Some((y0, y1)) = sample_y_span(self.bounds, column.min, column.max)
+            {
                 vertices.push(quad_instance(x0, y0, x1, y1, clip, color));
             }
         };
@@ -148,15 +167,13 @@ impl WaveformParams {
             let colors =
                 colors.get_or_insert_with(|| frame.map(|column| self.column_color(column)));
             let column = frame[self.lane];
-            let x = column_x(i);
-            push_column(vertices, x, x + col_width, column, colors[self.lane]);
+            push_column(vertices, column_x(i), column, colors[self.lane]);
         }
 
         if let Some(preview_columns) = preview_columns {
-            let start_x = right_edge - scroll_offset;
             let column = preview_columns[self.lane];
             let color = self.column_color(column);
-            push_column(vertices, start_x, right_edge, column, color);
+            push_column(vertices, (edge - scroll_offset, edge), column, color);
         }
 
         if let Some(history) = history {
@@ -166,27 +183,34 @@ impl WaveformParams {
             let pts = &mut scratch.points;
             for (band, &color) in self.palette.iter().enumerate() {
                 let fill_color = rgba_scale_alpha(color, BAND_FILL_ALPHA);
-
-                pts.clear();
-                pts.extend(data.range(start..start + columns).enumerate().map(
-                    |(i, (frame, _))| {
-                        let column = frame[self.lane];
-                        let db = column.rms_db[history][band];
-                        let level = ((db - floor) / -floor).clamp(0.0, 1.0);
-                        (column_x(i), baseline - level * band_height)
-                    },
-                ));
-                let last_y = pts.last().expect("nonempty waveform history").1;
-                pts.push((right_edge, last_y));
-                extend_filled_line(
-                    vertices,
-                    pts,
-                    baseline,
-                    BAND_LINE_WIDTH,
-                    color,
-                    [fill_color; 2],
-                    clip,
-                );
+                let point = |i: usize| {
+                    let db = data[start + i].0[self.lane].rms_db[history][band];
+                    let level = ((db - floor) / -floor).clamp(0.0, 1.0);
+                    (column_x(i).0, baseline - level * band_height)
+                };
+                // The wrapped columns, out to the lap's end, then the rest, out to the preview's.
+                for (run, end) in [(0..wrapped, self.bounds.x + lap), (wrapped..columns, edge)] {
+                    let Some(last) = run.end.checked_sub(1) else {
+                        continue;
+                    };
+                    let last_y = point(last).1;
+                    pts.clear();
+                    pts.extend(run.map(point));
+                    if pts.is_empty() && scroll_offset > 0.0 {
+                        // The preview alone has started the lap.
+                        pts.push((edge - scroll_offset, last_y));
+                    }
+                    pts.push((end, last_y));
+                    extend_filled_line(
+                        vertices,
+                        pts,
+                        baseline,
+                        BAND_LINE_WIDTH,
+                        color,
+                        [fill_color; 2],
+                        clip,
+                    );
+                }
             }
         }
     }
