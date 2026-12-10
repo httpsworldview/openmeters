@@ -1,6 +1,6 @@
 [package]
 name = "openmeters"
-version = "1.19.0"
+version = "1.20.0"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -15,7 +15,7 @@ unsafe_code = "forbid"
 [dependencies]
 pipewire = { version = "0.10.1", features = ["v0_3_77"] }
 rtrb = "0.4.1"
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 async-channel = "2.5"
 iced_wgpu = { version = "0.14.0", default-features = false }
 wgpu = { version = "27.0.1", default-features = false, features = [ "std", "wgsl", "vulkan", "gles" ] }
@@ -27,7 +27,7 @@ tempfile = "3.27.0"
 rustix = { version = "1.1.6", features = ["fs"] }
 
   [dependencies.serde]
-  version = "1.0.229"
+  version = "1.0.230"
   features = [ "derive", "rc" ]
 
   [dependencies.iced]
