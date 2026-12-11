@@ -110,6 +110,20 @@ impl ChannelPosition {
             }
         }
     }
+
+    /// This position's share of the left and right sides of a stereo downmix.
+    pub(crate) fn stereo_weights(self) -> [f32; 2] {
+        let half_power = std::f32::consts::FRAC_1_SQRT_2;
+        match self {
+            Self::FrontLeft | Self::FrontLeftCenter => [1.0, 0.0],
+            Self::FrontRight | Self::FrontRightCenter => [0.0, 1.0],
+            Self::FrontCenter | Self::RearCenter => [half_power; 2],
+            Self::RearLeft | Self::SideLeft => [half_power, 0.0],
+            Self::RearRight | Self::SideRight => [0.0, half_power],
+            Self::Mono => [1.0; 2],
+            Self::LowFrequency | Self::Aux(_) | Self::Unknown => [0.0; 2],
+        }
+    }
 }
 
 /// One to `MAX_AUDIO_CHANNELS` channels, each at a distinct known position.
@@ -207,22 +221,7 @@ fn stereo_matrix(
     channels: usize,
     positions: [ChannelPosition; MAX_AUDIO_CHANNELS],
 ) -> [[f32; 2]; MAX_AUDIO_CHANNELS] {
-    let surround = std::f32::consts::FRAC_1_SQRT_2;
-    let mut matrix = [[0.0; 2]; MAX_AUDIO_CHANNELS];
-    for (weights, position) in matrix.iter_mut().zip(positions).take(channels) {
-        *weights = match position {
-            ChannelPosition::FrontLeft | ChannelPosition::FrontLeftCenter => [1.0, 0.0],
-            ChannelPosition::FrontRight | ChannelPosition::FrontRightCenter => [0.0, 1.0],
-            ChannelPosition::FrontCenter | ChannelPosition::RearCenter => [surround; 2],
-            ChannelPosition::RearLeft | ChannelPosition::SideLeft => [surround, 0.0],
-            ChannelPosition::RearRight | ChannelPosition::SideRight => [0.0, surround],
-            ChannelPosition::Mono => [1.0; 2],
-            ChannelPosition::LowFrequency | ChannelPosition::Aux(_) | ChannelPosition::Unknown => {
-                [0.0; 2]
-            }
-        };
-    }
-
+    let mut matrix = positions.map(ChannelPosition::stereo_weights);
     let populated = |side| {
         matrix[..channels]
             .iter()

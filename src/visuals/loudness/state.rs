@@ -275,15 +275,9 @@ fn channel_side(
     } else {
         position
     };
-    match position {
-        ChannelPosition::FrontLeft
-        | ChannelPosition::FrontLeftCenter
-        | ChannelPosition::RearLeft
-        | ChannelPosition::SideLeft => MeterSide::Left,
-        ChannelPosition::FrontRight
-        | ChannelPosition::FrontRightCenter
-        | ChannelPosition::RearRight
-        | ChannelPosition::SideRight => MeterSide::Right,
+    match position.stereo_weights().map(|weight| weight > 0.0) {
+        [true, false] => MeterSide::Left,
+        [false, true] => MeterSide::Right,
         _ => MeterSide::Both,
     }
 }
