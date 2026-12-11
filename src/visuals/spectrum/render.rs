@@ -188,18 +188,26 @@ fn sample_max(pts: &[[f32; 2]], t0: f32, t1: f32) -> f32 {
     let start = pts.partition_point(|p| p[0] < lo);
     let hi_index = pts.partition_point(|p| p[0] < hi);
     let end = pts.partition_point(|p| p[0] <= hi);
-    pts[start..end].iter().map(|p| p[1]).fold(
-        sample_lerp_at(pts, lo, start).max(sample_lerp_at(pts, hi, hi_index)),
-        f32::max,
-    )
+    let at = |x, next| interpolate(x, next, pts.len(), |i| pts[i]);
+    pts[start..end]
+        .iter()
+        .map(|p| p[1])
+        .fold(at(lo, start).max(at(hi, hi_index)), f32::max)
 }
 
-fn sample_lerp_at(pts: &[[f32; 2]], t: f32, index: usize) -> f32 {
-    if index == 0 || index >= pts.len() {
-        return pts[index.min(pts.len() - 1)][1];
+/// Interpolates linearly between the `[x, y]` samples around `x`, holding the end values past
+/// either end. `next` is the first sample at or past `x`.
+pub(super) fn interpolate(
+    x: f32,
+    next: usize,
+    len: usize,
+    sample: impl Fn(usize) -> [f32; 2],
+) -> f32 {
+    if next == 0 || next >= len {
+        return sample(next.min(len - 1))[1];
     }
-    let [a, b] = [pts[index - 1], pts[index]];
-    lerp(a[1], b[1], (t - a[0]) / (b[0] - a[0]).max(1e-6))
+    let ([x0, y0], [x1, y1]) = (sample(next - 1), sample(next));
+    lerp(y0, y1, (x - x0) / (x1 - x0).max(1e-6))
 }
 
 sdf_primitive!(

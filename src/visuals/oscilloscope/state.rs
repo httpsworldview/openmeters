@@ -7,6 +7,7 @@ use crate::persistence::settings::OscilloscopeSettings;
 use crate::util::{
     audio::{Channel, smoothing_weight},
     color::color_to_rgba,
+    lerp,
 };
 use crate::visuals::palettes;
 use crate::visuals::render::common::lane_bounds;
@@ -56,7 +57,7 @@ impl OscilloscopeState {
                 .zip(self.snapshot.samples.iter())
             {
                 let incoming = *current;
-                *current = previous + weight * (incoming - previous);
+                *current = lerp(previous, incoming, weight);
                 crate::util::audio::flush_denormal_f32(current);
                 // A trace fading into silence ends below half a pixel, so the visual can go quiet.
                 if incoming == 0.0 && current.abs() < 1.0e-3 {

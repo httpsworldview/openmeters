@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Maika Namuo
 
 use crate::dsp::{AudioBlock, SampleRate, ThreeBand};
-use crate::util::Finite;
 pub(super) use crate::util::audio::BAND_COUNT;
 use crate::util::audio::{MAX_DSP_BUFFER_LEN, Seconds, flush_denormal_f64, smoothing_weight};
+use crate::util::{Finite, lerp};
 use crate::visuals::Configurable;
 use std::{collections::VecDeque, sync::Arc};
 
@@ -55,9 +55,9 @@ impl Correlator {
     fn update(&mut self, left: f32, right: f32, alpha: f64) {
         let (left, right) = (f64::from(left), f64::from(right));
         let [cross, left_power, right_power] = &mut self.moments;
-        *cross += alpha * (left * right - *cross);
-        *left_power += alpha * (left * left - *left_power);
-        *right_power += alpha * (right * right - *right_power);
+        *cross = lerp(*cross, left * right, alpha);
+        *left_power = lerp(*left_power, left * left, alpha);
+        *right_power = lerp(*right_power, right * right, alpha);
     }
 
     fn value(&self) -> f32 {

@@ -57,6 +57,9 @@ pub(crate) fn unpoison<T>(lock: std::sync::LockResult<T>) -> T {
     lock.unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+pub fn lerp<T>(a: T, b: T, t: T) -> T
+where
+    T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Mul<Output = T>,
+{
     a + (b - a) * t
 }

@@ -500,9 +500,9 @@ impl StableTrigger {
         }
         let weight = smoothing_weight(elapsed, Self::BUFFER_SMOOTHING);
         for (reference, &candidate) in self.reference.iter_mut().zip(&self.candidate) {
-            *reference += weight * (candidate - *reference);
+            *reference = lerp(*reference, candidate, weight);
         }
-        self.reference_period += weight * (period - self.reference_period);
+        self.reference_period = lerp(self.reference_period, period, weight);
     }
 
     // Normalizes the raw segment held in `candidate`.

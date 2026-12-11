@@ -2,11 +2,11 @@
 // Copyright (C) 2026 Maika Namuo
 
 use crate::dsp::{AudioBlock, SampleRate};
-use crate::util::Finite;
 use crate::util::audio::{
     Channel, DcHistory, FftSize, HopQueue, NegativeDb, Seconds, TILT_PIVOT_HZ, WindowKind,
     WindowedFft, db_to_power, power_to_db, smoothing_weight,
 };
+use crate::util::{Finite, lerp};
 use crate::visuals::Configurable;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
@@ -308,7 +308,7 @@ impl SpectrumLevelBuffers {
                 let weight = f64::from(smoothing_weight(dt_seconds, time_constant.get()));
                 for (avg, power) in self.smoothed_power.iter_mut().zip(powers.iter_mut()) {
                     let target = f64::from(*power);
-                    *avg += weight * (target - *avg);
+                    *avg = lerp(*avg, target, weight);
                     if *avg < state_floor && target < state_floor {
                         *avg = 0.0;
                     }

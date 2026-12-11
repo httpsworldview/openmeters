@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
+use crate::util::lerp;
 use bytemuck::{Pod, Zeroable};
 use iced::advanced::text::Text as IcedText;
 use iced::{Border, Color, Point, Rectangle, Renderer, Size};
@@ -358,7 +359,7 @@ pub fn extend_filled_line(
     for &[p0, p1] in pts.array_windows() {
         let (d0, d1) = (p0.1 - baseline, p1.1 - baseline);
         if d0 * d1 < 0.0 {
-            let crossing = (p0.0 + (p1.0 - p0.0) * d0 / (d0 - d1), baseline);
+            let crossing = (lerp(p0.0, p1.0, d0 / (d0 - d1)), baseline);
             push_fill(p0, crossing);
             push_fill(crossing, p1);
         } else {

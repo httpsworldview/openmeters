@@ -5,7 +5,8 @@ use super::processor::{
     SpectrumSnapshot, SpectrumTraceSnapshot, a_weight, tilt_octaves, tilt_span, trace_slots,
 };
 use super::render::{
-    MIN_TRACE_POINTS, RAMP_SIZE, SpectrumParams, cartesian_to_normalized, normalized_to_cartesian,
+    MIN_TRACE_POINTS, RAMP_SIZE, SpectrumParams, cartesian_to_normalized, interpolate,
+    normalized_to_cartesian,
 };
 use crate::persistence::settings::SpectrumSettings;
 use crate::util::audio::{
@@ -29,7 +30,6 @@ use iced_wgpu::primitive::Renderer as _;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
-const EPSILON: f32 = 1e-6;
 const MAX_DB: f32 = 0.0;
 // Lower ticks crowd together, and a tick at the 1 Hz edge reads as a bound.
 const MIN_GRID_HZ: f32 = 10.0;
@@ -488,15 +488,8 @@ crate::visuals::visualization_widget!(Spectrum<Message>, SpectrumState, {
 });
 
 fn value_at(bins: &[f32], mags: &[f32], f: f32) -> f32 {
-    let i = bins.partition_point(|&bin| bin < f);
-    if i == 0 || i >= bins.len() {
-        return mags[i.min(bins.len() - 1)];
-    }
-    lerp(
-        mags[i - 1],
-        mags[i],
-        (f - bins[i - 1]) / (bins[i] - bins[i - 1]).max(EPSILON),
-    )
+    let next = bins.partition_point(|&bin| bin < f);
+    interpolate(f, next, bins.len(), |i| [bins[i], mags[i]])
 }
 
 fn peak_bin(bins: &[f32], db: &[f32], min_f: f32, max_f: f32) -> Option<(usize, Range<usize>)> {

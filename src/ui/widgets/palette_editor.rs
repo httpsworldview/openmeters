@@ -9,6 +9,7 @@ use crate::util::color::{
     EPSILON, STOP_SPREAD_MAX, STOP_SPREAD_MIN, colors_equal, from_hsv, lerp_color, parse_hex_color,
     ramp_segment, to_hex, to_hsv, with_alpha,
 };
+use crate::util::lerp;
 use crate::visuals::render::common::scroll_delta_lines;
 use iced::advanced::graphics::color;
 use iced::advanced::graphics::mesh::{self, Mesh, Renderer as _, SolidVertex2D};
@@ -710,7 +711,7 @@ impl Widget<PaletteEvent, iced::Theme, iced::Renderer> for &PaletteEditor {
             } else {
                 1
             };
-            (0..count).map(move |k| sample(start + (end - start) * k as f32 / count as f32))
+            (0..count).map(move |k| sample(lerp(start, end, k as f32 / count as f32)))
         }).chain([sample(1.0)]).collect();
         let ramp = samples
             .array_windows()
