@@ -229,7 +229,7 @@ impl ConfigPage {
         };
         let body = || -> Element<'_, _> {
             if applications.is_empty() {
-                return text(empty_message).size(theme::BODY_TEXT_SIZE).into();
+                return note(empty_message).into();
             }
             toggle_grid(applications.iter().map(|application| {
                 let enabled = !disabled.contains(&application.identity);
