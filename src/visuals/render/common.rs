@@ -3,7 +3,8 @@
 
 use crate::util::lerp;
 use bytemuck::{Pod, Zeroable};
-use iced::advanced::text::Text as IcedText;
+use iced::advanced::graphics::text::Paragraph;
+use iced::advanced::text::{Paragraph as _, Text as IcedText};
 use iced::{Border, Color, Point, Rectangle, Renderer, Size};
 use std::collections::HashMap;
 
@@ -152,6 +153,10 @@ pub(in crate::visuals) fn text<C>(content: C, px: f32, bounds: Size) -> IcedText
         shaping: text::Shaping::Basic,
         wrapping: text::Wrapping::None,
     }
+}
+
+pub(in crate::visuals) fn paragraph(content: &str, px: f32, bounds: Size) -> Paragraph {
+    Paragraph::with_text(text(content, px, bounds))
 }
 
 pub(crate) fn fill_rect(r: &mut Renderer, bounds: Rectangle, color: Color) {

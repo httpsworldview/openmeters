@@ -11,6 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{fs, io, thread};
+use tracing::{debug, warn};
 
 // so that several steps can finish before a reload
 const SETTLE: Duration = Duration::from_millis(100);
@@ -20,10 +21,10 @@ pub(super) fn start(dirs: [PathBuf; 2], changes: Notifier) {
         .name("openmeters-settings-watch".into())
         .spawn(move || {
             let Err(err) = watch_loop(&dirs, &changes);
-            tracing::warn!("[settings] live reload unavailable: {err}");
+            warn!("[settings] live reload unavailable: {err}");
         })
     {
-        tracing::warn!("[settings] failed to start watcher: {err}");
+        warn!("[settings] failed to start watcher: {err}");
     }
 }
 
@@ -50,14 +51,14 @@ fn watch_loop(dirs: &[PathBuf], changes: &Notifier) -> io::Result<!> {
             if let Some(Err(err)) = added
                 && !std::mem::replace(&mut warned, true)
             {
-                tracing::warn!("[settings] cannot watch {dir:?}: {err}");
+                warn!("[settings] cannot watch {dir:?}: {err}");
             }
             for link in link_entries(dir) {
                 let Some(parent) = link.parent() else {
                     continue;
                 };
                 if let Err(err) = watch_dir(parent, link.file_name()) {
-                    tracing::debug!("[settings] cannot watch {link:?}: {err}");
+                    debug!("[settings] cannot watch {link:?}: {err}");
                 }
             }
         }

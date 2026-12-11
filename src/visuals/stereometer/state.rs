@@ -10,7 +10,7 @@ use crate::util::color::color_to_rgba;
 use crate::visuals::{
     options::{CorrelationMeterMode, CorrelationMeterSide, StereometerMode},
     palettes::{self, stereometer::SIZE as PALETTE_SIZE},
-    render::common::{amplitude_y, text as raw_text},
+    render::common::{amplitude_y, paragraph},
 };
 use iced::advanced::text::Paragraph as _;
 use iced::advanced::{graphics::text::Paragraph, text};
@@ -27,7 +27,7 @@ crate::macros::default_struct! {
         palette: [Color; PALETTE_SIZE] = palettes::stereometer::COLORS,
         settings: StereometerSettings = StereometerSettings::default(),
         labels: [Paragraph; 3] = ["+1", "0", "-1"].map(|label| {
-            Paragraph::with_text(raw_text(label, CORR_LABEL_SIZE, Size::new(CORR_LABEL_W, CORR_LABEL_H)))
+            paragraph(label, CORR_LABEL_SIZE, Size::new(CORR_LABEL_W, CORR_LABEL_H))
         }),
         geometry: crate::visuals::GeometryKey = crate::visuals::GeometryKey::new(),
         grid: crate::visuals::GeometryKey = crate::visuals::GeometryKey::new(),

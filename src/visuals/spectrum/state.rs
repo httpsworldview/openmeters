@@ -19,7 +19,7 @@ use crate::visuals::palettes::{
     self,
     spectrum::{SIZE as PALETTE_SIZE, slot},
 };
-use crate::visuals::render::common::{QuarterTurn, fill_rect, text as raw_text};
+use crate::visuals::render::common::{QuarterTurn, fill_rect, paragraph};
 use crate::visuals::render::readout::{self, Inspect, Readout};
 use iced::advanced::Renderer as _;
 use iced::advanced::graphics::text::Paragraph;
@@ -213,9 +213,7 @@ impl SpectrumState {
                 .filter(|(frequency, _)| (MIN_GRID_HZ..=max_f).contains(frequency))
                 .map(|(frequency, multiplier)| {
                     let label = matches!(multiplier, 1 | 2 | 5).then(|| {
-                        let freq = fmt_freq(frequency, "");
-                        let text = raw_text(freq, GRID_LABEL_SIZE, Size::INFINITE);
-                        Paragraph::with_text(text.as_ref())
+                        paragraph(&fmt_freq(frequency, ""), GRID_LABEL_SIZE, Size::INFINITE)
                     });
                     (frequency, multiplier == 1, label)
                 }),

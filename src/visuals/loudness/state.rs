@@ -13,14 +13,14 @@ use crate::visuals::palettes::{
     self,
     loudness::{SIZE as PALETTE_SIZE, slot},
 };
-use crate::visuals::render::common::{fill_rect, text as raw_text};
+use crate::visuals::render::common::{fill_rect, paragraph, text as raw_text};
 use iced::advanced::text::{Paragraph as _, paragraph::Plain};
 use iced::advanced::{graphics::text::Paragraph, mouse, text};
 use iced::{Color, Point, Rectangle, Size};
 
 const PEAK_HOLD_SECONDS: f32 = 2.0;
 const PEAK_DECAY_DB_PER_SEC: f32 = 60.0;
-const GUIDE_LABEL_HEIGHT: f32 = 12.0;
+const GUIDE_LABEL_SIZE: Size = Size::new(LEFT_PADDING, 12.0);
 const GUIDE_LABEL_GAP: f32 = 2.0;
 const GUIDE_LABEL_ORDER: [usize; GUIDE_LEVELS.len()] = [0, 2, 5, 3, 4, 1];
 
@@ -75,13 +75,8 @@ impl Default for LoudnessState {
             settings: LoudnessSettings::default(),
             palette: palettes::loudness::COLORS,
             peaks: [PeakHold::FLOOR; VISIBLE_METER_COUNT],
-            guide_labels: GUIDE_LEVELS.map(|level| {
-                Paragraph::with_text(raw_text(
-                    level.to_string().as_str(),
-                    10.0,
-                    Size::new(LEFT_PADDING, GUIDE_LABEL_HEIGHT),
-                ))
-            }),
+            guide_labels: GUIDE_LEVELS
+                .map(|level| paragraph(&level.to_string(), 10.0, GUIDE_LABEL_SIZE)),
             value_label: Plain::default(),
             range_label: Plain::default(),
             geometry: crate::visuals::GeometryKey::new(),
@@ -305,7 +300,7 @@ fn visible_guide_labels(
     bounds: Rectangle,
 ) -> [Option<(usize, Rectangle)>; GUIDE_LABEL_ORDER.len()] {
     let mut labels = [None; GUIDE_LABEL_ORDER.len()];
-    if bounds.width < LEFT_PADDING || bounds.height < GUIDE_LABEL_HEIGHT {
+    if bounds.width < GUIDE_LABEL_SIZE.width || bounds.height < GUIDE_LABEL_SIZE.height {
         return labels;
     }
 
@@ -314,9 +309,9 @@ fn visible_guide_labels(
         let rect = Rectangle::new(
             Point::new(
                 bounds.x,
-                label_top(bounds, GUIDE_LEVELS[i], GUIDE_LABEL_HEIGHT),
+                label_top(bounds, GUIDE_LEVELS[i], GUIDE_LABEL_SIZE.height),
             ),
-            Size::new(LEFT_PADDING, GUIDE_LABEL_HEIGHT),
+            GUIDE_LABEL_SIZE,
         );
 
         if !labels[..len]

@@ -15,7 +15,7 @@ use crate::util::{
 use crate::visuals::options::PianoRollOverlay;
 use crate::visuals::palettes;
 use crate::visuals::render::common::{
-    LoopCursor, QuarterTurn, fill_bordered_rect, fill_rect, scroll_delta_lines, text as raw_text,
+    LoopCursor, QuarterTurn, fill_bordered_rect, fill_rect, paragraph, scroll_delta_lines,
 };
 use crate::visuals::render::readout::{self, Inspect, Readout};
 use iced::advanced::graphics::text::Paragraph;
@@ -150,8 +150,7 @@ crate::macros::default_struct! {
         pub(in crate::visuals) view_width: u32 = 0,
         piano_labels: [Paragraph; 8] = std::array::from_fn(|octave| {
             let text = format!("C{}", octave + 1);
-            let mut label =
-                Paragraph::with_text(raw_text(text.as_str(), PIANO_LABEL_SIZE, Size::INFINITE));
+            let mut label = paragraph(&text, PIANO_LABEL_SIZE, Size::INFINITE);
             label.resize(label.min_bounds());
             label
         }),
