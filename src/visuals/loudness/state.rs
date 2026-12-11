@@ -9,7 +9,10 @@ use crate::dsp::ChannelPosition;
 use crate::persistence::settings::LoudnessSettings;
 use crate::util::color::{color_to_rgba, lerp_color};
 use crate::visuals::options::MeterMode;
-use crate::visuals::palettes::{self, loudness::SIZE as PALETTE_SIZE};
+use crate::visuals::palettes::{
+    self,
+    loudness::{SIZE as PALETTE_SIZE, slot},
+};
 use crate::visuals::render::common::{fill_rect, text as raw_text};
 use iced::advanced::text::{Paragraph as _, paragraph::Plain};
 use iced::advanced::{graphics::text::Paragraph, mouse, text};
@@ -21,11 +24,6 @@ const GUIDE_LABEL_HEIGHT: f32 = 12.0;
 const GUIDE_LABEL_GAP: f32 = 2.0;
 const GUIDE_LABEL_ORDER: [usize; GUIDE_LEVELS.len()] = [0, 2, 5, 3, 4, 1];
 
-const PAL_BACKGROUND: usize = 0;
-const PAL_LOW: usize = 1;
-const PAL_DANGER: usize = 4;
-const PAL_PEAK: usize = 5;
-const PAL_GUIDE: usize = 6;
 const ZONE_COUNT: usize = 4;
 const DANGER_THRESHOLD_INDEX: usize = ZONE_COUNT - 2;
 const VISIBLE_METER_COUNT: usize = 3;
@@ -164,15 +162,15 @@ impl LoudnessState {
         let range = self
             .programme
             .range
-            .map(|range| (range, color_to_rgba(self.dim(self.palette[PAL_GUIDE]))));
+            .map(|range| (range, color_to_rgba(self.dim(self.palette[slot::GUIDE]))));
         let wick = |mode| range.filter(|_| mode == MeterMode::LufsIntegrated);
         LoudnessParams {
             geometry: self.geometry,
             bounds,
-            bg_color: color_to_rgba(self.palette[PAL_BACKGROUND]),
+            bg_color: color_to_rgba(self.palette[slot::BACKGROUND]),
             bars: std::array::from_fn(|i| self.meter_fill(self.peaks[i].db, meters[i])),
             wicks: [self.settings.left_mode, self.settings.right_mode].map(wick),
-            guide_color: color_to_rgba(self.palette[PAL_GUIDE]),
+            guide_color: color_to_rgba(self.palette[slot::GUIDE]),
         }
     }
 
@@ -180,7 +178,7 @@ impl LoudnessState {
         if self.programme.stable {
             color
         } else {
-            lerp_color(color, self.palette[PAL_BACKGROUND], 0.5)
+            lerp_color(color, self.palette[slot::BACKGROUND], 0.5)
         }
     }
 
@@ -219,13 +217,13 @@ impl LoudnessState {
 
     fn meter_fill(&self, peak_db: f32, (mode, db): (MeterMode, f32)) -> MeterFill {
         let (_, thresholds) = scale(mode);
-        let colors = &self.palette[PAL_LOW..];
+        let colors = &self.palette[slot::ZONES..];
         MeterFill {
             db,
             segments: std::array::from_fn(|i| (thresholds[i], color_to_rgba(colors[i]))),
             peak: (peak_db > DB_RANGE.0).then(|| {
                 let danger = peak_db >= thresholds[DANGER_THRESHOLD_INDEX];
-                let color = self.palette[if danger { PAL_DANGER } else { PAL_PEAK }];
+                let color = self.palette[if danger { slot::DANGER } else { slot::PEAK }];
                 (peak_db, color_to_rgba(color))
             }),
         }
@@ -360,7 +358,7 @@ crate::visuals::visualization_widget!(
                         rect.x + rect.width - 4.0 - size.width,
                         rect.y + (rect.height - size.height) * 0.5,
                     ),
-                    state.palette[PAL_GUIDE],
+                    state.palette[slot::GUIDE],
                     bounds,
                 );
             }
@@ -372,7 +370,7 @@ crate::visuals::visualization_widget!(
                 return;
             };
 
-            fill_rect(renderer, label_rect, state.palette[PAL_BACKGROUND]);
+            fill_rect(renderer, label_rect, state.palette[slot::BACKGROUND]);
 
             let text_color = theme.extended_palette().background.base.text;
             let lines = [
@@ -506,7 +504,7 @@ mod tests {
         assert!(params.wicks[0].is_none());
         let (range, color) = params.wicks[1].unwrap();
         assert_eq!(range, [-20.0, -12.0]);
-        assert_ne!(color, color_to_rgba(state.palette[PAL_GUIDE]));
+        assert_ne!(color, color_to_rgba(state.palette[slot::GUIDE]));
 
         let click = |state: &mut LoudnessState, position| {
             let press = iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));

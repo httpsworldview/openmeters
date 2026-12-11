@@ -14,7 +14,10 @@ use crate::util::audio::{
 use crate::util::color::{color_to_rgba, with_alpha};
 use crate::util::{lerp, set_if_changed};
 use crate::visuals::options::{PeakLabelMode, SpectrumDisplayMode, SpectrumWeightingMode};
-use crate::visuals::palettes::{self, spectrum::SIZE as PALETTE_SIZE};
+use crate::visuals::palettes::{
+    self,
+    spectrum::{SIZE as PALETTE_SIZE, slot},
+};
 use crate::visuals::render::common::{QuarterTurn, fill_rect, text as raw_text};
 use crate::visuals::render::readout::{self, Inspect, Readout};
 use iced::advanced::graphics::text::Paragraph;
@@ -36,7 +39,6 @@ const GRID_LABEL_SIZE: f32 = 10.0;
 const GRID_LABEL_GAP: f32 = 6.0;
 const GRID_LABEL_PADDING_X: f32 = 4.0;
 const GRID_LABEL_PADDING_Y: f32 = 2.0;
-const PEAK_PALETTE_INDEX: usize = PALETTE_SIZE - 1;
 const MIN_PEAK_OPACITY: f32 = 0.01;
 const PEAK_CARET_HEIGHT: f32 = 5.0;
 const PEAK_CARET_GAP: f32 = 3.0;
@@ -476,7 +478,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrum<'_> {
             }
             r.with_layer(b, |r| r.draw_primitive(b, params));
             if let Some((peak, layout)) = state.peak.as_ref().zip(peak_layout) {
-                let peak_color = state.palette[PEAK_PALETTE_INDEX];
+                let peak_color = state.palette[slot::PEAK];
                 let turn = state.turn();
                 r.with_layer(b, |r| draw_peak(r, th, b, turn, peak, layout, peak_color));
             }

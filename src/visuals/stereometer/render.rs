@@ -10,20 +10,11 @@ use crate::util::{color::rgba_scale_alpha, lerp};
 use crate::visuals::options::{
     CorrelationMeterMode, CorrelationMeterSide, StereometerMode, StereometerScale,
 };
-use crate::visuals::palettes::stereometer::SIZE as PALETTE_SIZE;
+use crate::visuals::palettes::stereometer::{SIZE as PALETTE_SIZE, slot};
 use crate::visuals::render::common::{
     ClipTransform, RadialDotTemplate, SdfInstance, amplitude_y, bounds_fingerprint,
     gradient_quad_instance, line_instance, quad_instance, sdf_primitive,
 };
-
-// Slots of `palettes::stereometer`.
-const PAL_TRACE: usize = 0;
-const PAL_CORR_BACKGROUND: usize = 1;
-const PAL_CORR_CENTER: usize = 2;
-const PAL_CORR_POSITIVE: usize = 3;
-const PAL_CORR_NEGATIVE: usize = 4;
-const PAL_BANDS: usize = 5;
-const PAL_GRID: usize = 8;
 
 // For length >= f32::EPSILON: radius = min((0.66834 * length)^0.3, 1).
 const SCALED_MODE_MIN_SQUARED: f32 = f32::EPSILON * f32::EPSILON;
@@ -234,7 +225,7 @@ impl StereometerParams {
         projection: Projection,
         clip: ClipTransform,
     ) {
-        let color = self.palette[PAL_GRID];
+        let color = self.palette[slot::GRID];
         if color[3] < f32::EPSILON {
             return;
         }
@@ -310,7 +301,7 @@ impl StereometerParams {
         projection: Projection,
         clip: ClipTransform,
     ) {
-        let [cr, cg, cb, ca] = self.palette[PAL_TRACE];
+        let [cr, cg, cb, ca] = self.palette[slot::TRACE];
         let radial_scale = match projection.scale {
             StereometerScale::Linear => projection.fit,
             StereometerScale::Scaled => -1.0,
@@ -343,7 +334,7 @@ impl StereometerParams {
                 }
             }
             StereometerMode::DotCloudBands => {
-                let bands = &self.palette[PAL_BANDS..];
+                let bands = &self.palette[slot::BANDS..];
                 for (points, [r, g, b, a]) in self.points[1..].iter().zip(bands) {
                     out.extend(fading(points, *a).map(|(left, right, factor)| {
                         dot(left, right, [r * factor, g * factor, b * factor, 0.0])
@@ -378,10 +369,10 @@ impl StereometerParams {
         out.push(quad(
             bounds.y,
             bounds.y + bounds.height,
-            palette[PAL_CORR_BACKGROUND],
+            palette[slot::CORR_BACKGROUND],
         ));
         for y in [val_y(1.0), center, val_y(-1.0)] {
-            out.push(quad(y - 0.5, y + 0.5, palette[PAL_CORR_CENTER]));
+            out.push(quad(y - 0.5, y + 0.5, palette[slot::CORR_CENTER]));
         }
 
         let mut draw_trail =
@@ -421,15 +412,15 @@ impl StereometerParams {
 
         let full = &trails[FULL_BAND];
         if self.correlation_meter == CorrelationMeterMode::MultiBand {
-            let color = rgba_scale_alpha(palette[PAL_CORR_CENTER], 0.25);
+            let color = rgba_scale_alpha(palette[slot::CORR_CENTER], 0.25);
             draw_trail(bounds.x, bounds.width, full, color, color);
             let width = bounds.width / BAND_COUNT as f32;
             for band in 0..BAND_COUNT {
-                let (x, color) = (bounds.x + band as f32 * width, palette[PAL_BANDS + band]);
+                let (x, color) = (bounds.x + band as f32 * width, palette[slot::BANDS + band]);
                 draw_trail(x, width, &trails[band + 1], color, color);
             }
         } else {
-            let (positive, negative) = (palette[PAL_CORR_POSITIVE], palette[PAL_CORR_NEGATIVE]);
+            let (positive, negative) = (palette[slot::CORR_POSITIVE], palette[slot::CORR_NEGATIVE]);
             draw_trail(bounds.x, bounds.width, full, positive, negative);
         }
     }

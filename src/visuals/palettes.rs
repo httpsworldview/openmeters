@@ -36,12 +36,23 @@ impl Palette {
     }
 }
 
+// `as SLOT` names a color's index as `slot::SLOT`.
 macro_rules! palette {
     (@positions) => { &[] };
     (@positions $positions:expr) => { &DEFAULT_POSITIONS };
-    ($name:ident { $($color:expr => $label:expr),+ $(,)? } $(=> $positions:expr)?) => {
+    (@slots $index:expr;) => {};
+    (@slots $index:expr; $($slot:ident)?, $($rest:tt)*) => {
+        $(pub const $slot: usize = $index;)?
+        palette!(@slots $index + 1; $($rest)*);
+    };
+    ($name:ident {
+        $($color:expr => $label:literal $(as $slot:ident)?),+ $(,)?
+    } $(=> $positions:expr)?) => {
         pub mod $name {
             use super::Color;
+            pub mod slot {
+                palette!(@slots 0; $($($slot)?,)+);
+            }
             pub const LABELS: &[&str] = &[$($label),+];
             pub const SIZE: usize = LABELS.len();
             pub const COLORS: [Color; SIZE] = [$($color),+];
@@ -72,7 +83,7 @@ palette!(spectrum {
     super::HEAT_RAMP[2] => "->",
     super::HEAT_RAMP[3] => "->",
     super::HEAT_RAMP[4] => "Loud",
-    Color::WHITE => "Peak",
+    Color::WHITE => "Peak" as PEAK,
 } => super::HEAT_POSITIONS);
 
 palette!(waveform {
@@ -87,25 +98,25 @@ palette!(oscilloscope {
 });
 
 palette!(stereometer {
-    Color::from_rgb8(0xFF, 0xFF, 0xFF) => "Trace",
-    Color::from_rgb8(0x1A, 0x1A, 0x1A) => "Corr BG",
-    Color::from_rgb8(0x80, 0x80, 0x80) => "Corr Center",
-    Color::from_rgb8(0x73, 0xA6, 0x80) => "Corr +",
-    Color::from_rgb8(0xB3, 0x59, 0x59) => "Corr -",
-    Color::from_rgb8(0xFF, 0x00, 0x00) => "Low",
+    Color::from_rgb8(0xFF, 0xFF, 0xFF) => "Trace" as TRACE,
+    Color::from_rgb8(0x1A, 0x1A, 0x1A) => "Corr BG" as CORR_BACKGROUND,
+    Color::from_rgb8(0x80, 0x80, 0x80) => "Corr Center" as CORR_CENTER,
+    Color::from_rgb8(0x73, 0xA6, 0x80) => "Corr +" as CORR_POSITIVE,
+    Color::from_rgb8(0xB3, 0x59, 0x59) => "Corr -" as CORR_NEGATIVE,
+    Color::from_rgb8(0xFF, 0x00, 0x00) => "Low" as BANDS,
     Color::from_rgb8(0x00, 0xFF, 0x00) => "Mid",
     Color::from_rgb8(0x00, 0x00, 0xFF) => "High",
-    Color::from_rgba8(0x80, 0x80, 0x80, 64.0 / 255.0) => "Grid",
+    Color::from_rgba8(0x80, 0x80, 0x80, 64.0 / 255.0) => "Grid" as GRID,
 });
 
 palette!(loudness {
-    Color::from_rgb8(0x29, 0x29, 0x29) => "Background",
-    Color::from_rgb8(0xA0, 0xAA, 0xAD) => "Low",
+    Color::from_rgb8(0x29, 0x29, 0x29) => "Background" as BACKGROUND,
+    Color::from_rgb8(0xA0, 0xAA, 0xAD) => "Low" as ZONES,
     Color::from_rgb8(0xAB, 0xCF, 0xAD) => "Mid",
     Color::from_rgb8(0xFF, 0xB7, 0x54) => "High",
-    Color::from_rgb8(0xFF, 0x5C, 0x4F) => "Danger",
-    Color::from_rgb8(0xF5, 0xED, 0xC4) => "Peak",
-    Color::from_rgba8(0xB7, 0xC2, 0xC9, 224.0 / 255.0) => "Guide",
+    Color::from_rgb8(0xFF, 0x5C, 0x4F) => "Danger" as DANGER,
+    Color::from_rgb8(0xF5, 0xED, 0xC4) => "Peak" as PEAK,
+    Color::from_rgba8(0xB7, 0xC2, 0xC9, 224.0 / 255.0) => "Guide" as GUIDE,
 });
 
 palette!(background { super::BG_BASE => "Background" });
