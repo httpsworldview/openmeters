@@ -20,11 +20,9 @@ use crate::visuals::render::common::{
 use crate::visuals::render::readout::{self, Inspect, Readout};
 use iced::advanced::graphics::text::Paragraph;
 use iced::advanced::text::{Paragraph as _, Renderer as _};
-use iced::advanced::widget::Tree;
-use iced::advanced::{Layout, Renderer as _, Widget, mouse};
-use iced::{Color, Element, Length, Point, Rectangle, Size, Vector, keyboard};
+use iced::advanced::{Renderer as _, mouse};
+use iced::{Color, Point, Rectangle, Size, Vector, keyboard};
 use iced_wgpu::primitive::Renderer as _;
-use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 const SPECTROGRAM_OPACITY: f32 = 0.95;
@@ -339,10 +337,6 @@ impl SpectrogramState {
     }
 }
 
-struct Spectrogram<'a> {
-    state: &'a RefCell<SpectrogramState>,
-}
-
 #[derive(Clone, Copy, PartialEq)]
 struct PianoAxis {
     sample_rate: f32,
@@ -410,111 +404,108 @@ fn piano_key_spans(
     })
 }
 
-impl Spectrogram<'_> {
-    fn draw_piano_roll(
-        state: &mut SpectrogramState,
-        renderer: &mut iced::Renderer,
-        theme: &iced::Theme,
-        bounds: Rectangle,
-        overlay: PianoRollOverlay,
-        uv_range: [f32; 2],
-        cursor: Option<Point>,
-    ) -> Rectangle {
-        if bounds.width <= 0.0 || bounds.height <= 0.0 || uv_range[1] <= uv_range[0] {
-            return bounds;
-        }
-        let horizontal = state.turn().swaps_axes();
-        let (freq_org, freq_ext, time_org, time_ext) = if horizontal {
-            (bounds.x, bounds.width, bounds.y, bounds.height)
-        } else {
-            (bounds.y, bounds.height, bounds.x, bounds.width)
-        };
-        let screen_rect = |pos, len, cross, width| {
-            if horizontal {
-                Rectangle::new(Point::new(pos, cross), Size::new(len, width))
-            } else {
-                Rectangle::new(Point::new(cross, pos), Size::new(width, len))
-            }
-        };
-        let roll_width = PIANO_ROLL_WIDTH.min(time_ext);
-        let black_width = roll_width * PIANO_BLACK_KEY_RATIO;
-        let strip_width = PIANO_STRIP_WIDTH.min(time_ext);
-        let right = overlay == PianoRollOverlay::Right;
-        let (strip, backing, tooltip) = if right {
-            let end = time_org + time_ext;
-            (end - roll_width, end - strip_width, time_org)
-        } else {
-            (time_org, time_org, time_org + strip_width)
-        };
-        let selected = cursor
-            .map(|c| state.frequency_at_cursor(c, bounds, uv_range))
-            .and_then(MusicalNote::from_frequency);
-        let pal = theme.extended_palette();
-        let white = lerp_color(pal.background.weak.color, Color::WHITE, 0.5);
-        let black = Color::from_rgb(0.1, 0.1, 0.1);
-        let borderless = iced::Border::default();
-        let white_border = iced::border::color(with_alpha(black, 0.4)).width(0.5);
-        fill_rect(
-            renderer,
-            screen_rect(freq_org, freq_ext, backing, strip_width),
-            with_alpha(pal.background.base.color, PIANO_STRIP_ALPHA),
-        );
-
-        let [white_keys, black_keys] = state.piano_keys.layout(PianoAxis {
-            sample_rate: state.sample_rate,
-            scale: state.settings.frequency_scale,
-            uv_range,
-            origin: freq_org,
-            extent: freq_ext,
-            ascending: state.turn().flips_y(),
-        });
-        let black_anchor = if right {
-            strip + roll_width - black_width
-        } else {
-            strip
-        };
-        let mut compact_highlight = None;
-        for (keys, color, width, anchor, border) in [
-            (white_keys, white, roll_width, strip, white_border),
-            (black_keys, black, black_width, black_anchor, borderless),
-        ] {
-            for &(note, [lo, hi]) in keys {
-                let is_selected = selected == Some(note);
-                let key_len = hi - lo;
-                let fill = if is_selected {
-                    PIANO_SELECTED_COLOR
-                } else {
-                    color
-                };
-                let border = if key_len >= 4.0 { border } else { borderless };
-                let key_rect = screen_rect(lo, key_len, anchor, width);
-                fill_bordered_rect(renderer, key_rect, fill, border, false);
-                if is_selected && key_len < 2.0 {
-                    let len = 2.0_f32.min(freq_ext);
-                    let pos = ((lo + hi - len) * 0.5).clamp(freq_org, freq_org + freq_ext - len);
-                    compact_highlight = Some(screen_rect(pos, len, anchor, width));
-                }
-                if note.midi_number % 12 == 0 && key_len >= PIANO_LABEL_SIZE {
-                    let label = &state.piano_labels[(note.octave() - 1) as usize];
-                    let size = label.min_bounds();
-                    let position = key_rect.anchor(size, iced::Center, iced::Center);
-                    let label_rect = Rectangle::new(position, size);
-                    if label_rect.is_within(&key_rect) {
-                        renderer.fill_paragraph(label, position, black, label_rect);
-                    }
-                }
-            }
-        }
-        if let Some(rect) = compact_highlight {
-            fill_bordered_rect(renderer, rect, PIANO_SELECTED_COLOR, borderless, false);
-        }
-        screen_rect(freq_org, freq_ext, tooltip, time_ext - strip_width)
+fn draw_piano_roll(
+    state: &mut SpectrogramState,
+    renderer: &mut iced::Renderer,
+    theme: &iced::Theme,
+    bounds: Rectangle,
+    overlay: PianoRollOverlay,
+    uv_range: [f32; 2],
+    cursor: Option<Point>,
+) -> Rectangle {
+    if bounds.width <= 0.0 || bounds.height <= 0.0 || uv_range[1] <= uv_range[0] {
+        return bounds;
     }
+    let horizontal = state.turn().swaps_axes();
+    let (freq_org, freq_ext, time_org, time_ext) = if horizontal {
+        (bounds.x, bounds.width, bounds.y, bounds.height)
+    } else {
+        (bounds.y, bounds.height, bounds.x, bounds.width)
+    };
+    let screen_rect = |pos, len, cross, width| {
+        if horizontal {
+            Rectangle::new(Point::new(pos, cross), Size::new(len, width))
+        } else {
+            Rectangle::new(Point::new(cross, pos), Size::new(width, len))
+        }
+    };
+    let roll_width = PIANO_ROLL_WIDTH.min(time_ext);
+    let black_width = roll_width * PIANO_BLACK_KEY_RATIO;
+    let strip_width = PIANO_STRIP_WIDTH.min(time_ext);
+    let right = overlay == PianoRollOverlay::Right;
+    let (strip, backing, tooltip) = if right {
+        let end = time_org + time_ext;
+        (end - roll_width, end - strip_width, time_org)
+    } else {
+        (time_org, time_org, time_org + strip_width)
+    };
+    let selected = cursor
+        .map(|c| state.frequency_at_cursor(c, bounds, uv_range))
+        .and_then(MusicalNote::from_frequency);
+    let pal = theme.extended_palette();
+    let white = lerp_color(pal.background.weak.color, Color::WHITE, 0.5);
+    let black = Color::from_rgb(0.1, 0.1, 0.1);
+    let borderless = iced::Border::default();
+    let white_border = iced::border::color(with_alpha(black, 0.4)).width(0.5);
+    fill_rect(
+        renderer,
+        screen_rect(freq_org, freq_ext, backing, strip_width),
+        with_alpha(pal.background.base.color, PIANO_STRIP_ALPHA),
+    );
+
+    let [white_keys, black_keys] = state.piano_keys.layout(PianoAxis {
+        sample_rate: state.sample_rate,
+        scale: state.settings.frequency_scale,
+        uv_range,
+        origin: freq_org,
+        extent: freq_ext,
+        ascending: state.turn().flips_y(),
+    });
+    let black_anchor = if right {
+        strip + roll_width - black_width
+    } else {
+        strip
+    };
+    let mut compact_highlight = None;
+    for (keys, color, width, anchor, border) in [
+        (white_keys, white, roll_width, strip, white_border),
+        (black_keys, black, black_width, black_anchor, borderless),
+    ] {
+        for &(note, [lo, hi]) in keys {
+            let is_selected = selected == Some(note);
+            let key_len = hi - lo;
+            let fill = if is_selected {
+                PIANO_SELECTED_COLOR
+            } else {
+                color
+            };
+            let border = if key_len >= 4.0 { border } else { borderless };
+            let key_rect = screen_rect(lo, key_len, anchor, width);
+            fill_bordered_rect(renderer, key_rect, fill, border, false);
+            if is_selected && key_len < 2.0 {
+                let len = 2.0_f32.min(freq_ext);
+                let pos = ((lo + hi - len) * 0.5).clamp(freq_org, freq_org + freq_ext - len);
+                compact_highlight = Some(screen_rect(pos, len, anchor, width));
+            }
+            if note.midi_number % 12 == 0 && key_len >= PIANO_LABEL_SIZE {
+                let label = &state.piano_labels[(note.octave() - 1) as usize];
+                let size = label.min_bounds();
+                let position = key_rect.anchor(size, iced::Center, iced::Center);
+                let label_rect = Rectangle::new(position, size);
+                if label_rect.is_within(&key_rect) {
+                    renderer.fill_paragraph(label, position, black, label_rect);
+                }
+            }
+        }
+    }
+    if let Some(rect) = compact_highlight {
+        fill_bordered_rect(renderer, rect, PIANO_SELECTED_COLOR, borderless, false);
+    }
+    screen_rect(freq_org, freq_ext, tooltip, time_ext - strip_width)
 }
 
-impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrogram<'_> {
+crate::visuals::visualization_widget!(Spectrogram<Message>, SpectrogramState, {
     crate::macros::widget_method!(state InteractionState);
-    crate::macros::widget_method!(layout Size::new(Length::Fill, Length::Fill));
 
     crate::macros::widget_method!(update Message; this; tree, event, layout, cursor, _, _, shell, _ => {
         let st = tree.state.downcast_mut::<InteractionState>();
@@ -589,7 +580,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrogram<'_> {
         let mut tooltip_bounds = bounds;
         if piano_roll != PianoRollOverlay::Off {
             renderer.with_layer(bounds, |r| {
-                tooltip_bounds = Self::draw_piano_roll(
+                tooltip_bounds = draw_piano_roll(
                     &mut state, r, theme, bounds, piano_roll, uv_y_range, inspection,
                 );
             });
@@ -600,27 +591,14 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrogram<'_> {
         }
     });
 
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        _: &Rectangle,
-        _: &iced::Renderer,
-    ) -> mouse::Interaction {
+    crate::macros::widget_method!(mouse_interaction _this; tree, layout, cursor, _, _ => {
         let interaction = tree.state.downcast_ref::<InteractionState>();
         match &interaction.gesture {
             Gesture::Inspect(inspect) => inspect.interaction(cursor, layout.bounds()),
             Gesture::Pan { .. } => mouse::Interaction::Grabbing,
         }
-    }
-}
-
-pub(in crate::visuals) fn widget<'a, Message: 'a>(
-    state: &'a RefCell<SpectrogramState>,
-) -> Element<'a, Message> {
-    Element::new(Spectrogram { state })
-}
+    });
+});
 
 #[cfg(test)]
 mod tests {

@@ -20,14 +20,12 @@ use crate::visuals::palettes::{
 };
 use crate::visuals::render::common::{QuarterTurn, fill_rect, text as raw_text};
 use crate::visuals::render::readout::{self, Inspect, Readout};
+use iced::advanced::Renderer as _;
 use iced::advanced::graphics::text::Paragraph;
 use iced::advanced::text::{Paragraph as _, Renderer as _};
-use iced::advanced::widget::Tree;
-use iced::advanced::{Layout, Renderer as _, Widget, mouse};
 use iced::theme::palette::is_dark;
-use iced::{Color, Element, Length, Point, Rectangle, Size};
+use iced::{Color, Point, Rectangle, Size};
 use iced_wgpu::primitive::Renderer as _;
-use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
@@ -444,13 +442,8 @@ impl SpectrumState {
     }
 }
 
-struct Spectrum<'a> {
-    state: &'a RefCell<SpectrumState>,
-}
-
-impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrum<'_> {
+crate::visuals::visualization_widget!(Spectrum<Message>, SpectrumState, {
     crate::macros::widget_method!(state Inspect);
-    crate::macros::widget_method!(layout Size::new(Length::Fill, Length::Fill));
 
     crate::macros::widget_method!(update Message; _this; tree, event, layout, cursor, _, _, shell, _ => {
         if tree.state.downcast_mut::<Inspect>().update(event, cursor, layout.bounds()) {
@@ -489,25 +482,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Spectrum<'_> {
         }
     });
 
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        _: &Rectangle,
-        _: &iced::Renderer,
-    ) -> mouse::Interaction {
-        tree.state
-            .downcast_ref::<Inspect>()
-            .interaction(cursor, layout.bounds())
-    }
-}
-
-pub(in crate::visuals) fn widget<'a, Message: 'a>(
-    state: &'a RefCell<SpectrumState>,
-) -> Element<'a, Message> {
-    Element::new(Spectrum { state })
-}
+    crate::macros::widget_method!(mouse_interaction _this; tree, layout, cursor, _, _ => {
+        tree.state.downcast_ref::<Inspect>().interaction(cursor, layout.bounds())
+    });
+});
 
 fn value_at(bins: &[f32], mags: &[f32], f: f32) -> f32 {
     let i = bins.partition_point(|&bin| bin < f);

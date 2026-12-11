@@ -159,6 +159,19 @@ macro_rules! widget_method {
             $body
         }
     };
+    (mouse_interaction $this:ident; $tree:pat, $layout:pat, $cursor:pat, $viewport:pat, $renderer:pat => $body:block) => {
+        fn mouse_interaction(
+            &self,
+            $tree: &iced::advanced::widget::Tree,
+            $layout: iced::advanced::Layout<'_>,
+            $cursor: iced::advanced::mouse::Cursor,
+            $viewport: &iced::Rectangle,
+            $renderer: &iced::Renderer,
+        ) -> iced::advanced::mouse::Interaction {
+            let $this = self;
+            $body
+        }
+    };
 }
 
 pub(super) use widget_method;

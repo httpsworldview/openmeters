@@ -265,21 +265,14 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
         }
     });
 
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &iced::Renderer,
-    ) -> mouse::Interaction {
+    crate::macros::widget_method!(mouse_interaction this; tree, layout, cursor, viewport, renderer => {
         let interaction = tree.state.downcast_ref::<Interaction>();
         match interaction.gesture {
             Gesture::Dragging { .. } => return mouse::Interaction::Grabbing,
             Gesture::Resizing(_) => return mouse::Interaction::ResizingHorizontally,
             Gesture::Idle => {}
         }
-        let child_interaction = self
+        let child_interaction = this
             .entries
             .iter()
             .zip(&tree.children)
@@ -301,15 +294,15 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
         let Some(position) = cursor.position() else {
             return child_interaction;
         };
-        if self.divider_at(layout, position).is_some() {
+        if this.divider_at(layout, position).is_some() {
             return mouse::Interaction::ResizingHorizontally;
         }
         let control = interaction.modifiers.control();
-        if self.draggable_at(layout, position, control).is_some() {
+        if this.draggable_at(layout, position, control).is_some() {
             return mouse::Interaction::Grab;
         }
         child_interaction
-    }
+    });
 
     crate::macros::widget_method!(draw this; tree, renderer, theme, defaults, layout, cursor, viewport => {
         let interaction = tree.state.downcast_ref::<Interaction>();

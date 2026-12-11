@@ -2,19 +2,32 @@
 // Copyright (C) 2026 Maika Namuo
 
 macro_rules! visualization_widget {
-    (
-        $widget:ident, $state:ty, $($update:ident,)?
-        |$this:ident, $renderer:ident, $theme:ident, $bounds:ident| $draw:block
-    ) => {
+    ($widget:ident<$message:ident>, $state:ty, { $($methods:tt)* }) => {
         struct $widget<'a> {
             state: &'a std::cell::RefCell<$state>,
         }
 
-        impl<M> iced::advanced::widget::Widget<M, iced::Theme, iced::Renderer> for $widget<'_> {
+        impl<$message> iced::advanced::widget::Widget<$message, iced::Theme, iced::Renderer>
+            for $widget<'_>
+        {
             $crate::macros::widget_method!(layout
                 iced::Size::new(iced::Length::Fill, iced::Length::Fill)
             );
 
+            $($methods)*
+        }
+
+        pub(in crate::visuals) fn widget<'a, M: 'a>(
+            state: &'a std::cell::RefCell<$state>,
+        ) -> iced::Element<'a, M> {
+            iced::Element::new($widget { state })
+        }
+    };
+    (
+        $widget:ident, $state:ty, $($update:ident,)?
+        |$this:ident, $renderer:ident, $theme:ident, $bounds:ident| $draw:block
+    ) => {
+        $crate::visuals::visualization_widget!($widget<M>, $state, {
             $($crate::macros::widget_method!(update M; this; _, event, layout, cursor, _, _, shell, _ => {
                 if this.state.borrow_mut().$update(event, cursor, layout.bounds()) {
                     shell.request_redraw();
@@ -27,13 +40,7 @@ macro_rules! visualization_widget {
                 let $bounds = layout.bounds();
                 $draw
             });
-        }
-
-        pub(in crate::visuals) fn widget<'a, M: 'a>(
-            state: &'a std::cell::RefCell<$state>,
-        ) -> iced::Element<'a, M> {
-            iced::Element::new($widget { state })
-        }
+        });
     };
     ($widget:ident, $state:ty) => {
         $crate::visuals::visualization_widget!($widget, $state, |this, renderer, _theme, bounds| {
