@@ -4,6 +4,7 @@
 use crate::dsp::{AudioBlock, RunningMeans, SampleRate, ThreeBand};
 pub(super) use crate::util::audio::BAND_COUNT;
 use crate::util::audio::{Channel, DB_FLOOR, power_to_db};
+use crate::visuals::Configurable;
 
 pub const MAX_COLUMN_CAPACITY: usize = 8_192;
 
@@ -144,10 +145,6 @@ impl WaveformProcessor {
         }
     }
 
-    pub fn config(&self) -> WaveformConfig {
-        self.config
-    }
-
     fn prepare(&mut self) {
         if self.band_analysis.is_none() && self.config.bands != Bands::Off {
             let filter = BandFilter::new(self.config.sample_rate);
@@ -255,12 +252,7 @@ impl WaveformProcessor {
     pub fn process_block(&mut self, block: &AudioBlock<'_>) -> WaveformUpdate<'_> {
         self.pending_columns.clear();
 
-        if self.config.sample_rate != block.sample_rate {
-            self.update_config(WaveformConfig {
-                sample_rate: block.sample_rate,
-                ..self.config
-            });
-        }
+        self.set_config_field(|config| &mut config.sample_rate, block.sample_rate);
 
         self.prepare();
         self.ingest_samples(block);
@@ -277,8 +269,16 @@ impl WaveformProcessor {
             preview,
         }
     }
+}
 
-    pub fn update_config(&mut self, config: WaveformConfig) {
+impl Configurable for WaveformProcessor {
+    type Config = WaveformConfig;
+
+    fn config(&self) -> WaveformConfig {
+        self.config
+    }
+
+    fn update_config(&mut self, config: WaveformConfig) {
         let rebuild = self.config.sample_rate != config.sample_rate;
         let reset_analysis = self.config.bands != config.bands;
         let resize = color_window(self.config) != color_window(config);

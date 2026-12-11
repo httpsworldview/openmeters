@@ -177,3 +177,23 @@ impl GeometryKey {
 pub(in crate::visuals) fn next_key() -> u64 {
     NEXT_VIS_KEY.fetch_add(1, Ordering::Relaxed)
 }
+
+pub(in crate::visuals) trait Configurable {
+    type Config;
+
+    fn config(&self) -> Self::Config;
+
+    fn update_config(&mut self, config: Self::Config);
+
+    /// Updates the config only if `value` changes the field that `field` selects.
+    fn set_config_field<T: PartialEq>(
+        &mut self,
+        field: impl FnOnce(&mut Self::Config) -> &mut T,
+        value: T,
+    ) {
+        let mut config = self.config();
+        if crate::util::set_if_changed(field(&mut config), value) {
+            self.update_config(config);
+        }
+    }
+}

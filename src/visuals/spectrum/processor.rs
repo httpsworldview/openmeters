@@ -7,6 +7,7 @@ use crate::util::audio::{
     Channel, DcHistory, FftSize, HopQueue, NegativeDb, Seconds, TILT_PIVOT_HZ, WindowKind,
     WindowedFft, db_to_power, power_to_db, smoothing_weight,
 };
+use crate::visuals::Configurable;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 
@@ -91,10 +92,6 @@ impl SpectrumProcessor {
             config,
             ..Self::default()
         }
-    }
-
-    pub fn config(&self) -> SpectrumConfig {
-        self.config
     }
 
     pub(in crate::visuals) fn snapshot(&self) -> &SpectrumSnapshot {
@@ -228,12 +225,7 @@ impl SpectrumProcessor {
     }
 
     pub fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<&SpectrumSnapshot> {
-        if block.sample_rate != self.config.sample_rate {
-            self.update_config(SpectrumConfig {
-                sample_rate: block.sample_rate,
-                ..self.config
-            });
-        }
+        self.set_config_field(|config| &mut config.sample_rate, block.sample_rate);
 
         self.prepare();
         self.push_sources(block);
@@ -249,8 +241,16 @@ impl SpectrumProcessor {
             }
         }
     }
+}
 
-    pub fn update_config(&mut self, config: SpectrumConfig) {
+impl Configurable for SpectrumProcessor {
+    type Config = SpectrumConfig;
+
+    fn config(&self) -> SpectrumConfig {
+        self.config
+    }
+
+    fn update_config(&mut self, config: SpectrumConfig) {
         let old = self.config;
         self.config = config;
         if self.fft.is_none() {

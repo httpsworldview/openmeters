@@ -5,6 +5,7 @@ use crate::dsp::{AudioBlock, SampleRate, ThreeBand};
 use crate::util::Finite;
 pub(super) use crate::util::audio::BAND_COUNT;
 use crate::util::audio::{MAX_DSP_BUFFER_LEN, Seconds, flush_denormal_f64, smoothing_weight};
+use crate::visuals::Configurable;
 use std::{collections::VecDeque, sync::Arc};
 
 // Split-band display only; correlation is unscaled.
@@ -93,10 +94,6 @@ impl StereometerProcessor {
         }
     }
 
-    pub fn config(&self) -> StereometerConfig {
-        self.config
-    }
-
     pub fn reset_audio(&mut self) {
         self.histories.iter_mut().for_each(VecDeque::clear);
         self.band_splitter.clear();
@@ -106,12 +103,7 @@ impl StereometerProcessor {
 
     pub fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<StereometerSnapshot> {
         let sample_rate = block.sample_rate;
-        if self.config.sample_rate != sample_rate {
-            self.update_config(StereometerConfig {
-                sample_rate,
-                ..self.config
-            });
-        }
+        self.set_config_field(|config| &mut config.sample_rate, sample_rate);
 
         let mode = self.config.bands;
         let frame = sample_rate.hz().recip();
@@ -194,7 +186,16 @@ impl StereometerProcessor {
                 .map(|correlator| if silent { 0.0 } else { correlator.value() }),
         })
     }
-    pub fn update_config(&mut self, config: StereometerConfig) {
+}
+
+impl Configurable for StereometerProcessor {
+    type Config = StereometerConfig;
+
+    fn config(&self) -> StereometerConfig {
+        self.config
+    }
+
+    fn update_config(&mut self, config: StereometerConfig) {
         if self.config.sample_rate != config.sample_rate {
             *self = Self::new(config);
             return;

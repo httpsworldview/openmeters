@@ -4,6 +4,7 @@
 use crate::dsp::{AudioBlock, SampleRate};
 use crate::util::audio::{Channel, MAX_DSP_BUFFER_LEN, RealFftPair, mean_f32, smoothing_weight};
 use crate::util::{Finite, lerp};
+use crate::visuals::Configurable;
 use rustfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc};
@@ -571,10 +572,6 @@ impl OscilloscopeProcessor {
         }
     }
 
-    pub fn config(&self) -> OscilloscopeConfig {
-        self.config
-    }
-
     #[cfg(test)]
     fn last_cycle_rate(&self) -> Option<f32> {
         let period = self.triggers.iter().find_map(|trigger| trigger.period)?;
@@ -582,12 +579,7 @@ impl OscilloscopeProcessor {
     }
 
     pub fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<OscilloscopeSnapshot> {
-        if self.config.sample_rate != block.sample_rate {
-            self.update_config(OscilloscopeConfig {
-                sample_rate: block.sample_rate,
-                ..self.config
-            });
-        }
+        self.set_config_field(|config| &mut config.sample_rate, block.sample_rate);
 
         let trace_channels = [self.config.channel_1, self.config.channel_2];
         if trace_channels == [Channel::None; TRACE_COUNT] {
@@ -707,8 +699,16 @@ impl OscilloscopeProcessor {
             samples_per_channel,
         })
     }
+}
 
-    pub fn update_config(&mut self, config: OscilloscopeConfig) {
+impl Configurable for OscilloscopeProcessor {
+    type Config = OscilloscopeConfig;
+
+    fn config(&self) -> OscilloscopeConfig {
+        self.config
+    }
+
+    fn update_config(&mut self, config: OscilloscopeConfig) {
         if self.config != config {
             *self = Self {
                 epoch: self.epoch.wrapping_add(1),

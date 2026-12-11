@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use super::{loudness, oscilloscope, spectrogram, spectrum, stereometer, waveform};
+use super::{Configurable, loudness, oscilloscope, spectrogram, spectrum, stereometer, waveform};
 use crate::domain::visuals::VisualKind;
 use crate::{
     dsp::{AudioBlock, AudioFormat},
@@ -131,9 +131,9 @@ visuals! {
         spectrogram::SpectrogramProcessor, SpectrogramState;
         buffered_signal(has_buffered_signal);
         pre_ingest(p, s) {
-            let (mut cfg, width) = (p.config(), s.borrow().view_width as usize);
-            if width > 0 && set_if_changed(&mut cfg.history_length, width) {
-                p.update_config(cfg);
+            let width = s.borrow().view_width as usize;
+            if width > 0 {
+                p.set_config_field(|cfg| &mut cfg.history_length, width);
             }
         };
         config(cfg);
@@ -144,10 +144,7 @@ visuals! {
         ignores_audio(ignores_audio);
         buffered_signal(has_buffered_signal);
         pre_ingest(p, s) {
-            let mut cfg = p.config();
-            if set_if_changed(&mut cfg.hold, s.borrow().inspected) {
-                p.update_config(cfg);
-            }
+            p.set_config_field(|cfg| &mut cfg.hold, s.borrow().inspected);
         };
         config(cfg);
         apply(p, s, set) {
@@ -157,10 +154,7 @@ visuals! {
     Waveform(220.0, 220.0) =>
         waveform::WaveformProcessor, WaveformState;
         pre_ingest(p, s) {
-            let mut cfg = p.config();
-            if set_if_changed(&mut cfg.max_columns, s.borrow().view_columns) {
-                p.update_config(cfg);
-            }
+            p.set_config_field(|cfg| &mut cfg.max_columns, s.borrow().view_columns);
         };
         config(cfg) {
             cfg.bands = set.bands();

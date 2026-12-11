@@ -6,6 +6,7 @@ use crate::util::audio::{
     Channel, DB_FLOOR, DcHistory, FftSize, HopQueue, MAX_DSP_BUFFER_LEN, RealFftPair, WindowKind,
     WindowedFft, dc_power_scale, kaiser, normalized_blackman_harris, power_to_db, weighted_mean,
 };
+use crate::visuals::Configurable;
 use bytemuck::{Pod, Zeroable};
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
@@ -173,10 +174,6 @@ impl SpectrogramProcessor {
         }
     }
 
-    pub fn config(&self) -> SpectrogramConfig {
-        self.config
-    }
-
     pub fn reset_audio(&mut self) {
         self.audio.clear();
         self.reset = true;
@@ -211,12 +208,7 @@ impl SpectrogramProcessor {
     }
 
     pub fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<SpectrogramUpdate> {
-        if self.config.sample_rate != block.sample_rate {
-            self.update_config(SpectrogramConfig {
-                sample_rate: block.sample_rate,
-                ..self.config
-            });
-        }
+        self.set_config_field(|config| &mut config.sample_rate, block.sample_rate);
         let config = self.config;
         let analysis = self
             .analysis
@@ -235,8 +227,16 @@ impl SpectrogramProcessor {
             new_columns,
         })
     }
+}
 
-    pub fn update_config(&mut self, cfg: SpectrogramConfig) {
+impl Configurable for SpectrogramProcessor {
+    type Config = SpectrogramConfig;
+
+    fn config(&self) -> SpectrogramConfig {
+        self.config
+    }
+
+    fn update_config(&mut self, cfg: SpectrogramConfig) {
         let prev = self.config;
         self.config = cfg;
 
