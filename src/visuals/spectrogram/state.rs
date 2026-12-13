@@ -319,8 +319,7 @@ impl Default for Gesture {
 impl SpectrogramState {
     fn uv_y_range(&self) -> [f32; 2] {
         let h = 0.5 / self.zoom;
-        let min = (self.pan - h).clamp(0.0, 1.0 - 2.0 * h);
-        [min, (min + 2.0 * h).min(1.0)]
+        [self.pan - h, self.pan + h]
     }
 
     fn zoom_at(&mut self, y_norm: f32, factor: f32) {
@@ -412,7 +411,7 @@ fn draw_piano_roll(
     uv_range: [f32; 2],
     cursor: Option<Point>,
 ) -> Rectangle {
-    if bounds.width <= 0.0 || bounds.height <= 0.0 || uv_range[1] <= uv_range[0] {
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
         return bounds;
     }
     let horizontal = state.turn().swaps_axes();

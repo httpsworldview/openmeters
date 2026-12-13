@@ -3,6 +3,7 @@
 
 use iced::{Rectangle, Size};
 
+use crate::util::finite_positive;
 use crate::visuals::render::common::sdf_primitive;
 use crate::visuals::render::common::{
     ClipTransform, GeometryScratch, bounds_fingerprint, line_instance, quad_instance,
@@ -91,10 +92,7 @@ impl LoudnessParams {
         } else {
             0.0
         };
-        let meter_width = (self.bounds.width - left_padding - right_padding).max(0.0);
-        if meter_width <= 0.0 {
-            return None;
-        }
+        let meter_width = finite_positive(self.bounds.width - left_padding - right_padding)?;
 
         let gap = meter_width * GAP_FRACTION;
         let total_gap = gap * (bar_count - 1) as f32;
@@ -118,54 +116,40 @@ impl LoudnessParams {
         let y_of = |db| db_y(bounds, db);
         let hline =
             |x0, x1, y, width, color| line_instance((x0, y), (x1, y), color, color, width, clip);
-        let bars = self.bar_groups();
-        let bar_count = bars.len();
+        let guide = self.guide_color;
         let vertices = &mut scratch.instances;
         // Wicks fill the middle half of the label gap, or of a tighter bar gap.
         let space = VALUE_LABEL_GAP.min(stride - bar_width);
+        let inner_gap = if bar_width > 2.0 {
+            (bar_width * INNER_GAP_RATIO).max(0.5)
+        } else {
+            0.0
+        };
 
-        for (i, (bar, wick)) in bars.into_iter().zip(self.wicks).enumerate() {
-            let sub_bar_count = bar.len();
+        for (i, (fills, wick)) in self.bar_groups().into_iter().zip(self.wicks).enumerate() {
             let x0 = meter_x + i as f32 * stride;
             let x1 = x0 + bar_width;
-
             vertices.push(quad_instance(x0, y0, x1, y1, clip, self.bg_color));
-            let inner_gap = if sub_bar_count <= 1 || bar_width <= 2.0 {
-                0.0
-            } else {
-                (bar_width * INNER_GAP_RATIO)
-                    .max(0.5)
-                    .min(bar_width / (sub_bar_count - 1) as f32 * 0.5)
-            };
-            let total_inner = inner_gap * (sub_bar_count - 1) as f32;
-            let seg_width = ((bar_width - total_inner) / sub_bar_count as f32).max(0.0);
 
-            for (j, fill) in bar.iter().enumerate() {
-                let sx0 = x0 + j as f32 * (seg_width + inner_gap);
-                let sx1 = if j + 1 == sub_bar_count {
-                    x1
-                } else {
-                    sx0 + seg_width
-                };
-                let value = fill.db.clamp(DB_RANGE.0, DB_RANGE.1);
+            let inner_stride = (bar_width + inner_gap) / fills.len() as f32;
+            for (j, fill) in fills.iter().enumerate() {
+                let sx0 = x0 + j as f32 * inner_stride;
+                let sx1 = x1 - (fills.len() - 1 - j) as f32 * inner_stride;
                 let mut lower = DB_RANGE.0;
                 for &(ceiling, color) in &fill.segments {
-                    let ceiling = ceiling.clamp(DB_RANGE.0, DB_RANGE.1);
-                    let upper = value.min(ceiling);
+                    let upper = fill.db.min(ceiling);
                     if upper > lower {
                         let (top, bottom) = (y_of(upper), y_of(lower));
                         vertices.push(quad_instance(sx0, top, sx1, bottom, clip, color));
                     }
-                    lower = lower.max(ceiling);
-                    if value <= ceiling {
-                        break;
-                    }
+                    lower = ceiling;
                 }
 
                 if let Some((db, color)) = fill.peak {
                     vertices.push(hline(sx0, sx1, y_of(db), PEAK_THICKNESS, color));
                 }
             }
+            vertices.push(hline(x0, x1, y_of(0.0), THRESHOLD_THICKNESS, guide));
 
             if let Some(([low, high], color)) = wick {
                 let (top, bottom) = (y_of(high), y_of(low));
@@ -176,17 +160,10 @@ impl LoudnessParams {
             }
         }
 
-        let guide = self.guide_color;
         let guide_x1 = meter_x - GUIDE_PADDING;
         for db in GUIDE_LEVELS {
             let x0 = guide_x1 - GUIDE_LENGTH;
             vertices.push(hline(x0, guide_x1, y_of(db), GUIDE_THICKNESS, guide));
-        }
-
-        let cy = y_of(0.0);
-        for i in 0..bar_count {
-            let x0 = meter_x + i as f32 * stride;
-            vertices.push(hline(x0, x0 + bar_width, cy, THRESHOLD_THICKNESS, guide));
         }
     }
 }
