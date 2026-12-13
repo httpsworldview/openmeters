@@ -43,9 +43,6 @@ impl WindowKind {
     }
 
     pub(crate) fn coefficients(self, len: usize) -> Vec<f32> {
-        if len <= 1 {
-            return vec![1.0; len];
-        }
         let mut window = vec![0.0; len];
         for n in 0..=len / 2 {
             let phi = core::f64::consts::TAU * n as f64 / len as f64;

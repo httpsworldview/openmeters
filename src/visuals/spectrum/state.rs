@@ -245,14 +245,12 @@ impl SpectrumState {
         let min_label_x = frame.x + GRID_LABEL_GAP;
         let ticks = &self.grid_ticks;
         let labels = &mut self.grid_labels;
-        let tick_x = grid_tick_x(frame, range, settings);
+        let x_of = view_x(settings, range);
         let mut layout_tick = |(tick_index, tick): (usize, &GridTick)| {
             let (frequency, major, Some(text)) = tick else {
                 return;
             };
-            let Some(x) = tick_x(*frequency) else {
-                return;
-            };
+            let x = frame.x + frame.width * x_of(*frequency);
             let text_bounds = text.min_bounds();
             let label_size = turn.frame_size(Size::new(
                 text_bounds.width + GRID_LABEL_PADDING_X * 2.0,
@@ -624,19 +622,6 @@ fn orient(settings: &SpectrumSettings, t: f32) -> f32 {
     }
 }
 
-fn grid_tick_x(
-    bounds: Rectangle,
-    range: (f32, f32),
-    settings: &SpectrumSettings,
-) -> impl Fn(f32) -> Option<f32> {
-    let x_of = view_x(settings, range);
-    move |frequency| {
-        let x = x_of(frequency);
-        ((range.0..=range.1).contains(&frequency) && x.is_finite())
-            .then_some(bounds.x + bounds.width * x)
-    }
-}
-
 fn draw_grid_lines(
     r: &mut iced::Renderer,
     th: &iced::Theme,
@@ -652,12 +637,10 @@ fn draw_grid_lines(
     let minor_color = with_alpha(text_color, 0.10);
     let turn = state.turn();
     let frame = turn.frame(bounds);
-    let tick_x = grid_tick_x(frame, range, &state.settings);
+    let x_of = view_x(&state.settings, range);
 
     for (frequency, major, _) in &state.grid_ticks {
-        let Some(x) = tick_x(*frequency) else {
-            continue;
-        };
+        let x = frame.x + frame.width * x_of(*frequency);
         let x = (x - 0.5).clamp(frame.x, (frame.x + frame.width - 1.0).max(frame.x));
         let bottom = frame.y + frame.height;
         // A line stops at a label rather than run under it.

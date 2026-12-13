@@ -91,8 +91,7 @@ pub(super) fn column_count(width: f32) -> usize {
 }
 
 fn sample_y_span(lane: Rectangle, min: f32, max: f32) -> Option<(f32, f32)> {
-    let (lo, hi) = (min.min(max), min.max(max));
-    let (min, max) = (lo.clamp(-1.0, 1.0), hi.clamp(-1.0, 1.0));
+    let (min, max) = (min.clamp(-1.0, 1.0), max.clamp(-1.0, 1.0));
     if min.abs().max(max.abs()) < WAVEFORM_SILENCE_AMPLITUDE {
         return None;
     }

@@ -183,8 +183,7 @@ pub(super) fn cartesian_to_normalized(b: Rectangle, p: Point) -> [f32; 2] {
     ]
 }
 
-fn sample_max(pts: &[[f32; 2]], t0: f32, t1: f32) -> f32 {
-    let (lo, hi) = (t0.min(t1).clamp(0.0, 1.0), t0.max(t1).clamp(0.0, 1.0));
+fn sample_max(pts: &[[f32; 2]], lo: f32, hi: f32) -> f32 {
     let start = pts.partition_point(|p| p[0] < lo);
     let hi_index = pts.partition_point(|p| p[0] < hi);
     let end = pts.partition_point(|p| p[0] <= hi);

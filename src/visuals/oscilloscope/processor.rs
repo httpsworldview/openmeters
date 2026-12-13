@@ -387,7 +387,7 @@ impl StableTrigger {
         }
 
         let mut start = left + offset;
-        if frac_offset < 0.0 && start > 0 {
+        if frac_offset < 0.0 {
             start -= 1;
             frac_offset += 1.0;
         }

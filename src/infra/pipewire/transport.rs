@@ -181,9 +181,6 @@ pub(super) fn pcm_chunk(
     size: u32,
     frame_bytes: usize,
 ) -> Option<PcmChunk> {
-    if max == 0 {
-        return None;
-    }
     let frames = (size as usize).min(max) / frame_bytes;
     if frames == 0 {
         return None;

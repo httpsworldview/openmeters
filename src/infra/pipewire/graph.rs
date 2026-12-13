@@ -134,8 +134,7 @@ impl Node {
         let application_name = arc_property(application_name);
         let device = application_name.is_none()
             && kind != NodeKind::Playback
-            && (matches!(kind, NodeKind::Sink | NodeKind::Source)
-                || contains_ascii(media_class.unwrap_or_default(), "audio")
+            && (contains_ascii(media_class.unwrap_or_default(), "audio")
                 || [name.as_deref(), description.as_deref()]
                     .into_iter()
                     .flatten()
