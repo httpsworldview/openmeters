@@ -153,9 +153,6 @@ visuals! {
 
     Waveform(220.0, 220.0) =>
         waveform::WaveformProcessor, WaveformState;
-        pre_ingest(p, s) {
-            p.set_config_field(|cfg| &mut cfg.max_columns, s.borrow().view_columns);
-        };
         config(cfg) {
             cfg.bands = set.bands();
         };

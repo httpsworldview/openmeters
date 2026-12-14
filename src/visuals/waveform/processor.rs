@@ -6,8 +6,6 @@ pub(super) use crate::util::audio::BAND_COUNT;
 use crate::util::audio::{Channel, DB_FLOOR, power_to_db};
 use crate::visuals::Configurable;
 
-pub const MAX_COLUMN_CAPACITY: usize = 8_192;
-
 const DEFAULT_SCROLL_SPEED: f32 = 200.0;
 pub const DEFAULT_BAND_DB_FLOOR: f32 = -50.0;
 pub(super) const WAVEFORM_CHANNELS: [Channel; 4] =
@@ -30,7 +28,6 @@ crate::macros::default_struct! {
     pub struct WaveformConfig {
         pub sample_rate: SampleRate = SampleRate::DEFAULT,
         pub scroll_speed: ScrollSpeed = ScrollSpeed::must(DEFAULT_SCROLL_SPEED),
-        pub max_columns: usize = MAX_COLUMN_CAPACITY,
         pub bands: Bands = Bands::Colors,
     }
 }
@@ -199,9 +196,6 @@ impl WaveformProcessor {
             carried: Some(sample),
         });
         self.pending_columns.push(columns);
-        if self.pending_columns.len() >= self.config.max_columns * 2 {
-            self.cap_pending_columns();
-        }
     }
 
     fn ingest_samples(&mut self, block: &AudioBlock<'_>) {
@@ -236,11 +230,6 @@ impl WaveformProcessor {
         }
     }
 
-    fn cap_pending_columns(&mut self) {
-        let columns = &mut self.pending_columns;
-        columns.drain(..columns.len().saturating_sub(self.config.max_columns));
-    }
-
     fn preview(&self) -> WaveformPreview {
         let progress = self.column_phase as f32;
         WaveformPreview {
@@ -260,7 +249,6 @@ impl WaveformProcessor {
             filter.flush_denormals();
         }
 
-        self.cap_pending_columns();
         let reset = std::mem::take(&mut self.reset_pending);
         let preview = self.preview();
         WaveformUpdate {
@@ -301,11 +289,10 @@ mod tests {
     const SAMPLE_RATE: SampleRate = SampleRate::DEFAULT;
     const RATE: f32 = SAMPLE_RATE.hz();
 
-    fn config(scroll_speed: f32, max_columns: usize) -> WaveformConfig {
+    fn config(scroll_speed: f32) -> WaveformConfig {
         WaveformConfig {
             sample_rate: SAMPLE_RATE,
             scroll_speed: ScrollSpeed::must(scroll_speed),
-            max_columns,
             ..Default::default()
         }
     }
@@ -336,7 +323,7 @@ mod tests {
             .collect();
         let config = WaveformConfig {
             bands: Bands::History,
-            ..config(200.0, 512)
+            ..config(200.0)
         };
         let mut processor = WaveformProcessor::new(config);
         let mut actual = Vec::new();
@@ -369,20 +356,20 @@ mod tests {
 
     #[test]
     fn channel_projection_feeds_extrema() {
-        let mut processor = WaveformProcessor::new(config(RATE / 2.0, 8));
+        let mut processor = WaveformProcessor::new(config(RATE / 2.0));
         assert!(processor.band_analysis.is_none());
         let update = process(&mut processor, &[1.0, 0.0, 0.0, 1.0], 2);
         assert_eq!(extrema(&update, 2, 0), (0.5, 0.5));
         assert_eq!(extrema(&update, 3, 0), (-0.5, 0.5));
 
-        let mut processor = WaveformProcessor::new(config(RATE / 2.0, 8));
+        let mut processor = WaveformProcessor::new(config(RATE / 2.0));
         let update = process(&mut processor, &[0.25, -0.5], 1);
         for channel in 0..3 {
             assert_eq!(extrema(&update, channel, 0), (-0.5, 0.25));
         }
         assert_eq!(extrema(&update, 3, 0), (0.0, 0.0));
 
-        let mut processor = WaveformProcessor::new(config(RATE / 2.0, 8));
+        let mut processor = WaveformProcessor::new(config(RATE / 2.0));
         let update = process(&mut processor, &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 4);
         assert_eq!(
             extrema(&update, 2, 0),
@@ -392,7 +379,7 @@ mod tests {
 
     #[test]
     fn previous_sample_continuity_catches_column_boundary_steps() {
-        let mut processor = WaveformProcessor::new(config(RATE / 2.0, 8));
+        let mut processor = WaveformProcessor::new(config(RATE / 2.0));
         let update = process(&mut processor, &[0.0, 0.0, 1.0, 1.0], 1);
 
         assert_eq!(update.columns.len(), 2);
@@ -402,7 +389,7 @@ mod tests {
     #[test]
     fn extreme_samples_stay_finite() {
         // Front left and center both feed the left side, so their sum overflows.
-        let mut processor = WaveformProcessor::new(config(RATE, 8));
+        let mut processor = WaveformProcessor::new(config(RATE));
         let update = process(&mut processor, &[f32::MAX, 0.0, f32::MAX, 1.0, 0.0, 0.0], 3);
         assert_eq!(extrema(&update, 0, 0), (f32::MAX, f32::MAX));
         assert_eq!(extrema(&update, 0, 1), (1.0, f32::MAX));
@@ -410,7 +397,7 @@ mod tests {
         assert!(bands.all(f32::is_finite));
 
         for (right, channel) in [(f32::MAX, 2), (-f32::MAX, 3)] {
-            let mut processor = WaveformProcessor::new(config(RATE, 8));
+            let mut processor = WaveformProcessor::new(config(RATE));
             let update = process(&mut processor, &[f32::MAX, right].repeat(128), 2);
             for frame in update.columns {
                 assert!(frame.iter().all(|c| c.min.is_finite() && c.max.is_finite()));
@@ -425,7 +412,7 @@ mod tests {
 
     #[test]
     fn disabled_band_analysis_emits_zero_band_data() {
-        let mut processor = WaveformProcessor::new(config(RATE, 128));
+        let mut processor = WaveformProcessor::new(config(RATE));
         let _ = process(&mut processor, &[1.0; 32], 1);
 
         let mut updated = processor.config();
@@ -440,7 +427,7 @@ mod tests {
     #[test]
     fn bands_follow_sine_frequency() {
         fn latest_bands_for(freq: f32) -> [f32; BAND_COUNT] {
-            let mut processor = WaveformProcessor::new(config(200.0, 512));
+            let mut processor = WaveformProcessor::new(config(200.0));
             let samples = sine_wave(freq, RATE, RATE as usize, 0.8);
             latest(&process(&mut processor, &samples, 1), 0).color_bands
         }
@@ -459,7 +446,7 @@ mod tests {
 
     #[test]
     fn fast_rms_reacts_before_slow_rms() {
-        let mut cfg = config(100.0, 512);
+        let mut cfg = config(100.0);
         cfg.bands = Bands::History;
         let mut processor = WaveformProcessor::new(cfg);
         let mut samples = vec![0.0; RATE as usize];
@@ -471,7 +458,7 @@ mod tests {
 
     #[test]
     fn rms_history_returns_to_floor_after_silence() {
-        let mut cfg = config(300.0, 1024);
+        let mut cfg = config(300.0);
         cfg.bands = Bands::History;
         let mut processor = WaveformProcessor::new(cfg);
         let signal = sine_wave(80.0, RATE, RATE as usize, 1.0);
@@ -488,7 +475,6 @@ mod tests {
         let mut processor = WaveformProcessor::new(WaveformConfig {
             sample_rate: SampleRate::must(1_000),
             scroll_speed: ScrollSpeed::must(333.0),
-            max_columns: 4_000,
             ..Default::default()
         });
         let samples = vec![0.0; 10_000];
@@ -503,18 +489,6 @@ mod tests {
             processor.column_phase.abs() < 1.0e-8,
             "timing phase drifted to {}",
             processor.column_phase
-        );
-    }
-
-    #[test]
-    fn update_payload_is_capped_to_configured_history() {
-        let mut processor = WaveformProcessor::new(config(RATE, 4));
-        let update = process(&mut processor, &[0.1, 0.2, 0.3, 0.4, 0.5], 1);
-
-        assert_eq!(update.columns.len(), 4);
-        assert_eq!(
-            Vec::from_fn(4, |i| extrema(&update, 0, i).1),
-            [0.2, 0.3, 0.4, 0.5]
         );
     }
 }

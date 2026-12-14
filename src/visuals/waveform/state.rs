@@ -20,9 +20,9 @@ crate::macros::default_struct! {
         preview: WaveformPreview = WaveformPreview::default(),
         scroll: (Instant, f32) = (Instant::now(), 0.0),
         snapshot_at: Instant = Instant::now(),
-        pub(in crate::visuals) view_columns: usize = INITIAL_VIEW_COLUMNS,
+        view_columns: usize = INITIAL_VIEW_COLUMNS,
         quiescent_columns: usize = 0,
-        looping: Option<LoopCursor> = None,
+        looping: LoopCursor = LoopCursor::default(),
         palette: [Color; BAND_COUNT] = palettes::waveform::COLORS,
         settings: WaveformSettings = WaveformSettings::default(),
         keys: [u64; 2] = std::array::from_fn(|_| crate::visuals::next_key()),
@@ -37,7 +37,7 @@ impl WaveformState {
         self.scroll = (now, 0.0);
         self.snapshot_at = now;
         self.quiescent_columns = 0;
-        self.looping = None;
+        self.looping.position = 0.0;
     }
 
     pub fn apply_snapshot(&mut self, update: WaveformUpdate<'_>) {
@@ -57,11 +57,9 @@ impl WaveformState {
         if update.reset {
             data.clear();
             self.quiescent_columns = 0;
-            self.looping = None;
+            self.looping.position = 0.0;
         }
-        if let Some(cursor) = &mut self.looping {
-            cursor.position += update.columns.len() as f64;
-        }
+        self.looping.position += update.columns.len() as f64;
         data.retain_back(max_columns);
         if data.capacity() < max_columns {
             data.reserve(max_columns.saturating_sub(data.len()));
@@ -108,8 +106,11 @@ impl WaveformState {
         let elapsed = now.saturating_duration_since(last);
         let stopped = self.stalled(now);
         let speed = self.settings.scroll_speed.get();
-        // Once audio stops (paused or stalled), redraws keep the image where it was drawn.
-        let scroll_offset = if stopped {
+        // A loop ends at the newest sample. Scrolling runs on between snapshots, and once audio
+        // stops (paused or stalled), redraws keep the image where it was drawn.
+        let scroll_offset = if self.settings.looping {
+            self.preview.progress
+        } else if stopped {
             offset
         } else if elapsed <= SCROLL_CLOCK_TIMEOUT {
             offset + elapsed.as_secs_f32() * speed
@@ -124,7 +125,7 @@ impl WaveformState {
         }
         let held = unpoison(self.data.lock()).frames.len() as f64;
         let period = self.view_columns as f64;
-        self.looping = LoopCursor::anchor(self.looping, self.settings.looping, period, held);
+        self.looping.anchor(self.settings.looping, period, held);
 
         let lanes = [self.settings.channel_1, self.settings.channel_2]
             .into_iter()
@@ -145,7 +146,7 @@ impl WaveformState {
                 },
                 color_mode: self.settings.color_mode,
                 history_mode: self.settings.history_mode,
-                looping: self.looping,
+                looping: self.settings.looping.then_some(self.looping),
                 band_db_floor: self.settings.band_db_floor.get(),
                 palette: self.palette.map(color_to_rgba),
                 key: self.keys[ch],
@@ -155,3 +156,37 @@ impl WaveformState {
 }
 
 crate::visuals::visualization_widget!(Waveform, WaveformState);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsp::{AudioBlock, SampleRate};
+    use crate::visuals::waveform::processor::{
+        Bands, ScrollSpeed, WaveformConfig, WaveformProcessor,
+    };
+
+    #[test]
+    fn loop_edge_follows_audio_from_the_first_partial_column() {
+        let bounds = iced::Rectangle::with_size(iced::Size::new(4.0, 10.0));
+        for batch in [1, 5, 17, 39] {
+            let mut state = WaveformState::default();
+            state.settings.looping = true;
+            state.settings.scroll_speed = ScrollSpeed::must(500.0);
+            state.visual_params(bounds).next().unwrap();
+            let mut processor = WaveformProcessor::new(WaveformConfig {
+                scroll_speed: state.settings.scroll_speed,
+                bands: Bands::Off,
+                ..Default::default()
+            });
+            let mut elapsed = 0;
+            for samples in [0.0; 39].chunks(batch) {
+                let block = AudioBlock::fallback(samples, 1, SampleRate::must(1_000));
+                state.apply_snapshot(processor.process_block(&block));
+                elapsed += samples.len();
+                let params = state.visual_params(bounds).next().unwrap();
+                let edge = params.looping.unwrap().column() + f64::from(params.preview.progress);
+                assert_eq!(edge, elapsed as f64 * 0.5 % 4.0, "batch={batch}");
+            }
+        }
+    }
+}

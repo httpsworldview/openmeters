@@ -65,7 +65,7 @@ crate::macros::default_struct! {
         slot_counts: Arc<[u32]> = Arc::from([]),
         pending: Arc<Mutex<PendingColumns>> = Arc::default(),
         quiescent_columns: u32 = 0,
-        looping: Option<LoopCursor> = None,
+        looping: LoopCursor = LoopCursor::default(),
     }
 }
 
@@ -110,6 +110,7 @@ impl SpectrogramHistory {
             self.ring_capacity = capacity;
         }
 
+        self.looping.position += snap.new_columns.len() as f64;
         for column in snap.new_columns {
             self.quiescent_columns = if column.is_quiescent() {
                 self.quiescent_columns.saturating_add(1)
@@ -126,9 +127,6 @@ impl SpectrogramHistory {
             pending.uploads.push_back(column);
             self.write_slot = (self.write_slot + 1) % self.ring_capacity;
             self.col_count = (self.col_count + 1).min(self.ring_capacity);
-            if let Some(cursor) = &mut self.looping {
-                cursor.position += 1.0;
-            }
         }
     }
 }
@@ -223,7 +221,7 @@ impl SpectrogramState {
             tilt_db: self.settings.tilt_db.get(),
             uv_y_range,
             turn: self.turn(),
-            looping: history.looping,
+            looping: self.settings.looping.then_some(history.looping),
         })
     }
 
@@ -235,7 +233,7 @@ impl SpectrogramState {
             ColumnKind::Reassigned => frame_width,
         });
         let held = f64::from(history.col_count);
-        history.looping = LoopCursor::anchor(history.looping, self.settings.looping, period, held);
+        history.looping.anchor(self.settings.looping, period, held);
     }
 
     fn frequency_at_cursor(&self, cursor: Point, bounds: Rectangle, uv_range: [f32; 2]) -> f32 {
@@ -265,11 +263,11 @@ impl SpectrogramState {
     // 1 column = 1 logical pixel on the time axis, matching the shader.
     fn time_ago_at_cursor(&self, cursor: Point, bounds: Rectangle) -> Option<f32> {
         let (offset, size) = self.frame_cursor(cursor, bounds);
-        let age = match self.history.looping {
-            Some(LoopCursor { period, position }) => {
-                (position - f64::from(offset.x)).rem_euclid(period) as f32
-            }
-            None => size.width - offset.x,
+        let age = if self.settings.looping {
+            let LoopCursor { period, position } = self.history.looping;
+            (position - f64::from(offset.x)).rem_euclid(period) as f32
+        } else {
+            size.width - offset.x
         };
         (age < self.history.col_count as f32)
             .then(|| (age * self.hop_size as f32 + self.edge_delay as f32) / self.sample_rate)

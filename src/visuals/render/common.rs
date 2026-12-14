@@ -100,26 +100,30 @@ impl QuarterTurn {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct LoopCursor {
-    pub period: f64,
-    pub position: f64,
+crate::macros::default_struct! {
+    #[derive(Clone, Copy, Debug)]
+    pub struct LoopCursor {
+        // Unbounded until the first draw.
+        pub period: f64 = f64::INFINITY,
+        pub position: f64 = 0.0,
+    }
 }
 
 impl LoopCursor {
-    // Across period changes, keeps the cursor's column, clamped to the far edge, so only the oldest
-    // columns, just ahead of it, are cut or uncovered. A new loop starts after the held columns.
-    // Column 0 reads as the far edge, so it's mapped there and loops wait for a column.
-    pub fn anchor(cursor: Option<Self>, enabled: bool, period: f64, held: f64) -> Option<Self> {
-        let position = match cursor {
-            _ if !enabled || held == 0.0 => return None,
-            Some(old) if old.period == period => return cursor,
-            Some(old) if old.column() > 0.0 => old.column(),
-            Some(old) => old.period,
-            None => held,
+    // Scrolling keeps the cursor after the held columns, where a loop then starts. Across a loop's
+    // period changes, keeps the cursor's column, clamped to the far edge, so only the oldest
+    // columns, just ahead of it, are cut or uncovered.
+    pub fn anchor(&mut self, looping: bool, period: f64, held: f64) {
+        let position = match self.column() {
+            _ if !looping => held,
+            _ if self.period == period => return,
+            _ if self.position <= self.period => self.position,
+            // Later laps reach the far edge as column 0.
+            0.0 => self.period,
+            column => column,
         }
         .min(period);
-        Some(Self { period, position })
+        *self = Self { period, position };
     }
 
     pub fn column(self) -> f64 {

@@ -15,11 +15,12 @@ use crate::visuals::render::common::{
     ClipTransform, GeometryScratch, LoopCursor, amplitude_y, extend_filled_line, quad_instance,
 };
 use crate::visuals::waveform::processor::{
-    BAND_COUNT, DERIVED_CHANNELS, MAX_COLUMN_CAPACITY, WAVEFORM_SILENCE_AMPLITUDE, WaveColumn,
-    WaveFrame, WaveformPreview,
+    BAND_COUNT, DERIVED_CHANNELS, WAVEFORM_SILENCE_AMPLITUDE, WaveColumn, WaveFrame,
+    WaveformPreview,
 };
 
 const COLUMN_WIDTH_PIXELS: f32 = 1.0;
+const MAX_COLUMN_CAPACITY: usize = 8_192;
 
 const BAND_LINE_WIDTH: f32 = 1.5;
 const BAND_FILL_ALPHA: f32 = 0.15;
