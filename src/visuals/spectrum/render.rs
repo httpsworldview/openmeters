@@ -14,7 +14,6 @@ use crate::visuals::render::common::{
     line_point_budget, pack_f32_pair, quad_instance, sdf_primitive, turn_instances,
 };
 
-pub(super) const MIN_TRACE_POINTS: usize = 2;
 pub(super) const RAMP_SIZE: usize = DEFAULT_POSITIONS.len();
 const MIN_BAR_COUNT: usize = 4;
 const LINE_THICKNESS: f32 = 1.0;
@@ -54,21 +53,14 @@ impl SpectrumParams {
         let bounds = self.turn.frame(self.bounds);
         let clip = ClipTransform::from_bounds(bounds);
 
-        let has_primary = self.normalized_points.len() >= MIN_TRACE_POINTS;
-        if has_primary && self.display_mode == SpectrumDisplayMode::Bar {
-            self.build_bar_vertices(&mut scratch.instances, clip, bounds);
-        } else {
-            self.build_line_vertices(scratch, clip, bounds);
+        match self.display_mode {
+            SpectrumDisplayMode::Line => self.build_lines(scratch, clip, bounds),
+            SpectrumDisplayMode::Bar => self.build_bars(&mut scratch.instances, clip, bounds),
         }
         turn_instances(&mut scratch.instances, self.turn);
     }
 
-    fn build_line_vertices(
-        &self,
-        scratch: &mut GeometryScratch,
-        clip: ClipTransform,
-        bounds: Rectangle,
-    ) {
+    fn build_lines(&self, scratch: &mut GeometryScratch, clip: ClipTransform, bounds: Rectangle) {
         let pixel_budget = line_point_budget(bounds.width);
         let GeometryScratch {
             instances: vertices,
@@ -115,12 +107,7 @@ impl SpectrumParams {
         extend_aa_line_list(vertices, points, LINE_THICKNESS, self.line_color, clip);
     }
 
-    fn build_bar_vertices(
-        &self,
-        verts: &mut Vec<SdfInstance>,
-        clip: ClipTransform,
-        bounds: Rectangle,
-    ) {
+    fn build_bars(&self, verts: &mut Vec<SdfInstance>, clip: ClipTransform, bounds: Rectangle) {
         let pixel_budget = line_point_budget(bounds.width);
         let bar_count = self
             .bar_count
@@ -129,8 +116,6 @@ impl SpectrumParams {
         let (bar_w, offset) = (unit * (1.0 - self.bar_gap), unit * self.bar_gap * 0.5);
         let y_at = |amp: f32| normalized_to_cartesian(bounds, [0.0, amp]).1;
         let baseline = y_at(0.0);
-        let secondary = (self.secondary_points.len() >= MIN_TRACE_POINTS)
-            .then_some(self.secondary_points.as_ref());
 
         for i in 0..bar_count {
             let [t0, t1] = [i, i + 1].map(|edge| edge as f32 / bar_count as f32);
@@ -151,8 +136,8 @@ impl SpectrumParams {
                 ));
             }
 
-            if let Some(secondary) = secondary {
-                let sec_y = y_at(sample_max(secondary, t0, t1));
+            if !self.secondary_points.is_empty() {
+                let sec_y = y_at(sample_max(&self.secondary_points, t0, t1));
                 let h = SECONDARY_LINE_THICKNESS.max(1.0) * 0.5;
                 verts.push(quad_instance(
                     x0,

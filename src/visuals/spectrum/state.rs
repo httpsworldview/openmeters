@@ -5,8 +5,7 @@ use super::processor::{
     SpectrumSnapshot, SpectrumTraceSnapshot, a_weight, tilt_octaves, tilt_span, trace_slots,
 };
 use super::render::{
-    MIN_TRACE_POINTS, RAMP_SIZE, SpectrumParams, cartesian_to_normalized, interpolate,
-    normalized_to_cartesian,
+    RAMP_SIZE, SpectrumParams, cartesian_to_normalized, interpolate, normalized_to_cartesian,
 };
 use crate::persistence::settings::SpectrumSettings;
 use crate::util::audio::{
@@ -31,6 +30,7 @@ use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 const MAX_DB: f32 = 0.0;
+const MIN_TRACE_POINTS: usize = 2;
 // Lower ticks crowd together, and a tick at the 1 Hz edge reads as a bound.
 const MIN_GRID_HZ: f32 = 10.0;
 const GRID_LABEL_SIZE: f32 = 10.0;
