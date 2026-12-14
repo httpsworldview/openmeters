@@ -159,7 +159,6 @@ impl Primitive for SpectrogramParams {
                 (state.origin, state.columns) = (r.uniform_cache.ring_origin, r.columns);
                 (&pipeline.resolve, &accum.bg)
             }
-            RingStorage::Classic { .. } if self.points_per_column < 2 => return,
             RingStorage::Classic { bg, .. } => (&pipeline.classic, bg),
         };
         let mut pass = begin_pass(
@@ -474,11 +473,11 @@ fn point_page_columns(
         paged * 4 < flat * 3
     };
     // Full columns per storage binding, so any page stays bindable whatever arrives.
-    let fit = binding / col_byte_stride(ColumnKind::Reassigned, points_per_column).max(1);
+    let fit = binding / col_byte_stride(ColumnKind::Reassigned, points_per_column);
     if !saves_enough && slots as u64 <= fit {
         return slots.max(1);
     }
-    let columns = PAGE_COLUMNS.min(slots).max(1);
+    let columns = PAGE_COLUMNS.min(slots);
     if columns as u64 <= fit {
         columns
     } else {
@@ -579,11 +578,8 @@ fn quad_draws(counts: &[u32], limit: u32) -> impl Iterator<Item = (Range<u32>, R
 fn column_runs(counts: &[u32], limit: u32) -> impl Iterator<Item = (Range<u32>, u32)> + '_ {
     let mut slot = 0;
     std::iter::from_fn(move || {
-        while slot < counts.len() && counts[slot] == 0 {
+        while *counts.get(slot)? == 0 {
             slot += 1;
-        }
-        if slot == counts.len() || limit == 0 {
-            return None;
         }
         let first = slot;
         let mut longest = counts[slot].min(limit);

@@ -56,9 +56,8 @@ enum Analysis {
 struct Reassignment {
     analysis: Arc<dyn Fft<f32>>,
     fft_size: usize,
-    // Samples a column reads, and how far the Hilbert kernel reaches past each side of a window.
+    // Samples a column reads, including the history for the DC estimate.
     read_len: usize,
-    lookahead: usize,
     // Avoids low-bin pollution from the real signal's negative-frequency mirror.
     quadrature: Quadrature,
     // Blackman-Harris weights summing to one; tones leak into this mean far less than a plain one.
@@ -183,24 +182,14 @@ impl SpectrogramProcessor {
         self.audio.has_signal()
     }
 
-    // (read length, kernel reach). The Hilbert kernel reaches half a window past each side of
-    // it, and that reach is the lookahead. Small windows reach further, up to two windows, toward
-    // the time the default size and rate reach, so low tones keep their accuracy without the
-    // lookahead outgrowing the window. Older samples pad the read to twice the kernel span, so
-    // the DC estimate keeps every tone the kernel passes.
+    // (read length, lookahead). Allow at least half a window on each side for smoothing and
+    // the Hilbert kernel. For low tones, aim for the default lookahead in seconds, capped at
+    // two windows. Reading twice the kernel span keeps tones it passes out of the DC estimate.
     fn hilbert_layout(window_size: usize, sample_rate: SampleRate) -> (usize, usize) {
-        let default_reach =
+        let target =
             sample_rate.hz() / SampleRate::DEFAULT.hz() * (DEFAULT_SPECTROGRAM_FFT_SIZE / 2) as f32;
-        let reach = window_size
-            .div_ceil(2)
-            .max((default_reach as usize).min(2 * window_size));
-        (4 * reach, reach)
-    }
-
-    // Splats end at the live edge for every window, whose smoothed taps reach one sample past
-    // half of it; a lookahead past half a window then delays the image instead of blanking it.
-    const fn reassigned_reference(window_size: usize) -> usize {
-        window_size / 2 + 1
+        let lookahead = (target as usize).clamp(window_size.div_ceil(2), 2 * window_size);
+        (4 * lookahead, lookahead)
     }
 
     fn rebuild_fft(&mut self) {
@@ -273,13 +262,10 @@ impl Analysis {
         if config.use_reassignment {
             let reassignment = Reassignment::new(config, fft_size, padding);
             // Reassignment estimates DC over the samples each column reads.
-            audio.retune(
-                DcHistory::default(),
-                reassignment.read_len.saturating_mul(2),
-            );
+            audio.retune(DcHistory::default(), 2 * reassignment.read_len);
             Self::Reassigned(Box::new(reassignment))
         } else {
-            audio.retune(DcHistory::new(window_size), fft_size.saturating_mul(2));
+            audio.retune(DcHistory::new(window_size), 2 * fft_size);
             Self::Classic(WindowedFft::new(config.window, window_size, fft_size))
         }
     }
@@ -306,13 +292,9 @@ impl Analysis {
     }
 
     fn edge_delay(&self, window_size: usize) -> usize {
-        let centered = window_size / 2;
         match self {
-            Self::Classic(_) => centered,
-            Self::Reassigned(reassignment) => {
-                let reference = SpectrogramProcessor::reassigned_reference(window_size);
-                reassignment.lookahead + centered - reference
-            }
+            Self::Classic(_) => window_size / 2,
+            Self::Reassigned(r) => r.quadrature.reach,
         }
     }
 
@@ -396,11 +378,9 @@ impl Reassignment {
         Self {
             fft_size,
             read_len,
-            lookahead,
             quadrature: Quadrature::new(lookahead, config.hop_size.get().min(base_window.len())),
             dc_weights: normalized_blackman_harris(read_len),
-            edge_bins: (config.window.main_lobe_half_width() * padding)
-                .min(fft_size.saturating_sub(2) / 4),
+            edge_bins: (config.window.main_lobe_half_width() * padding).min((fft_size - 2) / 4),
             power_scale: reassigned_power_scale(&base_window, fft_size),
             bin_scale: dc_power_scale(&window),
             spectra: vec![Complex32::ZERO; fft_size * 3],
@@ -414,7 +394,7 @@ impl Reassignment {
     }
 
     fn taps(&self) -> Range<usize> {
-        let end = self.read_len - self.lookahead + 1;
+        let end = self.read_len - self.quadrature.reach;
         end - self.base_window.len()..end
     }
 
@@ -428,8 +408,9 @@ impl Reassignment {
         let max_hz = sample_rate * 0.5;
         let inv_2pi = sample_rate / core::f32::consts::TAU;
         let inv_hop = 1.0 / config.hop_size.get() as f32;
-        let reference = SpectrogramProcessor::reassigned_reference(config.fft_size.get());
-        let latency_hops = reference as f32 * inv_hop;
+        // Anchor the end of the smoothed window at the live edge. Only the Hilbert kernel's
+        // reach delays the image.
+        let latency_hops = (self.base_window.len() / 2) as f32 * inv_hop;
         let mut points = Vec::new();
         let (spectrum, auxiliary) = self.spectra.split_at(self.fft_size);
         let (derivative_spectrum, time_weighted_spectrum) = auxiliary.split_at(self.fft_size);
@@ -506,7 +487,7 @@ impl Quadrature {
     // Blocks fit `outputs` values at the shortest even length of 2^k, 3 * 2^k or 9 * 2^k, which
     // the FFT handles fast.
     fn new(half: usize, outputs: usize) -> Self {
-        let reach = half.saturating_sub(1);
+        let reach = half - 1;
         let needed = outputs + 2 * reach;
         let lengths = [2, 6, 18].map(|unit| needed.div_ceil(unit).next_power_of_two() * unit);
         let len = lengths.into_iter().fold(usize::MAX, usize::min);
