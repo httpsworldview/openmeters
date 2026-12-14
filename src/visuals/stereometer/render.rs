@@ -137,7 +137,7 @@ impl Projection {
         };
         let (sin_t, cos_t) = (f32::from(rotation) * std::f32::consts::FRAC_PI_4).sin_cos();
         let fit = match scale {
-            StereometerScale::Linear => 1.0 / (cos_t.abs() + sin_t.abs()).max(f32::EPSILON),
+            StereometerScale::Linear => (cos_t.abs() + sin_t.abs()).recip(),
             StereometerScale::Scaled => 1.0,
         };
         Self {
@@ -355,7 +355,7 @@ impl StereometerParams {
             return;
         }
 
-        let val_y = |value: f32| amplitude_y(bounds, value.clamp(-1.0, 1.0));
+        let val_y = |value| amplitude_y(bounds, value);
         let center = val_y(0.0);
         let marker_h = (self.bounds.height / 128.0).clamp(1.0, 3.0) * 0.5;
         let y_min = bounds.y as i32;

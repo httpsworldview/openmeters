@@ -143,11 +143,6 @@ impl StereometerProcessor {
         let frames = sample_rate
             .frames(self.config.segment_duration.get())
             .min(MAX_DSP_BUFFER_LEN);
-        let history_count = 1 + BAND_COUNT * usize::from(mode == Bands::Points);
-        for history in &mut self.histories[..history_count] {
-            history.retain_back(frames);
-        }
-
         if self.histories[FULL_BAND].len() < frames {
             return None;
         }
@@ -159,25 +154,21 @@ impl StereometerProcessor {
             .min(MAX_SNAPSHOT_POINTS);
         Some(StereometerSnapshot {
             elapsed: block.duration(),
-            points: std::array::from_fn(|band| {
-                let history = &mut self.histories[band];
-                if band >= history_count || history.len() < frames {
+            points: self.histories.each_mut().map(|history| {
+                if history.len() < frames {
                     return Arc::default();
+                }
+                history.retain_back(frames);
+                if target == 1 {
+                    return Arc::from([history[frames - 1]]);
                 }
                 let data = history.make_contiguous();
                 if target == frames {
                     return Arc::from(&*data);
                 }
-                let scale = (frames - 1) as f64 / (target - 1).max(1) as f64;
+                let scale = (frames - 1) as f64 / (target - 1) as f64;
                 (0..target)
-                    .map(|i| {
-                        let index = if target == 1 {
-                            frames - 1
-                        } else {
-                            (i as f64 * scale).round() as usize
-                        };
-                        data[index]
-                    })
+                    .map(|i| data[(i as f64 * scale).round() as usize])
                     .collect()
             }),
             // Band correlators hold zero moments, and read 0, while bands are not analyzed.
