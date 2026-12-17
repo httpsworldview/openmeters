@@ -5,23 +5,20 @@ use crate::dsp::{AudioBlock, RunningMeans, SampleRate, ThreeBand};
 pub(super) use crate::util::audio::BAND_COUNT;
 use crate::util::audio::{Channel, DB_FLOOR, power_to_db};
 use crate::visuals::Configurable;
+use crate::visuals::options::ScrollSpeed;
 
 const DEFAULT_SCROLL_SPEED: f32 = 200.0;
 pub const DEFAULT_BAND_DB_FLOOR: f32 = -50.0;
 pub(super) const WAVEFORM_CHANNELS: [Channel; 4] =
     [Channel::Left, Channel::Right, Channel::Mid, Channel::Side];
 pub(super) const DERIVED_CHANNELS: usize = WAVEFORM_CHANNELS.len();
+const EMPTY_EXTREMA: [(f32, f32); DERIVED_CHANNELS] = [(f32::MAX, f32::MIN); DERIVED_CHANNELS];
 const BAND_COLOR_WINDOW: f32 = 2048.0 / 44_100.0;
 const BAND_SLOW_WINDOW: f32 = 16_384.0 / 44_100.0;
 // Color weights only; RMS is unscaled.
 const BAND_COLOR_GAINS: [f32; BAND_COUNT] = [1.0, 0.7, 2.0];
 // Rendering cutoff: -96 dBFS amplitude, also used for color brightness.
 pub(super) const WAVEFORM_SILENCE_AMPLITUDE: f32 = 1.584_893_1e-5;
-
-crate::macros::bounded! {
-    // Columns per second. The floor bounds the color window, which spans a column.
-    pub struct ScrollSpeed(f32) in 1.0..=f32::MAX;
-}
 
 crate::macros::default_struct! {
     #[derive(Debug, Clone, Copy)]
@@ -64,9 +61,8 @@ pub struct WaveformUpdate<'a> {
     pub preview: WaveformPreview,
 }
 
-type BandFilter = ThreeBand<1>;
-
 struct BandTracker {
+    filter: ThreeBand<1>,
     color: RunningMeans<{ BAND_COUNT * DERIVED_CHANNELS }, 1>,
     history: Option<RunningMeans<{ BAND_COUNT * DERIVED_CHANNELS }, 2>>,
 }
@@ -89,6 +85,7 @@ fn history_windows(config: WaveformConfig) -> [usize; 2] {
 impl BandTracker {
     fn new(config: WaveformConfig) -> Self {
         Self {
+            filter: ThreeBand::new(config.sample_rate),
             color: RunningMeans::new([color_window(config)]),
             history: (config.bands == Bands::History)
                 .then(|| RunningMeans::new(history_windows(config))),
@@ -103,8 +100,10 @@ impl BandTracker {
         }
     }
 
-    fn process(&mut self, bands: [[f32; BAND_COUNT]; DERIVED_CHANNELS]) {
-        let bands = bands.as_flattened();
+    fn process(&mut self, stereo: [f32; 2]) {
+        let bands = self.filter.process(stereo);
+        let projected = WAVEFORM_CHANNELS.map(|channel| bands.map(|band| channel.project(band)));
+        let bands = projected.as_flattened();
         self.color.push_nonnegative_finite(std::array::from_fn(|i| {
             crate::util::finite_or(bands[i].abs() * BAND_COLOR_GAINS[i % BAND_COUNT], 0.0)
         }));
@@ -116,19 +115,12 @@ impl BandTracker {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct ChannelColumn {
-    extrema: Option<(f32, f32)>,
-    // Where the column before it ended, which joins the two.
-    carried: Option<f32>,
-}
-
 crate::macros::default_struct! {
     pub struct WaveformProcessor {
         config: WaveformConfig = WaveformConfig::default(),
-        band_analysis: Option<(BandFilter, BandTracker)> = None,
-        column_phase: f64 = 0.0,
-        channels: [ChannelColumn; DERIVED_CHANNELS] = [ChannelColumn::default(); DERIVED_CHANNELS],
+        band_analysis: Option<BandTracker> = None,
+        column_phase: u32 = 0,
+        extrema: [(f32, f32); DERIVED_CHANNELS] = EMPTY_EXTREMA,
         pending_columns: Vec<WaveFrame> = Vec::new(),
         reset_pending: bool = true,
     }
@@ -142,35 +134,21 @@ impl WaveformProcessor {
         }
     }
 
-    fn prepare(&mut self) {
-        if self.band_analysis.is_none() && self.config.bands != Bands::Off {
-            let filter = BandFilter::new(self.config.sample_rate);
-            self.band_analysis = Some((filter, BandTracker::new(self.config)));
-        }
-    }
-
     pub fn reset_audio(&mut self) {
-        self.column_phase = 0.0;
-        self.channels = [ChannelColumn::default(); DERIVED_CHANNELS];
+        self.column_phase = 0;
+        self.extrema = EMPTY_EXTREMA;
         self.pending_columns.clear();
         self.band_analysis = None;
         self.reset_pending = true;
     }
 
     fn columns(&self) -> WaveFrame {
-        let mut columns = self.channels.map(|channel| {
-            let (min, max) = channel.extrema.map_or((0.0, 0.0), |(min, max)| {
-                channel
-                    .carried
-                    .map_or((min, max), |last| (min.min(last), max.max(last)))
-            });
-            WaveColumn {
-                min,
-                max,
-                ..WaveColumn::default()
-            }
+        let mut columns = self.extrema.map(|(min, max)| WaveColumn {
+            min,
+            max,
+            ..WaveColumn::default()
         });
-        if let Some((_, tracker)) = &self.band_analysis {
+        if let Some(tracker) = &self.band_analysis {
             let means = tracker.color.mean(0).map(|mean| mean.max(0.0) as f32);
             for (column, bands) in columns.iter_mut().zip(means.as_chunks::<BAND_COUNT>().0) {
                 column.color_bands = *bands;
@@ -189,72 +167,41 @@ impl WaveformProcessor {
         columns
     }
 
-    fn emit_column(&mut self, newest: [f32; DERIVED_CHANNELS]) {
-        let columns = self.columns();
-        self.channels = newest.map(|sample| ChannelColumn {
-            extrema: None,
-            carried: Some(sample),
-        });
-        self.pending_columns.push(columns);
-    }
-
-    fn ingest_samples(&mut self, block: &AudioBlock<'_>) {
-        let step = (f64::from(self.config.scroll_speed.get())
-            / f64::from(self.config.sample_rate.get()))
-        .min(1.0);
-        for stereo in block.stereo_frames() {
-            if let Some((filter, tracker)) = &mut self.band_analysis {
-                let bands = filter.process(stereo);
-                tracker.process(
-                    WAVEFORM_CHANNELS.map(|channel| bands.map(|band| channel.project(band))),
-                );
-            }
-            self.ingest_derived(
-                WAVEFORM_CHANNELS.map(|channel| channel.project(stereo)),
-                step,
-            );
-        }
-    }
-
-    fn ingest_derived(&mut self, derived: [f32; DERIVED_CHANNELS], step: f64) {
-        for (channel, sample) in self.channels.iter_mut().zip(derived) {
-            channel.extrema = Some(match channel.extrema {
-                Some((min, max)) => (min.min(sample), max.max(sample)),
-                None => (sample, sample),
-            });
-        }
-        self.column_phase += step;
-        if self.column_phase >= 1.0 {
-            self.emit_column(derived);
-            self.column_phase -= 1.0;
-        }
-    }
-
-    fn preview(&self) -> WaveformPreview {
-        let progress = self.column_phase as f32;
-        WaveformPreview {
-            progress,
-            columns: (progress > 0.0).then(|| self.columns()),
-        }
-    }
-
     pub fn process_block(&mut self, block: &AudioBlock<'_>) -> WaveformUpdate<'_> {
-        self.pending_columns.clear();
-
         self.set_config_field(|config| &mut config.sample_rate, block.sample_rate);
-
-        self.prepare();
-        self.ingest_samples(block);
-        if let Some((filter, _)) = &mut self.band_analysis {
-            filter.flush_denormals();
+        if self.config.bands != Bands::Off {
+            self.band_analysis
+                .get_or_insert_with(|| BandTracker::new(self.config));
         }
-
-        let reset = std::mem::take(&mut self.reset_pending);
-        let preview = self.preview();
+        self.pending_columns.clear();
+        let (step, width) = self.config.scroll_speed.ticks(block.sample_rate);
+        for stereo in block.stereo_frames() {
+            if let Some(tracker) = &mut self.band_analysis {
+                tracker.process(stereo);
+            }
+            let derived = WAVEFORM_CHANNELS.map(|channel| channel.project(stereo));
+            for ((min, max), sample) in self.extrema.iter_mut().zip(derived) {
+                *min = min.min(sample);
+                *max = max.max(sample);
+            }
+            self.column_phase += step;
+            if self.column_phase >= width {
+                self.pending_columns.push(self.columns());
+                self.column_phase -= width;
+                // Join consecutive columns at their shared sample.
+                self.extrema = derived.map(|x| (x, x));
+            }
+        }
+        if let Some(tracker) = &mut self.band_analysis {
+            tracker.filter.flush_denormals();
+        }
         WaveformUpdate {
-            reset,
+            reset: std::mem::take(&mut self.reset_pending),
             columns: &self.pending_columns,
-            preview,
+            preview: WaveformPreview {
+                progress: (self.column_phase as f64 / width as f64) as f32,
+                columns: (self.column_phase > 0).then(|| self.columns()),
+            },
         }
     }
 }
@@ -275,7 +222,7 @@ impl Configurable for WaveformProcessor {
             self.reset_audio();
         } else if reset_analysis {
             self.band_analysis = None;
-        } else if resize && let Some((_, tracker)) = &mut self.band_analysis {
+        } else if resize && let Some(tracker) = &mut self.band_analysis {
             tracker.resize(self.config);
         }
     }
@@ -471,24 +418,22 @@ mod tests {
     }
 
     #[test]
-    fn fractional_timing_matches_requested_average_speed() {
-        let mut processor = WaveformProcessor::new(WaveformConfig {
-            sample_rate: SampleRate::must(1_000),
-            scroll_speed: ScrollSpeed::must(333.0),
-            ..Default::default()
-        });
-        let samples = vec![0.0; 10_000];
-        let update = processor.process_block(&AudioBlock::fallback(
-            &samples,
-            1,
-            processor.config().sample_rate,
-        ));
-
-        assert!((update.columns.len() as isize - 3330).abs() <= 1);
-        assert!(
-            processor.column_phase.abs() < 1.0e-8,
-            "timing phase drifted to {}",
-            processor.column_phase
-        );
+    fn fractional_timing_closes_on_the_exact_sample() {
+        for (hz, speed, seconds, count) in [
+            (1_000, 333.0, 10, 3330),
+            (44_100, 200.0, 1, 200),
+            (48_000, 200.0, 1, 200),
+            (44_100, 187.5, 2, 375),
+        ] {
+            let mut processor = WaveformProcessor::new(config(speed));
+            let rate = SampleRate::must(hz);
+            let samples = vec![0.0; hz as usize * seconds - 1];
+            let update = processor.process_block(&AudioBlock::fallback(&samples, 1, rate));
+            assert_eq!(update.columns.len(), count - 1);
+            let update = processor.process_block(&AudioBlock::fallback(&[1.0], 1, rate));
+            assert_eq!(update.columns.len(), 1, "{hz} Hz at {speed} px/s");
+            assert_eq!(update.preview.progress, 0.0);
+            assert!(update.preview.columns.is_none());
+        }
     }
 }

@@ -117,6 +117,8 @@ pub mod waveform {
 }
 
 pub mod options {
+    use crate::dsp::SampleRate;
+
     crate::macros::choice_enum!(#[derive(Default)] pub enum StereometerMode {
         Lissajous => "Lissajous",
         DotCloud => "Dot Cloud",
@@ -148,6 +150,21 @@ pub mod options {
         // Stereometer dots, in pixels.
         pub struct DotRadius(f32) in 0.5..=8.0;
         pub struct EighthTurns(i8) in -4..=4;
+        // Logical pixels per second. The floor bounds the waveform's color window.
+        pub struct ScrollSpeed(f32) in 1.0..=f32::MAX;
+    }
+
+    impl ScrollSpeed {
+        pub fn at(self, rate: SampleRate) -> f32 {
+            self.get().min(rate.hz())
+        }
+
+        // Ticks per frame and per pixel, to 1/64 px/s. Only the first depends on
+        // speed, so phase carries across speed changes.
+        pub(super) fn ticks(self, rate: SampleRate) -> (u32, u32) {
+            let step = (self.at(rate) * 64.0).round() as u32;
+            (step, rate.get() * 64)
+        }
     }
 }
 

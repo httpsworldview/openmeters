@@ -161,9 +161,8 @@ crate::visuals::visualization_widget!(Waveform, WaveformState);
 mod tests {
     use super::*;
     use crate::dsp::{AudioBlock, SampleRate};
-    use crate::visuals::waveform::processor::{
-        Bands, ScrollSpeed, WaveformConfig, WaveformProcessor,
-    };
+    use crate::visuals::options::ScrollSpeed;
+    use crate::visuals::waveform::processor::{Bands, WaveformConfig, WaveformProcessor};
 
     #[test]
     fn loop_edge_follows_audio_from_the_first_partial_column() {

@@ -7,17 +7,15 @@ use crate::util::Finite;
 use crate::util::audio::{Channel, FftSize, FrequencyScale, NegativeDb, Seconds, WindowKind};
 use crate::visuals::options::{
     BarGap, CorrelationMeterMode, CorrelationMeterSide, DotRadius, EighthTurns, MeterMode,
-    PeakLabelMode, PianoRollOverlay, SpectrumDisplayMode, SpectrumWeightingMode, StereometerMode,
-    StereometerScale, WaveformColorMode, WaveformHistoryMode,
+    PeakLabelMode, PianoRollOverlay, ScrollSpeed, SpectrumDisplayMode, SpectrumWeightingMode,
+    StereometerMode, StereometerScale, WaveformColorMode, WaveformHistoryMode,
 };
 use crate::visuals::{
     oscilloscope::processor::{OscilloscopeConfig, TriggerMode},
     spectrogram::processor::SpectrogramConfig,
     spectrum::processor::{AveragingMode, SpectrumConfig},
     stereometer::processor::{Bands as StereometerBands, StereometerConfig},
-    waveform::processor::{
-        Bands as WaveformBands, DEFAULT_BAND_DB_FLOOR, ScrollSpeed, WaveformConfig,
-    },
+    waveform::processor::{Bands as WaveformBands, DEFAULT_BAND_DB_FLOOR, WaveformConfig},
 };
 use serde::Serialize;
 use serde_json::{Map, Value};

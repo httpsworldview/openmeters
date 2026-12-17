@@ -358,7 +358,7 @@ mod tests {
                 ..Default::default()
             }),
             VisualConfig::Waveform(WaveformSettings {
-                scroll_speed: waveform::processor::ScrollSpeed::must(72.0),
+                scroll_speed: crate::visuals::options::ScrollSpeed::must(72.0),
                 history_mode: WaveformHistoryMode::RmsFast,
                 ..Default::default()
             }),
