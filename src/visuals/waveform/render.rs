@@ -12,7 +12,8 @@ use crate::util::{
 use crate::visuals::options::{WaveformColorMode, WaveformHistoryMode};
 use crate::visuals::render::common::sdf_primitive;
 use crate::visuals::render::common::{
-    ClipTransform, GeometryScratch, LoopCursor, amplitude_y, extend_filled_line, quad_instance,
+    ClipTransform, GeometryScratch, LoopCursor, amplitude_y, column_pair_instance,
+    extend_filled_line, quad_instance,
 };
 use crate::visuals::waveform::processor::{
     BAND_COUNT, DERIVED_CHANNELS, WAVEFORM_SILENCE_AMPLITUDE, WaveColumn, WaveFrame,
@@ -163,6 +164,7 @@ impl WaveformParams {
         let start = data.len() - columns.count;
         let clip = ClipTransform::from_bounds(self.bounds);
         let vertices = &mut scratch.instances;
+        let mut previous = None;
         let mut preview = self
             .preview
             .filter(|_| columns.edge > columns.end)
@@ -174,8 +176,18 @@ impl WaveformParams {
             let color =
                 colors.get_or_insert_with(|| frame.map(|c| self.column_color(c)))[self.lane];
             let span = sample_y_span(self.bounds, column.min, column.max);
-            if let Some((y0, y1)) = span.filter(|_| x0 < x1) {
-                vertices.push(quad_instance(x0, y0, x1, y1, clip, color));
+            if self.looping.is_some() {
+                if let Some((y0, y1)) = span.filter(|_| x0 < x1) {
+                    vertices.push(quad_instance(x0, y0, x1, y1, clip, color));
+                }
+                continue;
+            }
+            let current = span.map(|(y0, y1)| ([y0, y1], color));
+            let left = std::mem::replace(&mut previous, current);
+            if let Some((span, _)) = left.or(current) {
+                let pair = [left, current].map(|side| side.unwrap_or((span, [0.0; 4])));
+                let right = if x1 == columns.edge { x1 } else { x0 + 0.5 };
+                vertices.push(column_pair_instance([x0 - 0.5, x0, right], pair, clip));
             }
         }
         if columns.count >= 2 {

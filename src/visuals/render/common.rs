@@ -201,10 +201,11 @@ impl SdfInstance {
     const BASELINE: f32 = 1.0;
     const LINE: f32 = 2.0;
     const RADIAL_DOT: f32 = 3.0;
+    const COLUMNS: f32 = 4.0;
     const TURN: f32 = 8.0;
 }
 
-const _: () = assert!(SdfInstance::RADIAL_DOT < SdfInstance::TURN);
+const _: () = assert!(SdfInstance::COLUMNS < SdfInstance::TURN);
 
 // Turns instances built in `turn.frame(bounds)` with a clip transform
 // of that frame so they fill `bounds`. The shader turns each
@@ -229,6 +230,25 @@ pub fn quad_instance(
     color: [f32; 4],
 ) -> SdfInstance {
     gradient_quad_instance(x0, y0, x1, y1, clip, color, color)
+}
+
+// A strip across a shared edge. Blending the two coverages together avoids
+// dark seams from compositing two independently antialiased rectangles.
+pub(in crate::visuals) fn column_pair_instance(
+    x: [f32; 3],
+    columns: [([f32; 2], [f32; 4]); 2],
+    clip: ClipTransform,
+) -> SdfInstance {
+    let [(p0, color0), (p1, color1)] =
+        columns.map(|(span, color)| (span.map(|y| clip.to_clip(0.0, y)[1]), color));
+    let [left, edge, right] = x.map(|x| clip.to_clip(x, 0.0)[0]);
+    SdfInstance {
+        p0,
+        p1,
+        color0,
+        color1,
+        params: [left, edge, right, SdfInstance::COLUMNS],
+    }
 }
 
 pub(in crate::visuals) fn gradient_quad_instance(
@@ -810,6 +830,7 @@ mod tests {
             ("BASELINE", SdfInstance::BASELINE),
             ("LINE", SdfInstance::LINE),
             ("RADIAL_DOT", SdfInstance::RADIAL_DOT),
+            ("COLUMNS", SdfInstance::COLUMNS),
             ("TURN", SdfInstance::TURN),
         ] {
             assert_eq!(shader_constant(&module, name), U32(tag as u32), "{name}");

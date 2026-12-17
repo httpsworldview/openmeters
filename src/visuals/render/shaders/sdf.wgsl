@@ -5,6 +5,7 @@
 const BASELINE: u32 = 1u;
 const LINE: u32 = 2u;
 const RADIAL_DOT: u32 = 3u;
+const COLUMNS: u32 = 4u;
 const TURN: u32 = 8u;
 
 const SCALED_MODE_MIN_SQUARED: f32 = 1.4210855e-14;
@@ -24,6 +25,7 @@ struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) color: vec4<f32>,
     @location(1) params: vec4<f32>,
+    @location(2) @interpolate(flat) right: vec4<f32>,
 };
 
 @vertex
@@ -32,6 +34,7 @@ fn vs_main(input: InstanceInput, @builtin(vertex_index) vertex: u32) -> VertexOu
     let parity = f32(vertex % 2u);
     var position = input.p0;
     var color = input.color0;
+    var output: VertexOutput;
     var sdf = vec4<f32>(0.0, 0.0, 1000.0, 0.0);
 
     let tag = u32(input.params.w);
@@ -79,6 +82,16 @@ fn vs_main(input: InstanceInput, @builtin(vertex_index) vertex: u32) -> VertexOu
                 + input.p1 * corner * (input.params.x + 1.0);
             sdf = vec4<f32>(corner * (input.params.x + 1.0), input.params.x, input.params.y);
         }
+        case COLUMNS: {
+            let x = mix(input.params.x, input.params.z, endpoint);
+            let y = mix(min(input.p0.y, input.p1.y), max(input.p0.x, input.p1.x), parity);
+            position = vec2<f32>(x, y);
+            // Each column's span runs from -1 at its bottom to 1 at its top.
+            let tops = vec2<f32>(input.p0.x, input.p1.x);
+            let bottoms = vec2<f32>(input.p0.y, input.p1.y);
+            sdf = vec4<f32>(x - input.params.y, (2.0 * y - tops - bottoms) / (tops - bottoms), -1.0);
+            output.right = vec4<f32>(input.color1.rgb * input.color1.a, input.color1.a);
+        }
         default: {}
     }
 
@@ -90,7 +103,6 @@ fn vs_main(input: InstanceInput, @builtin(vertex_index) vertex: u32) -> VertexOu
         default: {}
     }
 
-    var output: VertexOutput;
     output.position = vec4<f32>(position, 0.0, 1.0);
     output.color = select(vec4<f32>(color.rgb * color.a, color.a), color, sdf.w > 0.5);
     output.params = sdf;
@@ -100,9 +112,17 @@ fn vs_main(input: InstanceInput, @builtin(vertex_index) vertex: u32) -> VertexOu
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let d = input.params.xy;
+    let width = fwidth(d);
+    if input.params.w < 0.0 {
+        let span = input.params.yz;
+        let inside = (span <= vec2<f32>(1.0)) & (span > vec2<f32>(-1.0));
+        let t = clamp(d.x / max(width.x, 1e-8) + 0.5, 0.0, 1.0);
+        return mix(select(vec4<f32>(0.0), input.color, inside.x),
+                   select(vec4<f32>(0.0), input.right, inside.y), t);
+    }
     let dist = length(d);
     let radius = input.params.z;
-    let aa = max(length(vec2<f32>(fwidth(d.x), fwidth(d.y))), 1e-4);
+    let aa = max(length(width), 1e-4);
     let coverage = clamp((radius - dist) / aa + 0.5, 0.0, 1.0);
     return input.color * coverage;
 }
