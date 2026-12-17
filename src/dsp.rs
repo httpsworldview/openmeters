@@ -18,6 +18,11 @@ impl SampleRate {
         self.get() as f32
     }
 
+    // The last complete DSP batch is the interpolation interval for scrolling views.
+    pub fn batch_frames(self) -> usize {
+        self.frames(256.0 / 48_000.0)
+    }
+
     // Whole frames spanning `seconds`, at least one.
     pub fn frames(self, seconds: f32) -> usize {
         (self.hz() * seconds).round().max(1.0) as usize

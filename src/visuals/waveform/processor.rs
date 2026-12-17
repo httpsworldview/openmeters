@@ -52,6 +52,8 @@ pub(super) type WaveFrame = [WaveColumn; DERIVED_CHANNELS];
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WaveformPreview {
     pub progress: f32,
+    pub pixels_per_frame: f64,
+    pub scroll_margin: usize,
     pub columns: Option<WaveFrame>,
 }
 
@@ -200,6 +202,8 @@ impl WaveformProcessor {
             columns: &self.pending_columns,
             preview: WaveformPreview {
                 progress: (self.column_phase as f64 / width as f64) as f32,
+                pixels_per_frame: step as f64 / width as f64,
+                scroll_margin: self.config.scroll_speed.batch_columns(block.sample_rate),
                 columns: (self.column_phase > 0).then(|| self.columns()),
             },
         }

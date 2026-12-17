@@ -12,42 +12,53 @@ use crate::visuals::registry::{VisualManager, VisualManagerHandle};
 use std::time::Instant;
 
 const SILENCE_CHUNK_FRAMES: usize = 4_096;
-const DSP_BATCH_SECONDS: f32 = 256.0 / 48_000.0;
 // Per-span limit; longer silence resets audio state.
 const MAX_SILENCE_SECONDS: u64 = 4;
 static SILENCE: [f32; SILENCE_CHUNK_FRAMES * MAX_AUDIO_CHANNELS] =
     [0.0; SILENCE_CHUNK_FRAMES * MAX_AUDIO_CHANNELS];
 
-struct DspBatcher {
-    samples: Vec<f32>,
-    format: Option<AudioFormat>,
+crate::macros::default_struct! {
+    struct DspBatcher {
+        samples: Vec<f32> = Vec::with_capacity(
+            SILENCE.len() + SampleRate::DEFAULT.batch_frames() * MAX_AUDIO_CHANNELS,
+        ),
+        format: Option<AudioFormat> = None,
+        last_frame: Option<Instant> = None,
+        lag_frames: f64 = 0.0,
+    }
 }
 
 impl DspBatcher {
-    fn new() -> Self {
-        Self {
-            samples: Vec::with_capacity(
-                SILENCE.len() + SampleRate::DEFAULT.frames(DSP_BATCH_SECONDS) * MAX_AUDIO_CHANNELS,
-            ),
-            format: None,
-        }
-    }
-
     fn push(&mut self, manager: &mut VisualManager, samples: &[f32], format: AudioFormat) {
-        if self
-            .format
-            .replace(format)
-            .is_some_and(|previous| previous != format)
-        {
-            self.samples.clear();
+        if self.format != Some(format) {
+            self.clear();
+            self.format = Some(format);
         }
-        let batch = format.sample_rate().frames(DSP_BATCH_SECONDS) * format.channels();
+        let batch = format.sample_rate().batch_frames() * format.channels();
         self.samples.extend_from_slice(samples);
         let ready = self.samples.len() / batch * batch;
+        self.lag_frames += (ready / format.channels()) as f64;
         for chunk in self.samples[..ready].chunks(batch * 4) {
             manager.ingest_samples(chunk, format);
         }
         self.samples.drain(..ready);
+    }
+
+    // Ingest immediately, but display within the last complete batch. A speed
+    // change on the next batch can never move already presented audio backward.
+    fn present(&mut self, manager: &VisualManager, now: Instant) {
+        let Some(format) = self.format else { return };
+        // Keep the paused frame until the first new batch reaches the visuals.
+        if self.last_frame.is_none() && self.lag_frames == 0.0 {
+            return;
+        }
+        let rate = format.sample_rate();
+        if let Some(last) = self.last_frame.replace(now) {
+            self.lag_frames -=
+                now.saturating_duration_since(last).as_secs_f64() * f64::from(rate.get());
+        }
+        self.lag_frames = self.lag_frames.clamp(0.0, rate.batch_frames() as f64);
+        manager.present(-self.lag_frames);
     }
 
     fn push_silence(&mut self, manager: &mut VisualManager, frames: u64, format: AudioFormat) {
@@ -70,6 +81,8 @@ impl DspBatcher {
     fn clear(&mut self) {
         self.samples.clear();
         self.format = None;
+        self.last_frame = None;
+        self.lag_frames = 0.0;
     }
 }
 
@@ -86,7 +99,7 @@ impl MeterEngine {
         Self {
             audio,
             visuals,
-            batcher: DspBatcher::new(),
+            batcher: DspBatcher::default(),
             active: true,
             paused: false,
         }
@@ -114,6 +127,7 @@ impl MeterEngine {
             }
             CapturedSpan::Reset => batcher.reset(&mut manager),
         });
+        batcher.present(&manager, now);
         let quiescent = allow_quiescence
             && manager.is_quiescent()
             && batcher.samples.iter().all(|&sample| sample == 0.0);
@@ -158,14 +172,9 @@ mod tests {
 
     fn loudness() -> (VisualManager, impl Fn() -> (LoudnessSnapshot, Programme)) {
         let mut manager = VisualManager::default();
-        manager.set_enabled(VisualKind::Loudness, true);
-        let state = manager
-            .slots()
-            .find_map(|slot| match &slot.content {
-                VisualContent::Loudness(state) => Some(std::rc::Rc::clone(state)),
-                _ => None,
-            })
-            .unwrap();
+        let VisualContent::Loudness(state) = manager.set_enabled(VisualKind::Loudness, true) else {
+            unreachable!()
+        };
         (manager, move || state.borrow().snapshot())
     }
 
@@ -183,7 +192,7 @@ mod tests {
     #[test]
     fn batches_deliver_audio_without_mixing_generations_or_reallocating() {
         let (mut manager, snapshot) = loudness();
-        let mut batcher = DspBatcher::new();
+        let mut batcher = DspBatcher::default();
         let storage = (batcher.samples.as_ptr(), batcher.samples.capacity());
         for (rate, generation) in [(48_000, 1), (48_000, 2), (96_000, 3)] {
             let mut format = AudioFormat::fallback(2, SampleRate::must(rate));
@@ -244,7 +253,7 @@ mod tests {
     #[test]
     fn silence_preserves_loudness_history_before_the_hard_reset() {
         let (mut manager, snapshot) = loudness();
-        let mut batcher = DspBatcher::new();
+        let mut batcher = DspBatcher::default();
         let format = AudioFormat::fallback(1, SampleRate::DEFAULT);
         let signal = sine_wave(1_000.0, 48_000.0, 256 * 80, 0.5);
         let reset_level = snapshot().0.short_term_loudness;

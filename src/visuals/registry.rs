@@ -23,6 +23,7 @@ macro_rules! visuals {
        $(discard($discard:ident);)?
        $(ignores_audio($ignores:ident);)?
        $(buffered_signal($buffered_signal:ident);)?
+       $(presentation($offset:ident);)?
        $(pre_ingest($pip:ident, $pis:ident) $pre_ingest_body:block;)?
        $(config($cfg:ident) $($configure:block)?;)?
        apply($ap:ident, $as:ident, $aset:ident) $($apply_body:block)?;
@@ -87,6 +88,10 @@ macro_rules! visuals {
                     }
                 }
             }
+
+            $(fn present(&self, frames: f64) {
+                self.state.borrow_mut().$offset = frames;
+            })?
 
             fn reset_audio(&mut self) {
                 self.processor.reset_audio();
@@ -153,6 +158,7 @@ visuals! {
 
     Waveform(220.0, 220.0) =>
         waveform::WaveformProcessor, WaveformState;
+        presentation(offset_frames);
         config(cfg) {
             cfg.bands = set.bands();
         };
@@ -190,6 +196,7 @@ struct Visual<P, S> {
 
 trait VisualModule {
     fn ingest(&mut self, block: &AudioBlock<'_>, signal: bool);
+    fn present(&self, _offset_frames: f64) {}
     // A timeline reset; measurements meant to outlive one survive it.
     fn reset_audio(&mut self);
     fn discard_audio(&mut self);
@@ -251,9 +258,10 @@ impl VisualManager {
         self.entries[index].module.apply(&config);
     }
     #[cfg(test)]
-    pub fn set_enabled(&mut self, kind: VisualKind, enabled: bool) {
+    pub fn set_enabled(&mut self, kind: VisualKind, enabled: bool) -> VisualContent {
         let index = self.position(kind);
         self.entries[index].set_enabled(enabled);
+        self.entries[index].slot.content.clone()
     }
     pub fn apply_palette(&mut self, kind: VisualKind, palette: Option<&PaletteSettings>) {
         let index = self.position(kind);
@@ -273,6 +281,14 @@ impl VisualManager {
             entry.module.reset_audio();
         }
     }
+    pub fn present(&self, offset_frames: f64) {
+        for entry in &self.entries {
+            if entry.slot.enabled {
+                entry.module.present(offset_frames);
+            }
+        }
+    }
+
     /// Configs equal in `previous` are kept, since applying one restarts its processing.
     pub fn apply_visual_settings(
         &mut self,

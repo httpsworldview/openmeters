@@ -159,6 +159,11 @@ pub mod options {
             self.get().min(rate.hz())
         }
 
+        pub(super) fn batch_columns(self, rate: SampleRate) -> usize {
+            let (step, width) = self.ticks(rate);
+            (step as usize * rate.batch_frames()).div_ceil(width as usize)
+        }
+
         // Ticks per frame and per pixel, to 1/64 px/s. Only the first depends on
         // speed, so phase carries across speed changes.
         pub(super) fn ticks(self, rate: SampleRate) -> (u32, u32) {
