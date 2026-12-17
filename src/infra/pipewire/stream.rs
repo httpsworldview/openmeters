@@ -80,6 +80,10 @@ impl TapStream {
         self.active.as_ref().map(|_| self.writer.borrow().status())
     }
 
+    pub(super) fn sample_rate(&self) -> Option<SampleRate> {
+        self.writer.borrow().format.map(AudioFormat::sample_rate)
+    }
+
     pub(super) fn clear_failed(&mut self) {
         self.active = None;
         self.writer.borrow_mut().disconnect();

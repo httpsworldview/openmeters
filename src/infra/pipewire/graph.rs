@@ -3,7 +3,7 @@
 
 use super::{ApplicationView, CaptureView};
 use crate::domain::routing::StreamIdentity;
-use crate::dsp::{ChannelPosition, MAX_AUDIO_CHANNELS};
+use crate::dsp::{ChannelPosition, MAX_AUDIO_CHANNELS, SampleRate};
 use pipewire as pw;
 use pw::registry::GlobalObject;
 use pw::spa::utils::{Direction, dict::DictRef};
@@ -380,7 +380,12 @@ impl Graph {
             .filter(move |link| link.output_node == node_id && Some(link.input_node) != tap_id)
     }
 
-    pub(super) fn view(&self, tap_id: Option<u32>, selected_device: Option<&str>) -> CaptureView {
+    pub(super) fn view(
+        &self,
+        tap_id: Option<u32>,
+        selected_device: Option<&str>,
+        sample_rate: Option<SampleRate>,
+    ) -> CaptureView {
         let mut applications: HashMap<StreamIdentity, ApplicationView> = HashMap::new();
         let remembered = self
             .clients
@@ -419,6 +424,7 @@ impl Graph {
             .map(Node::token)
             .or_else(|| self.default_sink.as_ref()?.name.clone());
         CaptureView {
+            sample_rate,
             applications,
             devices,
             default_sink,
@@ -550,9 +556,9 @@ mod tests {
             100
         );
         graph.remove_global(10);
-        assert_eq!(graph.view(None, None).applications.len(), 1);
+        assert_eq!(graph.view(None, None, None).applications.len(), 1);
         graph.remove_global(5);
-        assert!(graph.view(None, None).applications.is_empty());
+        assert!(graph.view(None, None, None).applications.is_empty());
 
         graph.metadata(1, 0, Some("default.audio.sink"), None, Some("sink.old"));
         graph.metadata(
@@ -564,7 +570,7 @@ mod tests {
         );
         graph.metadata(1, 0, Some("default.audio.sink"), None, None);
         assert_eq!(
-            graph.view(None, None).default_sink.as_deref(),
+            graph.view(None, None, None).default_sink.as_deref(),
             Some("sink.current")
         );
 

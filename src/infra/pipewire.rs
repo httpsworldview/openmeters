@@ -39,6 +39,7 @@ pub struct ApplicationView {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureView {
+    pub sample_rate: Option<crate::dsp::SampleRate>,
     pub applications: Vec<ApplicationView>,
     pub devices: Vec<Arc<str>>,
     pub default_sink: Option<Arc<str>>,

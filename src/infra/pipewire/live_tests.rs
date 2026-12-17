@@ -680,6 +680,8 @@ fn live_capture_preserves_graph_invariants() {
     let stable_mix = |graph: &GraphDump| {
         let tap = graph.node(&tap_name)?;
         (json_u64(tap, "/id") == Some(u64::from(tap_id))
+            && json_u64(tap, "/info/params/Format/0/rate")
+                == Some(u64::from(control.view().sample_rate?.get()))
             && graph.link_count(source_id, tap_id) == 2
             && json_u64(tap, "/info/params/Format/0/channels") == Some(MAX_AUDIO_CHANNELS as u64))
         .then_some(())

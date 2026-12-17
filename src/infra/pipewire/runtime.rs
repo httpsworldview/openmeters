@@ -372,7 +372,11 @@ impl CaptureState {
             .and_then(|id| graph.node(id))
             .map_or_default(|tap| policy::desired_links(&graph, &plan, tap));
         self.owned_links.apply(desired, now);
-        let view = graph.view(self.tap.node_id(), config.device.as_deref());
+        let view = graph.view(
+            self.tap.node_id(),
+            config.device.as_deref(),
+            self.tap.sample_rate(),
+        );
         if let Some(selected) = &view.selected_device
             && config.device.as_deref() != Some(selected)
         {
