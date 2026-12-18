@@ -135,12 +135,12 @@ pub(super) fn col_byte_stride(kind: ColumnKind, points: u32) -> u64 {
 // Columns past the view that keep evicted splats off it (render.rs image_start).
 const REASSIGNED_HISTORY_MARGIN: usize = 2;
 
-pub(super) fn history_columns(kind: ColumnKind, points: u32, requested: usize) -> usize {
+pub(super) fn history_columns(kind: ColumnKind, points: u32, requested: usize) -> u32 {
     let affordable = SPECTROGRAM_HISTORY_BYTE_BUDGET
         * (1 + usize::from(kind == ColumnKind::Reassigned))
         / col_byte_stride(kind, points).max(1) as usize;
     let margin = REASSIGNED_HISTORY_MARGIN * usize::from(kind == ColumnKind::Reassigned);
-    (requested.max(1) + margin).min(affordable.max(1))
+    (requested.max(1) + margin).min(affordable.max(1)) as u32
 }
 
 pub struct SpectrogramUpdate {
@@ -148,7 +148,7 @@ pub struct SpectrogramUpdate {
     pub points_per_column: usize,
     pub hop_size: usize,
     pub sample_rate: SampleRate,
-    pub history_length: usize,
+    pub ring_capacity: u32,
     pub reset: bool,
     pub reassigned_power_scale: f32,
     // Samples from the newest audio back to the moment drawn at the live edge.
@@ -209,7 +209,11 @@ impl SpectrogramProcessor {
             points_per_column: analysis.points_per_column(),
             hop_size: config.hop_size.get(),
             sample_rate: config.sample_rate,
-            history_length: config.history_length,
+            ring_capacity: history_columns(
+                new_columns[0].kind(),
+                analysis.points_per_column() as u32,
+                config.history_length,
+            ),
             reset: std::mem::take(&mut self.reset),
             reassigned_power_scale: analysis.power_scale(),
             edge_delay: analysis.edge_delay(config.fft_size.get()),
@@ -313,8 +317,8 @@ impl Analysis {
 
         let ready = audio.ready_windows(read_len, config.hop_size);
         let retained = history_columns(kind, points as u32, config.history_length);
-        let skip = ready.saturating_sub(retained);
-        let mut output = Vec::with_capacity(ready.min(retained));
+        let skip = ready.saturating_sub(retained as usize);
+        let mut output = Vec::with_capacity(ready.min(retained as usize));
         audio.advance(skip.saturating_mul(hop_size));
 
         for column in skip..ready {
@@ -582,7 +586,7 @@ fn compute_time_weighted(weights: &[f32]) -> (Vec<f32>, [f32; 2]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::util::audio::{sine_wave, white_noise};
     use std::assert_matches;
@@ -628,7 +632,7 @@ mod tests {
         }
     }
 
-    fn reassigned_points(col: &SpectrogramColumn) -> &Vec<SpectrogramPoint> {
+    pub fn reassigned_points(col: &SpectrogramColumn) -> &Vec<SpectrogramPoint> {
         match col {
             SpectrogramColumn::Reassigned(v) => v,
             SpectrogramColumn::Classic(_) => panic!("expected reassigned column"),
@@ -824,7 +828,7 @@ mod tests {
         let packed_stride = points.div_ceil(2) as usize * size_of::<u32>();
         assert_eq!(
             history_columns(ColumnKind::Classic, points, u32::MAX as usize),
-            SPECTROGRAM_HISTORY_BYTE_BUDGET / packed_stride
+            (SPECTROGRAM_HISTORY_BYTE_BUDGET / packed_stride) as u32
         );
         assert_eq!(history_columns(ColumnKind::Classic, 100_000_000, 1), 1);
     }

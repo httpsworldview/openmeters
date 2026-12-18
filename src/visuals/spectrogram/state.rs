@@ -57,6 +57,7 @@ fn display_axis(sample_rate: f32) -> (f32, f32) {
 
 crate::macros::default_struct! {
     struct SpectrogramHistory {
+        key: u64 = crate::visuals::next_key(),
         col_kind: ColumnKind = ColumnKind::Reassigned,
         ring_capacity: u32 = 0,
         write_slot: u32 = 0,
@@ -71,46 +72,27 @@ crate::macros::default_struct! {
 
 impl SpectrogramHistory {
     fn apply_update(&mut self, snap: SpectrogramUpdate) {
-        let points = snap.points_per_column as u32;
-        let new_kind = snap.new_columns[0].kind();
-        let capacity = history_columns(new_kind, points, snap.history_length) as u32;
-
         if snap.reset {
             *self = Self {
-                col_kind: new_kind,
-                points_per_column: points,
+                col_kind: snap.new_columns[0].kind(),
+                points_per_column: snap.points_per_column as u32,
                 ..Default::default()
             };
         }
-        let mut pending = unpoison(self.pending.lock());
-        if capacity != self.ring_capacity {
-            if pending.copy_plan.is_none() && self.col_count as usize > pending.uploads.len() {
-                pending.copy_plan = Some((0..self.col_count).collect());
-            }
-            let (old_cap, keep) = (self.ring_capacity, self.col_count.min(capacity));
-            // The oldest kept column; slot 0 until the ring wraps or drops columns.
-            let start = (self.write_slot + old_cap - keep) % old_cap.max(1);
-            pending.uploads.retain_back(keep as usize);
-            for dst in pending.copy_plan.iter_mut().flatten() {
-                if *dst < old_cap {
-                    *dst = (*dst + old_cap - start) % old_cap;
-                }
-                if *dst >= keep {
-                    *dst = u32::MAX;
-                }
-            }
-            if self.col_kind == ColumnKind::Reassigned {
-                let mut counts = self.slot_counts.to_vec();
-                counts.rotate_left(start as usize);
-                counts.resize(capacity as usize, 0);
-                self.slot_counts = counts.into();
-            }
-            self.write_slot = keep % capacity;
-            self.col_count = keep;
-            self.ring_capacity = capacity;
-        }
-
         self.looping.position += snap.new_columns.len() as f64;
+        let capacity = snap.ring_capacity;
+        let resized = capacity != self.ring_capacity;
+        if snap.new_columns.is_empty() && !resized {
+            return;
+        }
+        if resized {
+            self.resize(capacity);
+        }
+        let mut pending = unpoison(self.pending.lock());
+        pending.resized |= resized && self.col_count != 0;
+        pending
+            .uploads
+            .retain_back(capacity as usize - snap.new_columns.len());
         for column in snap.new_columns {
             self.quiescent_columns = if column.is_quiescent() {
                 self.quiescent_columns.saturating_add(1)
@@ -121,13 +103,25 @@ impl SpectrogramHistory {
             if let SpectrogramColumn::Reassigned(points) = &column {
                 Arc::make_mut(&mut self.slot_counts)[slot as usize] = points.len() as u32;
             }
-            if pending.uploads.len() as u32 >= self.ring_capacity {
-                pending.uploads.pop_front();
-            }
             pending.uploads.push_back(column);
-            self.write_slot = (self.write_slot + 1) % self.ring_capacity;
-            self.col_count = (self.col_count + 1).min(self.ring_capacity);
+            self.write_slot = (slot + 1) % capacity;
+            self.col_count = (self.col_count + 1).min(capacity);
         }
+    }
+
+    fn resize(&mut self, capacity: u32) {
+        let keep = self.col_count.min(capacity);
+        if self.col_kind == ColumnKind::Reassigned {
+            let old = self.ring_capacity;
+            let first = (self.write_slot + old - keep) % old.max(1);
+            let mut counts = self.slot_counts.to_vec();
+            counts.rotate_left(first as usize);
+            counts.resize(capacity as usize, 0);
+            self.slot_counts = counts.into();
+        }
+        self.write_slot = keep % capacity;
+        self.col_count = keep;
+        self.ring_capacity = capacity;
     }
 }
 
@@ -136,7 +130,6 @@ crate::macros::default_struct! {
         palette: [Color; SPECTROGRAM_PALETTE_SIZE] = palettes::spectrogram::COLORS,
         stop_positions: [f32; SPECTROGRAM_PALETTE_SIZE] = palettes::spectrogram::DEFAULT_POSITIONS,
         stop_spreads: [f32; SPECTROGRAM_PALETTE_SIZE] = [1.0; SPECTROGRAM_PALETTE_SIZE],
-        key: u64 = crate::visuals::next_key(),
         settings: SpectrogramSettings = SpectrogramSettings::default(),
         sample_rate: f32 = SpectrogramConfig::default().sample_rate.hz(),
         bin_hz: f32 = 0.0,
@@ -183,7 +176,7 @@ impl SpectrogramState {
             self.history.col_kind,
             self.history.points_per_column,
             self.view_width as usize,
-        ) as u32;
+        );
         self.view_width > 0
             && self.history.ring_capacity == capacity
             && self.history.col_count == capacity
@@ -200,7 +193,7 @@ impl SpectrogramState {
         let (freq_min, freq_max) = display_axis(self.sample_rate);
 
         (history.col_count > 0).then(|| SpectrogramParams {
-            key: self.key,
+            key: history.key,
             bounds,
             ring_capacity: history.ring_capacity,
             points_per_column: history.points_per_column,
@@ -598,53 +591,48 @@ crate::visuals::visualization_widget!(Spectrogram<Message>, SpectrogramState, {
 
 #[cfg(test)]
 mod tests {
+    use super::super::processor::tests::reassigned_points;
     use super::*;
+    use crate::dsp::SampleRate;
     use crate::util::audio::DB_FLOOR;
 
-    fn update<T: Copy>(
-        history_length: usize,
-        reset: bool,
-        values: &[T],
-        column: impl Fn(T) -> SpectrogramColumn,
-    ) -> SpectrogramUpdate {
-        let new_columns: Vec<_> = values.iter().copied().map(column).collect();
-        let (points_per_column, reassigned_power_scale) =
-            match new_columns.first().map(SpectrogramColumn::kind) {
-                Some(ColumnKind::Reassigned) => (8, 0.25),
-                _ => (2, 1.0),
+    impl SpectrogramState {
+        fn append(&mut self, width: usize, new_columns: Vec<SpectrogramColumn>) {
+            let kind = new_columns[0].kind();
+            let (points_per_column, reassigned_power_scale) = match kind {
+                ColumnKind::Reassigned => (8, 0.25),
+                ColumnKind::Classic => (2, 1.0),
             };
-        SpectrogramUpdate {
-            fft_size: (points_per_column - 1) * 2,
-            points_per_column,
-            hop_size: 1,
-            sample_rate: crate::dsp::SampleRate::DEFAULT,
-            history_length,
-            reset,
-            reassigned_power_scale,
-            edge_delay: 0,
-            new_columns,
+            let capacity = history_columns(kind, points_per_column as u32, width);
+            let reset = self.history.col_count == 0;
+            self.apply_snapshot(SpectrogramUpdate {
+                fft_size: (points_per_column - 1) * 2,
+                points_per_column,
+                hop_size: 1,
+                sample_rate: SampleRate::DEFAULT,
+                ring_capacity: capacity,
+                reset,
+                reassigned_power_scale,
+                edge_delay: 0,
+                new_columns,
+            });
         }
-    }
 
-    fn classic_update(history_length: usize, reset: bool, values: &[f32]) -> SpectrogramUpdate {
-        update(history_length, reset, values, |value| {
-            SpectrogramColumn::Classic(vec![super::super::processor::pack_classic_db(value); 2])
-        })
-    }
+        fn classic(&mut self, width: usize, values: &[f32]) {
+            use super::super::processor::pack_classic_db;
+            let column = |&db| SpectrogramColumn::Classic(vec![pack_classic_db(db); 2]);
+            self.append(width, values.iter().map(column).collect());
+        }
 
-    fn reassigned_update(
-        history_length: usize,
-        reset: bool,
-        counts: &[usize],
-    ) -> SpectrogramUpdate {
-        let point = super::super::processor::SpectrogramPoint {
-            time_offset: 0.0,
-            freq_hz: 100.0,
-            power: 0.01,
-        };
-        update(history_length, reset, counts, |count| {
-            SpectrogramColumn::Reassigned(vec![point; count])
-        })
+        fn reassigned(&mut self, width: usize, counts: &[usize]) {
+            let point = super::super::processor::SpectrogramPoint {
+                time_offset: 0.0,
+                freq_hz: 100.0,
+                power: 0.01,
+            };
+            let column = |&n| SpectrogramColumn::Reassigned(vec![point; n]);
+            self.append(width, counts.iter().map(column).collect());
+        }
     }
 
     // Drains the pending work, as prepare does.
@@ -662,7 +650,7 @@ mod tests {
 
     fn seeded_ring() -> SpectrogramState {
         let mut state = SpectrogramState::default();
-        state.apply_snapshot(classic_update(4, true, &[0.0, 1.0, 2.0, 3.0]));
+        state.classic(4, &[0.0, 1.0, 2.0, 3.0]);
         assert_eq!(upload_slots(&visual_params(&state)), vec![0, 1, 2, 3]);
         state
     }
@@ -673,82 +661,61 @@ mod tests {
             view_width: 4,
             ..Default::default()
         };
-        state.apply_snapshot(classic_update(4, true, &[DB_FLOOR; 3]));
+        state.classic(4, &[DB_FLOOR; 3]);
         assert!(!state.is_quiescent());
 
-        state.apply_snapshot(classic_update(4, false, &[DB_FLOOR]));
+        state.classic(4, &[DB_FLOOR]);
         assert!(state.is_quiescent());
 
-        state.apply_snapshot(classic_update(4, false, &[0.0]));
+        state.classic(4, &[0.0]);
         assert!(!state.is_quiescent());
     }
 
     #[test]
     fn resize_copy_plans_preserve_visible_columns() {
-        let mut state = seeded_ring();
-        state.apply_snapshot(classic_update(4, false, &[4.0, 5.0]));
-        assert_eq!(upload_slots(&visual_params(&state)), vec![0, 1]);
-
-        state.apply_snapshot(classic_update(6, false, &[6.0]));
-        let frame = visual_params(&state);
-        let (params, pending) = &frame;
-        assert_eq!(
-            (params.ring_capacity, params.col_count, params.write_slot),
-            (6, 5, 5)
-        );
-        assert!(params.slot_counts.is_empty());
-        assert_eq!(upload_slots(&frame), vec![4]);
-        assert_eq!(pending.copy_plan, Some(vec![2, 3, 0, 1]));
-
-        let mut state = seeded_ring();
-        state.apply_snapshot(classic_update(2, false, &[4.0]));
-        let frame = visual_params(&state);
-        let (params, pending) = &frame;
-        assert_eq!(
-            (params.ring_capacity, params.col_count, params.write_slot),
-            (2, 2, 1)
-        );
-        assert_eq!(upload_slots(&frame), vec![0]);
-        assert_eq!(pending.copy_plan, Some(vec![u32::MAX, u32::MAX, 0, 1]));
+        let resize = |mut state: SpectrogramState, width| {
+            let old = state.history.write_slot;
+            state.classic(width, &[6.0]);
+            let frame = visual_params(&state);
+            let (p, pending) = &frame;
+            assert_eq!(p.ring_capacity, width as u32);
+            assert!(p.slot_counts.is_empty() && pending.resized);
+            let copies: Vec<_> = p.retained_slots(4, old, pending.uploads.len()).collect();
+            (p.col_count, p.write_slot, upload_slots(&frame), copies)
+        };
+        let mut wrapped = seeded_ring();
+        wrapped.classic(4, &[4.0, 5.0]);
+        assert_eq!(upload_slots(&visual_params(&wrapped)), [0, 1]);
+        let (count, write, uploads, copies) = resize(wrapped, 6);
+        assert_eq!((count, write, uploads), (5, 5, vec![4]));
+        assert_eq!(copies, [(2, 0), (3, 1), (0, 2), (1, 3)]);
+        let (count, write, uploads, copies) = resize(seeded_ring(), 2);
+        assert_eq!((count, write, uploads), (2, 1, vec![0]));
+        assert_eq!(copies, [(3, 1)]);
     }
 
     #[test]
     fn reassigned_params_track_sparse_slot_counts() {
         let mut state = SpectrogramState::default();
-        state.apply_snapshot(reassigned_update(4, true, &[0, 2, 1]));
+        state.reassigned(4, &[0, 2, 1]);
 
         let (params, pending) = visual_params(&state);
 
         assert_eq!(params.reassigned_power_scale, 0.25);
         assert_eq!(&params.slot_counts[..4], &[0, 2, 1, 0]);
-        assert_eq!(
-            pending
-                .uploads
-                .iter()
-                .map(|upload| match upload {
-                    SpectrogramColumn::Reassigned(points) => points.len(),
-                    SpectrogramColumn::Classic(_) => panic!("expected reassigned upload"),
-                })
-                .collect::<Vec<_>>(),
-            vec![0, 2, 1]
-        );
+        let counts = pending.uploads.iter().map(|c| reassigned_points(c).len());
+        assert!(counts.eq([0, 2, 1]));
 
         let mut retained = std::collections::VecDeque::from([0, 2, 1]);
         for (capacity, incoming) in [(2, 3), (6, 4), (4, 5), (4, 0), (8, 7), (1, 2)] {
             // Keep updates pending across resizes, while an older snapshot is still shared.
-            state.apply_snapshot(reassigned_update(capacity, false, &[incoming]));
+            state.reassigned(capacity, &[incoming]);
             retained.push_back(incoming as u32);
             let kept = history_columns(ColumnKind::Reassigned, 8, capacity);
-            retained.retain_back(kept);
-            let history = &state.history;
-            let first = (history.write_slot + history.ring_capacity - history.col_count)
-                % history.ring_capacity;
-            let actual: Vec<_> = (0..history.col_count)
-                .map(|offset| {
-                    history.slot_counts[((first + offset) % history.ring_capacity) as usize]
-                })
-                .collect();
-            assert_eq!(actual, retained.iter().copied().collect::<Vec<_>>());
+            retained.retain_back(kept as usize);
+            let p = state.visual_params(Default::default(), [0.0, 1.0]).unwrap();
+            let slots = p.newest_slots(p.col_count as usize);
+            assert!(slots.map(|i| p.slot_counts[i]).eq(retained.iter().copied()));
         }
         assert_eq!(&params.slot_counts[..4], &[0, 2, 1, 0]);
     }

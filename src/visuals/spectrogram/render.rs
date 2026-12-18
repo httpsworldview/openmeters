@@ -5,7 +5,6 @@ use bytemuck::{Pod, Zeroable};
 use iced::Rectangle;
 use iced::advanced::graphics::Viewport;
 use iced_wgpu::primitive::{self, Primitive};
-use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
@@ -41,13 +40,11 @@ const WRAP_BIT: u32 = 1 << 31;
 // whole draws with no one-point remainder.
 const QUAD_BATCH: u32 = (1 << 14) + 1;
 
-// Work not yet on the GPU. Shared with the state and drained by prepare, so a frame that is
-// drawn but never prepared loses nothing: its work joins the next one, and copy plans compose.
+// Drained by prepare, not draw: skipped frames leave their uploads for the next one.
 #[derive(Debug, Default)]
 pub struct PendingColumns {
     pub uploads: VecDeque<SpectrogramColumn>,
-    // Old GPU slot -> new slot; u32::MAX discards.
-    pub copy_plan: Option<Vec<u32>>,
+    pub resized: bool,
 }
 
 #[derive(Debug)]
@@ -83,6 +80,20 @@ impl SpectrogramParams {
         let first = (self.write_slot + capacity - count as u32) % capacity;
         (0..count as u32).map(move |offset| ((first + offset) % capacity) as usize)
     }
+
+    // After any number of resizes the surviving GPU columns are a suffix of
+    // the previous ring, followed in the new ring by the pending uploads.
+    pub(super) fn retained_slots(
+        &self,
+        old_capacity: u32,
+        old_write: u32,
+        uploads: usize,
+    ) -> impl Iterator<Item = (usize, usize)> + use<> {
+        let kept = self.col_count - uploads as u32;
+        let first = old_write + old_capacity - kept;
+        let sources = (0..kept).map(move |i| ((first + i) % old_capacity) as usize);
+        sources.zip(self.newest_slots(self.col_count as usize))
+    }
 }
 
 impl Primitive for SpectrogramParams {
@@ -102,10 +113,6 @@ impl Primitive for SpectrogramParams {
             .instances
             .entry(self.key)
             .or_insert_with(|| Resources::new(device, layouts, self));
-        if res.ring.layout.kind != self.col_kind {
-            *res = Resources::new(device, layouts, self);
-        }
-        res.history = Arc::downgrade(&self.pending);
         let pending = std::mem::take(&mut *crate::util::unpoison(self.pending.lock()));
         res.resize_ring(device, queue, layouts, self, &pending);
         res.resize_accum(device, &layouts.resolve, self, scale_factor);
@@ -114,7 +121,7 @@ impl Primitive for SpectrogramParams {
         uniforms.page_slot_mask = (res.ring.layout.page_columns as u32).next_power_of_two() - 1;
         let (old, hl) = (&res.uniform_cache, uniforms.history_length);
         let columns = pending.uploads.len() as u32;
-        let appended = pending.copy_plan.is_none()
+        let appended = !pending.resized
             && uniforms.accumulation_key() == old.accumulation_key()
             && uniforms.col_count == (old.col_count + columns).min(hl)
             && uniforms.newest_col == (old.newest_col + columns) % hl;
@@ -144,7 +151,7 @@ impl Primitive for SpectrogramParams {
                     return;
                 };
                 let counts = &self.slot_counts;
-                let live = r.uniform_cache.live_columns() as usize;
+                let live = r.uniform_cache.col_count as usize;
                 if counts.iter().take(live).all(|&count| count == 0) {
                     return;
                 }
@@ -231,10 +238,6 @@ impl Uniforms {
         }
     }
 
-    fn live_columns(&self) -> u32 {
-        self.col_count.min(self.history_length)
-    }
-
     fn accumulation_key(&self) -> impl PartialEq {
         (
             self.freq_axis,
@@ -257,7 +260,7 @@ impl Uniforms {
                 let sf = f64::from(self.scale_factor);
                 let phase = f64::from(self.scroll_phase);
                 let cursor = (looping.position * sf + phase).rem_euclid(width);
-                let wrapped = cursor - phase < f64::from(self.live_columns()) * sf;
+                let wrapped = cursor - phase < f64::from(self.col_count) * sf;
                 let right = if wrapped { -cursor } else { -2.0 * width };
                 self.loop_offsets = [width - cursor, right].map(|x| (x + 0.5).floor() as f32);
             }
@@ -408,16 +411,8 @@ impl primitive::Pipeline for Pipeline {
             )
         };
         Self {
-            resolve: pipeline(
-                "Spectrogram resolve pipeline",
-                "fs_resolve",
-                &layouts.resolve,
-            ),
-            classic: pipeline(
-                "Spectrogram classic pipeline",
-                "fs_classic",
-                &layouts.classic,
-            ),
+            resolve: pipeline("Spectrogram resolve", "fs_resolve", &layouts.resolve),
+            classic: pipeline("Spectrogram classic", "fs_classic", &layouts.classic),
             clear: create_render_pipeline(device, ACCUM_FORMAT, clear_spec),
             accum: create_render_pipeline(device, ACCUM_FORMAT, accum_spec),
             quads,
@@ -502,55 +497,6 @@ fn ring_layout(p: &SpectrogramParams, was_paged: bool, binding: u64) -> RingLayo
             was_paged,
             binding,
         ),
-    }
-}
-
-enum RingUpdate<'a> {
-    Unchanged,
-    ResizePages,
-    Replace {
-        layout: RingLayout,
-        copies: Option<Cow<'a, [u32]>>,
-    },
-}
-
-impl RingLayout {
-    fn plan_update<'a>(
-        self,
-        p: &SpectrogramParams,
-        pending: &'a PendingColumns,
-        previous_count: u32,
-        binding: u64,
-    ) -> RingUpdate<'a> {
-        let stride = col_byte_stride(p.col_kind, p.points_per_column);
-        let same_shape = (self.kind, self.stride, self.slots)
-            == (p.col_kind, stride, u64::from(p.ring_capacity));
-        let reset = p.col_count < previous_count;
-        if same_shape
-            && pending.copy_plan.is_none()
-            && (p.col_kind == ColumnKind::Classic
-                || (pending.uploads.is_empty() && p.col_count == previous_count))
-        {
-            return RingUpdate::Unchanged;
-        }
-        let layout = ring_layout(p, self.page_columns < self.slots as usize, binding);
-        let copies = match &pending.copy_plan {
-            Some(copies) => Some(Cow::Borrowed(copies.as_slice())),
-            None if self.page_columns != layout.page_columns
-                && same_shape
-                && !reset
-                && pending.uploads.len() < p.col_count as usize =>
-            {
-                Some(Cow::Owned((0..p.ring_capacity).collect()))
-            }
-            None => None,
-        }
-        .filter(|copies| copies.iter().any(|&dst| dst < p.ring_capacity));
-        if self == layout && copies.is_none() && !reset {
-            RingUpdate::ResizePages
-        } else {
-            RingUpdate::Replace { layout, copies }
-        }
     }
 }
 
@@ -836,7 +782,7 @@ impl Resources {
         let label = "Spectrogram accumulation pass";
         let Some(scroll) = scroll else {
             let u = &self.uniform_cache;
-            let (hl, live) = (u.history_length, u.live_columns());
+            let (hl, live) = (u.history_length, u.col_count);
             let oldest = (u.newest_col + 1 + hl - live) % hl;
             let all = [
                 oldest..hl.min(oldest + live),
@@ -915,56 +861,46 @@ impl Resources {
         p: &SpectrogramParams,
         pending: &PendingColumns,
     ) {
-        let binding = u64::from(device.limits().max_storage_buffer_binding_size);
-        let previous = self.uniform_cache.col_count;
-        match self.ring.layout.plan_update(p, pending, previous, binding) {
-            RingUpdate::Unchanged => {}
-            RingUpdate::ResizePages => {
-                self.resize_point_pages(device, queue, &layouts.points, p, pending);
-            }
-            RingUpdate::Replace { layout, copies } => {
-                // Spans may not survive the replace, and scrolls need them to clear evicted
-                // splats.
-                if let Some(accum) = &mut self.accum {
-                    crate::util::unpoison(accum.state.get_mut()).pending = Pending::Redraw;
-                }
-                let new_ring = create_ring(device, layouts, &self.uniform_buf, p, layout);
-                let spans =
-                    std::mem::replace(&mut self.spans, vec![NO_SPAN; p.ring_capacity as usize]);
-                if let Some(copies) = copies {
-                    let mut encoder = device.create_command_encoder(&Default::default());
-                    for (src, &dst) in copies
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, dst)| **dst < p.ring_capacity)
-                    {
-                        self.spans[dst as usize] = spans.get(src).copied().unwrap_or(NO_SPAN);
-                        let (
-                            Some((src_buf, src_offset, src_stride)),
-                            Some((dst_buf, dst_offset, dst_stride)),
-                        ) = (self.ring.column(src), new_ring.column(dst as usize))
-                        else {
-                            continue;
-                        };
-                        let bytes = match layout.kind {
-                            ColumnKind::Reassigned => {
-                                col_byte_stride(layout.kind, p.slot_counts[dst as usize])
-                            }
-                            ColumnKind::Classic => layout.stride,
-                        }
-                        .min(src_stride)
-                        .min(dst_stride);
-                        if bytes > 0 {
-                            encoder.copy_buffer_to_buffer(
-                                src_buf, src_offset, dst_buf, dst_offset, bytes,
-                            );
-                        }
-                    }
-                    queue.submit([encoder.finish()]);
-                }
-                self.ring = new_ring;
-            }
+        // The history key fixes the column format. Only resizing the view or
+        // changing page density can move existing columns within this history.
+        let old = self.ring.layout;
+        let stable = !pending.resized && old.slots == u64::from(p.ring_capacity);
+        if stable && (old.kind == ColumnKind::Classic || pending.uploads.is_empty()) {
+            return;
         }
+        let binding = u64::from(device.limits().max_storage_buffer_binding_size);
+        let layout = ring_layout(p, old.page_columns < old.slots as usize, binding);
+        if stable && old == layout {
+            return self.resize_point_pages(device, queue, &layouts.points, p, pending);
+        }
+        if let Some(accum) = &mut self.accum {
+            crate::util::unpoison(accum.state.get_mut()).pending = Pending::Redraw;
+        }
+        let ring = create_ring(device, layouts, &self.uniform_buf, p, layout);
+        let spans = std::mem::replace(&mut self.spans, vec![NO_SPAN; p.ring_capacity as usize]);
+        if pending.uploads.len() < p.col_count as usize {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let write = self.uniform_cache.newest_col + 1;
+            for (src, dst) in p.retained_slots(old.slots as u32, write, pending.uploads.len()) {
+                self.spans[dst] = spans[src];
+                let (Some((from, src_offset, src_stride)), Some((to, dst_offset, dst_stride))) =
+                    (self.ring.column(src), ring.column(dst))
+                else {
+                    continue;
+                };
+                let bytes = match layout.kind {
+                    ColumnKind::Reassigned => col_byte_stride(layout.kind, p.slot_counts[dst]),
+                    ColumnKind::Classic => layout.stride,
+                }
+                .min(src_stride)
+                .min(dst_stride);
+                if bytes > 0 {
+                    encoder.copy_buffer_to_buffer(from, src_offset, to, dst_offset, bytes);
+                }
+            }
+            queue.submit([encoder.finish()]);
+        }
+        self.ring = ring;
     }
 
     fn resize_point_pages(
@@ -1031,7 +967,6 @@ impl Resources {
         scale_factor: f32,
     ) {
         if p.col_kind != ColumnKind::Reassigned {
-            self.accum = None;
             return;
         }
         let [width, height] = <[f32; 2]>::from(p.turn.frame_size(p.bounds.size()))
@@ -1147,7 +1082,7 @@ fn plan_scroll(
     width: u32,
     columns: u64,
 ) -> Option<Scroll> {
-    let (hl, sf, live) = (u.history_length, u.scale_factor, u.live_columns());
+    let (hl, sf, live) = (u.history_length, u.scale_factor, u.col_count);
     let shift = (scroll_pixels(columns, sf).0 - scroll_pixels(last.columns, sf).0) as u32;
     let ext_x = u.extents()[0] - u.scroll_phase;
     let start = image_start(u, reach) as u32;
@@ -1302,7 +1237,7 @@ mod tests {
     fn pages_and_tags_fit_the_history_budget() {
         use super::super::processor::history_columns;
         for bins in 1..=crate::util::audio::MAX_DSP_BUFFER_LEN as u32 {
-            let capacity = history_columns(ColumnKind::Reassigned, bins, u32::MAX as usize) as u32;
+            let capacity = history_columns(ColumnKind::Reassigned, bins, u32::MAX as usize);
             let shift = capacity.next_power_of_two().trailing_zeros();
             let mask = capacity.next_power_of_two() - 1;
             let tag = page_tag(capacity - 1, bins, shift);
@@ -1335,7 +1270,7 @@ mod tests {
                 let requested = width.ceil() as usize;
                 let u = Uniforms {
                     bounds: [0.0, 0.0, width * sf, sf],
-                    history_length: history_columns(ColumnKind::Reassigned, 1, requested) as u32,
+                    history_length: history_columns(ColumnKind::Reassigned, 1, requested),
                     scale_factor: sf,
                     ..Uniforms::zeroed()
                 };
