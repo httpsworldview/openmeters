@@ -20,6 +20,7 @@ settings_messages!(pane, settings, value {
     Source(Channel) => set(&mut settings.source, value);
     Scale(FrequencyScale) => set(&mut settings.frequency_scale, value);
     UseReassignment(bool) => set(&mut settings.use_reassignment, value);
+    UseHilbert(bool) => set(&mut settings.use_hilbert, value);
     FloorDb(f32) => settings.floor_db.set(value);
     TiltDb(f32) => settings.tilt_db.set(value);
     Rotation(i8) => set(&mut settings.rotation, value);
@@ -46,11 +47,16 @@ settings_view! {
     "Analysis" [[
         Some(chip(format!("FFT {}", settings.fft_size.get()))),
         Some(chip(settings.window.label())),
-        settings.use_reassignment.then(|| chip("Reassign")),
+        settings.use_reassignment.then(|| chip(if settings.use_hilbert {
+            "Reassign + Hilbert"
+        } else {
+            "Reassign"
+        })),
     ].into_iter().flatten()] => form!(
         pick("FFT size", &FFT_OPTIONS[..], settings.fft_size.get(), FftSize);
         pick("Hop divisor", &HOP_DIVISORS[..], hop_divisor, HopDivisor);
         pick("Window", WindowKind::ALL, settings.window, Window);
         toggle("Reassignment", settings.use_reassignment, UseReassignment);
+        settings.use_reassignment.then(|| toggle("Hilbert transform", settings.use_hilbert, UseHilbert));
     );
 }

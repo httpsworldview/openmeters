@@ -99,9 +99,8 @@ fn copy_dc_removed_windowed(dst: &mut [f32], src: &[f32], window: &[f32], dc: Op
     }
 }
 
-// Eight running sums let the compiler vectorize a sum it may not reorder. Offsets from a sample
-// of the signal keep the mean of a constant signal exact.
-fn weighted_offsets(weights: &[f32], samples: &[f32], center: f32) -> f32 {
+fn weighted_mean(weights: &[f32], samples: &[f32]) -> f32 {
+    let center = samples[0];
     let (weights, weight_tail) = weights.as_chunks::<8>();
     let (samples, sample_tail) = samples.as_chunks::<8>();
     let mut sums = [0.0_f32; 8];
@@ -109,14 +108,10 @@ fn weighted_offsets(weights: &[f32], samples: &[f32], center: f32) -> f32 {
         sums = std::array::from_fn(|i| sums[i] + weights[i] * (samples[i] - center));
     }
     let tail = std::iter::zip(weight_tail, sample_tail).map(|(w, x)| w * (x - center));
-    sums.into_iter().chain(tail).sum()
+    center + sums.into_iter().chain(tail).sum::<f32>()
 }
 
-pub(crate) fn weighted_mean(weights: &[f32], samples: &[f32]) -> f32 {
-    samples[0] + weighted_offsets(weights, samples, samples[0])
-}
-
-pub(crate) fn normalized_blackman_harris(len: usize) -> Vec<f32> {
+fn normalized_blackman_harris(len: usize) -> Vec<f32> {
     let mut weights = WindowKind::BlackmanHarris.coefficients(len);
     let sum: f64 = weights.iter().map(|&weight| f64::from(weight)).sum();
     for weight in &mut weights {
@@ -125,112 +120,59 @@ pub(crate) fn normalized_blackman_harris(len: usize) -> Vec<f32> {
     weights
 }
 
-// Up to three windows of samples a spectrum has moved past. A Blackman-Harris mean over four
-// windows takes in only tones within a bin of DC.
-#[derive(Debug, Default)]
-pub struct DcHistory {
-    samples: VecDeque<f32>,
-    weights: Vec<f32>,
-}
-
-impl DcHistory {
-    pub fn new(window_len: usize) -> Self {
-        Self {
-            samples: VecDeque::new(),
-            weights: normalized_blackman_harris(4 * window_len),
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.samples.clear();
-    }
-
-    pub fn extend(&mut self, samples: impl IntoIterator<Item = f32>) {
-        self.samples.extend(samples);
-        self.samples.retain_back(self.weights.len() / 4 * 3);
-    }
-
-    // None leaves the window's own mean: until the history is full, and in a silent window, so
-    // an earlier offset never shows there.
-    pub fn dc(&mut self, window: &[f32]) -> Option<f32> {
-        if window.iter().all(|&sample| sample == 0.0) {
-            return None;
-        }
-        let history = &*self.samples.make_contiguous();
-        let (past, current) = self.weights.split_at(history.len());
-        let center = *history.first()?;
-        (current.len() == window.len()).then(|| {
-            let past = weighted_offsets(past, history, center);
-            center + past + weighted_offsets(current, window, center)
-        })
-    }
-}
-
-// Samples awaiting analysis, in stream order. Hops drain them into the DC history; a hop past the
-// buffered audio leaves a debt that later samples pay before any is buffered.
 #[derive(Default)]
 pub struct HopQueue {
     samples: VecDeque<f32>,
-    dc: DcHistory,
-    debt: usize,
-    last_nonzero: Option<usize>,
-    position: u64,
+    head: usize,
+    signal_end: usize,
+    dc_weights: Vec<f32>,
 }
 
 impl HopQueue {
-    pub fn new(dc: DcHistory) -> Self {
-        Self {
-            dc,
-            ..Self::default()
-        }
+    pub fn new(window_len: usize) -> Self {
+        let mut queue = Self::default();
+        queue.retune(0, 4 * window_len);
+        queue
     }
 
     pub fn clear(&mut self) {
-        self.position += self.samples.len() as u64;
         self.samples.clear();
-        self.dc.clear();
-        self.debt = 0;
-        self.last_nonzero = None;
+        self.head = 0;
+        self.signal_end = 0;
     }
 
-    // Moves the queued samples to a new DC history, keeping only the newest `len` buffered.
-    pub fn retune(&mut self, dc: DcHistory, len: usize) {
-        self.dc = dc;
-        self.advance(self.samples.len().saturating_sub(len));
-        self.samples.shrink_to(len);
-        self.debt = 0;
+    pub fn retune(&mut self, pending: usize, dc_len: usize) {
+        self.keep_last(pending);
+        self.dc_weights = normalized_blackman_harris(dc_len);
     }
 
-    pub fn clear_debt(&mut self) {
-        self.debt = 0;
-    }
-
-    #[cfg(test)]
-    pub fn debt(&self) -> usize {
-        self.debt
-    }
-
-    #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.samples.len()
+        self.samples.len().saturating_sub(self.head)
     }
 
     pub fn ready_windows(&self, window_len: usize, hop: NonZeroUsize) -> usize {
-        self.samples
-            .len()
+        self.len()
             .checked_sub(window_len)
             .map_or(0, |extra| extra / hop + 1)
     }
 
     pub fn has_signal(&self) -> bool {
-        self.last_nonzero.is_some()
+        self.signal_end > self.head
     }
 
-    pub fn push(&mut self, mut samples: impl ExactSizeIterator<Item = f32>) {
-        // Skipped frames still belong to the stream the DC estimate spans.
-        let skip = self.debt.min(samples.len());
-        self.debt -= skip;
-        self.dc.extend(samples.by_ref().take(skip));
+    pub fn push(&mut self, samples: impl Iterator<Item = f32>) {
+        if self.samples.capacity() == 0 {
+            self.samples.reserve(self.dc_weights.len() * 5 / 4);
+        }
+        self.push_retaining(samples, 0);
+    }
+
+    pub fn push_retaining(&mut self, samples: impl Iterator<Item = f32>, history: usize) -> usize {
+        let keep = history.max(self.dc_weights.len() / 4 * 3);
+        let discard = self.head.saturating_sub(keep).min(self.samples.len());
+        self.samples.drain(..discard);
+        self.head -= discard;
+        self.signal_end = self.signal_end.saturating_sub(discard);
         let start = self.samples.len();
         self.samples.extend(samples);
         if let Some(index) = self
@@ -238,32 +180,27 @@ impl HopQueue {
             .range(start..)
             .rposition(|&sample| sample != 0.0)
         {
-            self.last_nonzero = Some(start + index);
+            self.signal_end = start + index + 1;
         }
+        self.samples.len()
     }
 
     pub fn advance(&mut self, count: usize) {
-        let drained = count.min(self.samples.len());
-        self.dc.extend(self.samples.drain(..drained));
-        self.last_nonzero = self
-            .last_nonzero
-            .and_then(|index| index.checked_sub(drained));
-        self.debt = self.debt.saturating_add(count - drained);
-        self.position += count as u64;
+        self.head = self.head.saturating_add(count);
     }
 
-    pub fn position(&self) -> u64 {
-        self.position
+    pub fn keep_last(&mut self, count: usize) {
+        self.head = self.samples.len().saturating_sub(count);
     }
 
-    pub fn samples(&mut self) -> &[f32] {
-        self.samples.make_contiguous()
-    }
-
-    // The oldest `len` samples and the DC estimate for them.
     pub fn window(&mut self, len: usize) -> (&[f32], Option<f32>) {
-        let samples = &self.samples.make_contiguous()[..len];
-        (samples, self.dc.dc(samples))
+        let samples = &*self.samples.make_contiguous();
+        let (queued, end) = (&samples[self.head..], self.head + len);
+        let dc = end
+            .checked_sub(self.dc_weights.len())
+            .filter(|_| queued[..len].iter().any(|&x| x != 0.0))
+            .map(|start| weighted_mean(&self.dc_weights, &samples[start..end]));
+        (queued, dc)
     }
 }
 
@@ -309,15 +246,6 @@ impl WindowedFft {
         }
     }
 
-    pub fn fft_len(&self) -> usize {
-        self.buffer.len()
-    }
-
-    pub fn bins(&self) -> usize {
-        self.spectrum.len()
-    }
-
-    // One power per bin for the oldest window in `queue`.
     pub fn powers(&mut self, queue: &mut HopQueue) -> &mut [f32] {
         let (samples, dc) = queue.window(self.window.len());
         copy_dc_removed_windowed(&mut self.buffer, samples, &self.window, dc);

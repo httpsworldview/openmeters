@@ -3,8 +3,8 @@
 
 use crate::dsp::{AudioBlock, SampleRate};
 use crate::util::audio::{
-    Channel, DcHistory, FftSize, HopQueue, NegativeDb, Seconds, TILT_PIVOT_HZ, WindowKind,
-    WindowedFft, db_to_power, power_to_db, smoothing_weight,
+    Channel, FftSize, HopQueue, NegativeDb, Seconds, TILT_PIVOT_HZ, WindowKind, WindowedFft,
+    db_to_power, power_to_db, smoothing_weight,
 };
 use crate::util::{Finite, lerp};
 use crate::visuals::Configurable;
@@ -118,7 +118,7 @@ impl SpectrumProcessor {
     fn rebuild_fft(&mut self) {
         let fft_size = self.config.fft_size.get();
         self.fft = Some(WindowedFft::new(self.config.window, fft_size));
-        self.queues = std::array::from_fn(|_| HopQueue::new(DcHistory::new(fft_size)));
+        self.queues = std::array::from_fn(|_| HopQueue::new(fft_size));
         self.reset_buffers();
     }
 

@@ -241,7 +241,7 @@ visual_settings!(SpectrumSettings from SpectrumConfig {
 
 visual_settings!(SpectrogramSettings from SpectrogramConfig {
     fft_size: FftSize, hop_size: NonZeroUsize, window: WindowKind, use_reassignment: bool,
-    source: Channel,
+    use_hilbert: bool, source: Channel,
 } extra {
     frequency_scale: FrequencyScale = FrequencyScale::default(),
     floor_db: NegativeDb = NegativeDb::must(-120.0),

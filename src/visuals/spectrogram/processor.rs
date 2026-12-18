@@ -3,15 +3,16 @@
 
 use crate::dsp::{AudioBlock, SampleRate};
 use crate::util::audio::{
-    Channel, DB_FLOOR, DcHistory, FftSize, HopQueue, RealFftPair, WindowKind, WindowedFft,
-    dc_power_scale, kaiser, normalized_blackman_harris, power_to_db, weighted_mean,
+    Channel, DB_FLOOR, FftSize, HopQueue, RealFftPair, WindowKind, WindowedFft, dc_power_scale,
+    kaiser, mean_f32, power_to_db,
 };
 use crate::visuals::Configurable;
 use bytemuck::{Pod, Zeroable};
+use realfft::{RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 use std::num::NonZeroUsize;
-use std::ops::Range;
+use std::ops::{AddAssign, Mul, Range};
 use std::sync::Arc;
 
 #[repr(C)]
@@ -32,6 +33,7 @@ crate::macros::default_struct! {
         pub source: Channel = Channel::Mid,
         pub history_length: usize = 0,
         pub use_reassignment: bool = true,
+        pub use_hilbert: bool = false,
     }
 }
 
@@ -47,33 +49,77 @@ pub(super) const CLASSIC_DB_STORE_RANGE: f32 = CLASSIC_DB_STORE_HI - CLASSIC_DB_
 // Linear-power equivalent of util::audio::DB_FLOOR.
 const ANALYSIS_FLOOR_POWER: f32 = 1e-14;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Classic,
+    Real,
+    Analytic,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Layout {
+    mode: Mode,
+    window: WindowKind,
+    fft_size: usize,
+    edge_bins: usize,
+    read_len: usize,
+    lookahead: usize,
+}
+
+impl SpectrogramConfig {
+    fn layout(self) -> Layout {
+        let fft_size = self.fft_size.get();
+        let (mode, read_len, lookahead) = if !self.use_reassignment {
+            (Mode::Classic, fft_size, fft_size / 2)
+        } else if self.use_hilbert {
+            let reach = hilbert_reach(self.fft_size, self.sample_rate);
+            (Mode::Analytic, 4 * (reach + 1), reach)
+        } else {
+            (Mode::Real, fft_size + 2, 0)
+        };
+        let edge_bins = if mode == Mode::Analytic {
+            self.window.main_lobe_half_width().min((fft_size - 2) / 4)
+        } else {
+            0
+        };
+        Layout {
+            mode,
+            window: self.window,
+            fft_size,
+            edge_bins,
+            read_len,
+            lookahead,
+        }
+    }
+}
+
 enum Analysis {
     Classic(WindowedFft),
     Reassigned(Box<Reassignment>),
 }
 
+enum ReassignmentFft {
+    Real {
+        fft: Arc<dyn RealToComplex<f32>>,
+        input: Vec<f32>,
+    },
+    Analytic {
+        fft: Arc<dyn Fft<f32>>,
+        quadrature: Quadrature,
+    },
+}
+
 struct Reassignment {
-    analysis: Arc<dyn Fft<f32>>,
-    fft_size: usize,
-    // Samples a column reads, including the history for the DC estimate.
+    transform: ReassignmentFft,
     read_len: usize,
-    // Avoids low-bin pollution from the real signal's negative-frequency mirror.
-    quadrature: Quadrature,
-    // Blackman-Harris weights summing to one; tones leak into this mean far less than a plain one.
-    dc_weights: Vec<f32>,
-    // Bins past DC and Nyquist that the main lobes of tones near them reach; no bin is read twice.
+    fft_size: usize,
     edge_bins: usize,
-    // N + 2 taps from one sample before the window: the window smoothed by [1/4, 1/2, 1/4]
-    // and its central difference, both centered on it. A tone at any offset w from a bin
-    // gives a derivative transform of exactly 2j tan(w / 2) times the base transform.
     base_window: Vec<f32>,
     derivative_window: Vec<f32>,
     time_weighted_window: Vec<f32>,
-    // Reassigned times the window can hold, in samples from its weighted center.
     time_support: [f32; 2],
     spectra: Vec<Complex32>,
     scratch: Vec<Complex32>,
-    // Tones appear once, at twice their amplitude, so the DC scale fits every bin.
     bin_scale: f32,
     power_scale: f32,
 }
@@ -155,13 +201,13 @@ pub struct SpectrogramUpdate {
     pub new_columns: Vec<SpectrogramColumn>,
 }
 
-crate::macros::default_struct! {
-    pub struct SpectrogramProcessor {
-        config: SpectrogramConfig = SpectrogramConfig::default(),
-        analysis: Option<Analysis> = None,
-        audio: HopQueue = HopQueue::default(),
-        reset: bool = true,
-    }
+#[derive(Default)]
+pub struct SpectrogramProcessor {
+    config: SpectrogramConfig,
+    analysis: Option<(Layout, Analysis)>,
+    audio: HopQueue,
+    frame: u64,
+    next_frame: Option<u64>,
 }
 
 impl SpectrogramProcessor {
@@ -174,48 +220,80 @@ impl SpectrogramProcessor {
 
     pub fn reset_audio(&mut self) {
         self.audio.clear();
-        self.reset = true;
+        self.next_frame = None;
     }
 
     pub(in crate::visuals) fn has_buffered_signal(&self) -> bool {
         self.audio.has_signal()
     }
 
-    // (read length, lookahead). Allow at least half a window on each side for smoothing and
-    // the Hilbert kernel. For low tones, aim for the default lookahead in seconds, capped at
-    // two windows. Reading twice the kernel span keeps tones it passes out of the DC estimate.
-    fn hilbert_layout(window_size: usize, sample_rate: SampleRate) -> (usize, usize) {
-        let target =
-            sample_rate.hz() / SampleRate::DEFAULT.hz() * (DEFAULT_SPECTROGRAM_FFT_SIZE / 2) as f32;
-        let lookahead = (target as usize).clamp(window_size.div_ceil(2), 2 * window_size);
-        (4 * lookahead, lookahead)
-    }
-
-    fn rebuild_fft(&mut self) {
-        self.analysis = Some(Analysis::new(self.config, &mut self.audio));
-    }
-
     pub fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<SpectrogramUpdate> {
         self.set_config_field(|config| &mut config.sample_rate, block.sample_rate);
         let config = self.config;
-        let analysis = self
+        let frames = block.frame_count();
+        self.frame += frames as u64;
+        let layout = config.layout();
+        let available = self
+            .audio
+            .push_retaining(block.projected_frames(config.source), layout.read_len);
+
+        let switch = self
             .analysis
-            .get_or_insert_with(|| Analysis::new(config, &mut self.audio));
-        self.audio.push(block.projected_frames(config.source));
-        let new_columns = analysis.ready_columns(&mut self.audio, &config);
-        (!new_columns.is_empty()).then(|| SpectrogramUpdate {
-            fft_size: analysis.fft_size(),
-            points_per_column: analysis.points_per_column(),
+            .as_ref()
+            .is_none_or(|(active, _)| *active != layout)
+            && (self.next_frame.is_none() || available >= layout.read_len);
+        if switch {
+            let dc_windows = if layout.mode == Mode::Analytic { 1 } else { 4 };
+            self.audio
+                .retune(layout.read_len - 1 + frames, dc_windows * layout.read_len);
+            self.analysis = Some((layout, Analysis::new(layout)));
+        }
+        let (layout, analysis) = self.analysis.as_mut().unwrap();
+        let read_len = layout.read_len;
+        let hop = config.hop_size.get() as u64;
+        let extra = self.audio.len().checked_sub(read_len)?;
+        let end = self.frame - layout.lookahead as u64;
+        let reset = switch || self.next_frame.is_none();
+        let next = if reset {
+            end - extra as u64
+        } else {
+            self.next_frame.unwrap()
+        };
+        if end < next {
+            self.audio.keep_last(read_len - 1);
+            return None;
+        }
+        let ready = (end - next) / hop + 1;
+        let points_per_column = layout.fft_size / 2 + 1 + 2 * layout.edge_bins;
+        let (kind, scale) = match analysis {
+            Analysis::Classic(_) => (ColumnKind::Classic, 1.0),
+            Analysis::Reassigned(r) => (ColumnKind::Reassigned, r.power_scale),
+        };
+        let capacity = history_columns(kind, points_per_column as u32, config.history_length);
+        let skip = ready.saturating_sub(u64::from(capacity));
+        let new_columns = (skip..ready)
+            .map(|index| {
+                let frame = next + index * hop;
+                self.audio.keep_last(read_len + (end - frame) as usize);
+                analysis.column(
+                    &mut self.audio,
+                    frame,
+                    config.hop_size.get(),
+                    block.sample_rate,
+                )
+            })
+            .collect();
+        self.next_frame = Some(next.saturating_add(ready.saturating_mul(hop)));
+        self.audio.keep_last(read_len - 1);
+        Some(SpectrogramUpdate {
+            fft_size: layout.fft_size,
+            points_per_column,
             hop_size: config.hop_size.get(),
-            sample_rate: config.sample_rate,
-            ring_capacity: history_columns(
-                new_columns[0].kind(),
-                analysis.points_per_column() as u32,
-                config.history_length,
-            ),
-            reset: std::mem::take(&mut self.reset),
-            reassigned_power_scale: analysis.power_scale(),
-            edge_delay: analysis.edge_delay(config.fft_size.get()),
+            sample_rate: block.sample_rate,
+            ring_capacity: capacity,
+            reset,
+            reassigned_power_scale: scale,
+            edge_delay: layout.lookahead,
             new_columns,
         })
     }
@@ -229,145 +307,71 @@ impl Configurable for SpectrogramProcessor {
     }
 
     fn update_config(&mut self, cfg: SpectrogramConfig) {
-        let prev = self.config;
-        self.config = cfg;
-
-        let rate_changed = prev.sample_rate != cfg.sample_rate;
-        let hop_changed = prev.hop_size != cfg.hop_size;
-        let rebuild = prev.fft_size != cfg.fft_size
-            || prev.window != cfg.window
-            || prev.use_reassignment != cfg.use_reassignment
-            || (hop_changed && cfg.use_reassignment)
-            || rate_changed;
-
-        if rebuild && self.analysis.is_some() {
-            self.rebuild_fft();
-        }
-        if rate_changed || prev.source != cfg.source {
+        if self.config.sample_rate != cfg.sample_rate
+            || self.config.source != cfg.source
+            || self.config.hop_size != cfg.hop_size
+        {
             self.reset_audio();
         }
-        if hop_changed {
-            self.audio.clear_debt();
-        }
-        self.reset |= rebuild || hop_changed;
+        self.config = cfg;
     }
 }
 
 impl Analysis {
-    // Also retunes `audio` to the history the analysis reads.
-    fn new(config: SpectrogramConfig, audio: &mut HopQueue) -> Self {
-        let window_size = config.fft_size.get();
-        if config.use_reassignment {
-            let reassignment = Reassignment::new(config);
-            // Reassignment estimates DC over the samples each column reads.
-            audio.retune(DcHistory::default(), 2 * reassignment.read_len);
-            Self::Reassigned(Box::new(reassignment))
-        } else {
-            audio.retune(DcHistory::new(window_size), 2 * window_size);
-            Self::Classic(WindowedFft::new(config.window, window_size))
+    fn new(layout: Layout) -> Self {
+        match layout.mode {
+            Mode::Classic => Self::Classic(WindowedFft::new(layout.window, layout.fft_size)),
+            Mode::Real | Mode::Analytic => Self::Reassigned(Box::new(Reassignment::new(layout))),
         }
     }
 
-    fn fft_size(&self) -> usize {
-        match self {
-            Self::Classic(fft) => fft.fft_len(),
-            Self::Reassigned(reassignment) => reassignment.fft_size,
-        }
-    }
-
-    fn points_per_column(&self) -> usize {
-        match self {
-            Self::Classic(fft) => fft.bins(),
-            Self::Reassigned(reassignment) => reassignment.points_per_column(),
-        }
-    }
-
-    fn power_scale(&self) -> f32 {
-        match self {
-            Self::Classic(_) => 1.0,
-            Self::Reassigned(reassignment) => reassignment.power_scale,
-        }
-    }
-
-    fn edge_delay(&self, window_size: usize) -> usize {
-        match self {
-            Self::Classic(_) => window_size / 2,
-            Self::Reassigned(r) => r.quadrature.reach,
-        }
-    }
-
-    fn ready_columns(
+    fn column(
         &mut self,
         audio: &mut HopQueue,
-        config: &SpectrogramConfig,
-    ) -> Vec<SpectrogramColumn> {
-        let window_size = config.fft_size.get();
-        let hop_size = config.hop_size.get();
-        let points = self.points_per_column();
-        let (kind, read_len) = match self {
-            Self::Reassigned(reassignment) => (ColumnKind::Reassigned, reassignment.read_len),
-            Self::Classic(_) => (ColumnKind::Classic, window_size),
-        };
-
-        let ready = audio.ready_windows(read_len, config.hop_size);
-        let retained = history_columns(kind, points as u32, config.history_length);
-        let skip = ready.saturating_sub(retained as usize);
-        let mut output = Vec::with_capacity(ready.min(retained as usize));
-        audio.advance(skip.saturating_mul(hop_size));
-
-        for column in skip..ready {
-            let silent = !audio.has_signal();
-            let col = match self {
-                Self::Reassigned(_) if silent => SpectrogramColumn::Reassigned(Vec::new()),
-                Self::Classic(_) if silent => SpectrogramColumn::Classic(Vec::new()),
-                Self::Reassigned(r) => {
-                    let position = audio.position();
-                    let audio = audio.samples();
-                    let taps = r.taps();
-                    // Later columns of the batch share blocks while no taps lie between.
-                    let ahead = if hop_size <= taps.len() {
-                        ready - 1 - column
-                    } else {
-                        0
-                    };
-                    let last = taps.end - 1 + ahead * hop_size;
-                    let imag = r.quadrature.window(audio, position, taps.clone(), last);
-                    let analytic = [&audio[taps], imag];
-                    let dc = weighted_mean(&r.dc_weights, &audio[..read_len]);
-                    let (base, auxiliary) = r.spectra.split_at_mut(r.fft_size);
-                    let (derivative, time_weighted) = auxiliary.split_at_mut(r.fft_size);
-                    apply_complex_window(analytic, dc, &r.base_window, base);
-                    apply_complex_window(analytic, dc, &r.derivative_window, derivative);
-                    apply_complex_window(analytic, dc, &r.time_weighted_window, time_weighted);
-                    r.analysis
-                        .process_with_scratch(&mut r.spectra, &mut r.scratch);
-                    SpectrogramColumn::Reassigned(r.points(config))
-                }
-                Self::Classic(fft) => SpectrogramColumn::Classic(
-                    fft.powers(audio)
-                        .iter()
-                        .map(|&power| pack_classic_db(power_to_db(power, DB_FLOOR)))
-                        .collect(),
-                ),
-            };
-
-            output.push(col);
-            audio.advance(hop_size);
+        frame: u64,
+        hop: usize,
+        rate: SampleRate,
+    ) -> SpectrogramColumn {
+        match self {
+            Self::Reassigned(_) if !audio.has_signal() => SpectrogramColumn::Reassigned(Vec::new()),
+            Self::Classic(_) if !audio.has_signal() => SpectrogramColumn::Classic(Vec::new()),
+            Self::Reassigned(r) => SpectrogramColumn::Reassigned(r.column(audio, frame, hop, rate)),
+            Self::Classic(fft) => SpectrogramColumn::Classic(
+                fft.powers(audio)
+                    .iter()
+                    .map(|&power| pack_classic_db(power_to_db(power, DB_FLOOR)))
+                    .collect(),
+            ),
         }
-        output
     }
 }
 
 impl Reassignment {
-    fn new(config: SpectrogramConfig) -> Self {
-        let window_size = config.fft_size.get();
-        let fft_size = window_size;
-        let window = config.window.coefficients(window_size);
-        let (read_len, lookahead) =
-            SpectrogramProcessor::hilbert_layout(window_size, config.sample_rate);
-        let analysis = FftPlanner::new().plan_fft_forward(fft_size);
+    fn new(layout: Layout) -> Self {
+        let fft_size = layout.fft_size;
+        let window = layout.window.coefficients(fft_size);
+        let mut bin_scale = dc_power_scale(&window);
+        let (transform, bins, scratch_len) = if layout.mode == Mode::Analytic {
+            let fft = FftPlanner::new().plan_fft_forward(fft_size);
+            let scratch_len = fft.get_inplace_scratch_len();
+            let transform = ReassignmentFft::Analytic {
+                fft,
+                quadrature: Quadrature::new(layout.lookahead),
+            };
+            (transform, fft_size, scratch_len)
+        } else {
+            bin_scale *= 4.0;
+            let fft = RealFftPlanner::new().plan_fft_forward(fft_size);
+            let scratch_len = fft.get_scratch_len();
+            let input = fft.make_input_vec();
+            (
+                ReassignmentFft::Real { fft, input },
+                fft_size / 2 + 1,
+                scratch_len,
+            )
+        };
         let h = |tap: usize| window.get(tap.wrapping_sub(2)).copied().unwrap_or(0.0);
-        let (base_window, derivative_window): (Vec<_>, Vec<_>) = (0..window_size + 2)
+        let (base_window, derivative_window): (Vec<_>, Vec<_>) = (0..fft_size + 2)
             .map(|n| {
                 let [a, b, c] = [n, n + 1, n + 2].map(h);
                 (0.25 * (a + c) + 0.5 * b, 0.5 * (a - c))
@@ -376,15 +380,13 @@ impl Reassignment {
         let (time_weighted_window, time_support) = compute_time_weighted(&base_window);
         Self {
             fft_size,
-            read_len,
-            quadrature: Quadrature::new(lookahead, config.hop_size.get().min(base_window.len())),
-            dc_weights: normalized_blackman_harris(read_len),
-            edge_bins: config.window.main_lobe_half_width().min((fft_size - 2) / 4),
+            read_len: layout.read_len,
+            transform,
+            edge_bins: layout.edge_bins,
             power_scale: reassigned_power_scale(&base_window, fft_size),
-            bin_scale: dc_power_scale(&window),
-            spectra: vec![Complex32::ZERO; fft_size * 3],
-            scratch: vec![Complex32::ZERO; analysis.get_inplace_scratch_len()],
-            analysis,
+            bin_scale,
+            spectra: vec![Complex32::ZERO; bins * 3],
+            scratch: vec![Complex32::ZERO; scratch_len],
             base_window,
             derivative_window,
             time_weighted_window,
@@ -392,54 +394,79 @@ impl Reassignment {
         }
     }
 
-    fn taps(&self) -> Range<usize> {
-        let end = self.read_len - self.quadrature.reach;
-        end - self.base_window.len()..end
+    fn column(
+        &mut self,
+        audio: &mut HopQueue,
+        frame: u64,
+        hop: usize,
+        rate: SampleRate,
+    ) -> Vec<SpectrogramPoint> {
+        self.compute_spectra(audio, frame);
+        let center = self.base_window.len() as f32 * 0.5;
+        self.points(rate, |t| (t - center) / hop as f32)
     }
 
-    fn points_per_column(&self) -> usize {
-        self.fft_size / 2 + 1 + 2 * self.edge_bins
+    fn compute_spectra(&mut self, audio: &mut HopQueue, frame: u64) {
+        let (audio, dc) = audio.window(self.read_len);
+        let dc = dc.unwrap_or_else(|| mean_f32(&audio[..self.read_len]));
+        let windows = [
+            &self.base_window,
+            &self.derivative_window,
+            &self.time_weighted_window,
+        ];
+        let bins = self.spectra.len() / 3;
+        let outputs = self.spectra.chunks_exact_mut(bins);
+        match &mut self.transform {
+            ReassignmentFft::Real { fft, input } => {
+                for (window, output) in windows.into_iter().zip(outputs) {
+                    apply_window(audio.iter().map(|&re| re - dc), window, input);
+                    fft.process_with_scratch(input, output, &mut self.scratch)
+                        .expect("internally sized FFT buffers");
+                }
+            }
+            ReassignmentFft::Analytic { fft, quadrature } => {
+                let end = self.read_len - quadrature.reach;
+                let taps = end - self.base_window.len()..end;
+                let imag = quadrature.window(audio, frame, taps.clone());
+                let analytic = std::iter::zip(&audio[taps], imag)
+                    .map(|(&re, &im)| Complex32::new(re - dc, im));
+                for (window, output) in windows.into_iter().zip(outputs) {
+                    apply_window(analytic.clone(), window, output);
+                }
+                fft.process_with_scratch(&mut self.spectra, &mut self.scratch);
+            }
+        }
     }
 
-    fn points(&self, config: &SpectrogramConfig) -> Vec<SpectrogramPoint> {
-        let sample_rate = config.sample_rate.hz();
+    fn points(&self, rate: SampleRate, offset: impl Fn(f32) -> f32) -> Vec<SpectrogramPoint> {
+        let sample_rate = rate.hz();
         let bin_hz = sample_rate / self.fft_size as f32;
         let max_hz = sample_rate * 0.5;
         let inv_2pi = sample_rate / core::f32::consts::TAU;
-        let inv_hop = 1.0 / config.hop_size.get() as f32;
-        // Anchor the end of the smoothed window at the live edge. Only the Hilbert kernel's
-        // reach delays the image.
-        let latency_hops = (self.base_window.len() / 2) as f32 * inv_hop;
         let mut points = Vec::new();
-        let (spectrum, auxiliary) = self.spectra.split_at(self.fft_size);
-        let (derivative_spectrum, time_weighted_spectrum) = auxiliary.split_at(self.fft_size);
+        let bins = self.spectra.len() / 3;
+        let (spectrum, auxiliary) = self.spectra.split_at(bins);
+        let (derivative, weighted) = auxiliary.split_at(bins);
         let [earliest, latest] = self.time_support;
 
         let edge = self.edge_bins as isize;
         let nyquist = (self.fft_size / 2) as isize;
-        // An edge bin only holds the main lobes of tones near the edge it guards.
         let edge_reach = 2.0 * edge as f32 * bin_hz;
         for k in -edge..=nyquist + edge {
             let i = if k < 0 { k + self.fft_size as isize } else { k } as usize;
             let base = spectrum[i];
-            // keep power calculations in f32 for performance. I'm
-            // willing to accept possible overflow with finite input.
             let pow = base.norm_sqr();
             let scaled_power = pow * self.bin_scale;
             if scaled_power < ANALYSIS_FLOOR_POWER {
                 continue;
             }
 
-            let d = derivative_spectrum[i];
-            let t = time_weighted_spectrum[i];
             let inv_pow = 1.0 / pow;
-            // No sample lies outside the window; such times come from near-zeros of the STFT.
-            let time = (t.re * base.re + t.im * base.im) * inv_pow;
+            let time = (weighted[i] * base.conj()).re * inv_pow;
             if !(earliest..=latest).contains(&time) {
                 continue;
             }
-            let x = 0.5 * (d.im * base.re - d.re * base.im) * inv_pow;
-            // atan to f32 precision; most points lie near their bin, where the series suffices.
+            let x = 0.5 * (derivative[i] * base.conj()).im * inv_pow;
             let d_omega = 2.0
                 * if x.abs() < 0.02 {
                     x - x * x * x * (1.0 / 3.0)
@@ -455,10 +482,10 @@ impl Reassignment {
             }
 
             if points.is_empty() {
-                points.reserve(self.points_per_column());
+                points.reserve((nyquist + 2 * edge + 1) as usize);
             }
             points.push(SpectrogramPoint {
-                time_offset: time * inv_hop - latency_hops,
+                time_offset: offset(time),
                 freq_hz,
                 power: scaled_power,
             });
@@ -468,27 +495,27 @@ impl Reassignment {
     }
 }
 
-// The analytic signal's imaginary part: the queue's samples through a Kaiser-tapered Hilbert
-// kernel. Beta 8 keeps the images of tones over two bins from DC or Nyquist about 85 dB down, and
-// impulse times within a sample. Successive windows overlap, so values are kept while windows
-// read them, and overlap-save blocks compute only those each hop reveals.
+pub(crate) fn hilbert_reach(fft_size: FftSize, sample_rate: SampleRate) -> usize {
+    let window = fft_size.get();
+    let target =
+        sample_rate.hz() / SampleRate::DEFAULT.hz() * (DEFAULT_SPECTROGRAM_FFT_SIZE / 2) as f32;
+    let half = (target as usize).clamp(window.div_ceil(2), 2 * window);
+    half - 1
+}
+
 struct Quadrature {
     fft: RealFftPair,
     reach: usize,
-    // The kernel's spectrum, odd and so imaginary, with the inverse's scale folded in.
     gains: Vec<f32>,
-    // Values from the queue's stream position `start` on.
     values: Vec<f32>,
     start: u64,
 }
 
 impl Quadrature {
-    // Blocks fit `outputs` values at the shortest even length of 2^k, 3 * 2^k or 9 * 2^k, which
-    // the FFT handles fast.
-    fn new(half: usize, outputs: usize) -> Self {
-        let reach = half - 1;
-        let needed = outputs + 2 * reach;
-        let lengths = [2, 6, 18].map(|unit| needed.div_ceil(unit).next_power_of_two() * unit);
+    fn new(reach: usize) -> Self {
+        let half = reach + 1;
+        let needed = 2 * reach + half.div_ceil(8);
+        let lengths = [2, 6, 18].map(|n| needed.div_ceil(n).next_power_of_two() * n);
         let len = lengths.into_iter().fold(usize::MAX, usize::min);
         let mut fft = RealFftPair::new(len);
         let kernel = fft.signal();
@@ -498,34 +525,32 @@ impl Quadrature {
             kernel[tap] = value;
             kernel[len - tap] = -value;
         }
+        let gains = fft
+            .forward()
+            .iter()
+            .map(|bin| 2.0 * bin.im / len as f32)
+            .collect();
         Self {
-            gains: fft
-                .forward()
-                .iter()
-                .map(|bin| 2.0 * bin.im / len as f32)
-                .collect(),
             fft,
             reach,
+            gains,
             values: Vec::new(),
             start: 0,
         }
     }
 
-    // Values for the queue's samples `taps`, also computing those after them through `last`.
-    // `audio` holds the kernel's reach either side, and its head is at stream position `head`.
-    fn window(&mut self, audio: &[f32], head: u64, taps: Range<usize>, last: usize) -> &[f32] {
-        // Positions only grow, so values no window reads again lead. They go only before more
-        // are computed, so a batch's columns don't each shift the rest.
-        let first = head + taps.start as u64;
-        let mut stale = (first - self.start).min(self.values.len() as u64) as usize;
+    fn window(&mut self, audio: &[f32], frame: u64, taps: Range<usize>) -> &[f32] {
+        let first = frame - taps.len() as u64;
+        let stale = (first - self.start).min(self.values.len() as u64) as usize;
         let mut next = taps.start + self.values.len() - stale;
-        if next <= last {
-            self.values.drain(..stale);
-            (self.start, stale) = (first, 0);
+        if next >= taps.end {
+            return &self.values[stale..][..taps.len()];
         }
-        while next <= last {
-            let fft = &mut self.fft;
-            let count = (last + 1 - next).min(fft.len() - 2 * self.reach);
+        self.values.drain(..stale);
+        self.start = first;
+        let (fft, end) = (&mut self.fft, audio.len() - self.reach);
+        while next < end {
+            let count = (end - next).min(fft.len() - 2 * self.reach);
             let input = &audio[next - self.reach..next + count + self.reach];
             let (block, padding) = fft.signal().split_at_mut(input.len());
             block.copy_from_slice(input);
@@ -534,23 +559,22 @@ impl Quadrature {
             for (bin, &gain) in spectrum.iter_mut().zip(&self.gains) {
                 *bin = Complex32::new(-bin.im * gain, bin.re * gain);
             }
-            // An odd kernel passes neither DC nor Nyquist, even where a bin overflowed.
             let nyquist = spectrum.len() - 1;
             (spectrum[0], spectrum[nyquist]) = (Complex32::ZERO, Complex32::ZERO);
             self.values
                 .extend_from_slice(&fft.inverse()[self.reach..][..count]);
             next += count;
         }
-        &self.values[stale..][..taps.len()]
+        &self.values[..taps.len()]
     }
 }
 
-// Taps past the output wrap around, as the FFT is circular.
-fn apply_complex_window([re, im]: [&[f32]; 2], dc: f32, window: &[f32], output: &mut [Complex32]) {
-    let analytic = std::iter::zip(re, im).map(|(&re, &im)| Complex32::new(re - dc, im));
-    let mut windowed = analytic
-        .zip(window)
-        .map(|(sample, &weight)| sample * weight);
+fn apply_window<T: AddAssign + Mul<f32, Output = T>>(
+    samples: impl Iterator<Item = T>,
+    window: &[f32],
+    output: &mut [T],
+) {
+    let mut windowed = samples.zip(window).map(|(sample, &weight)| sample * weight);
     for (out, value) in output.iter_mut().zip(windowed.by_ref()) {
         *out = value;
     }
@@ -559,15 +583,8 @@ fn apply_complex_window([re, im]: [&[f32]; 2], dc: f32, window: &[f32], output: 
     }
 }
 
-// Center on the weights' mean index, which is the window's; also returns the times they hold.
 fn compute_time_weighted(weights: &[f32]) -> (Vec<f32>, [f32; 2]) {
-    let (weighted, sum) = weights
-        .iter()
-        .enumerate()
-        .fold((0.0, 0.0), |(m, s), (i, &w)| {
-            (m + i as f64 * f64::from(w), s + f64::from(w))
-        });
-    let center = (weighted / sum) as f32;
+    let center = weights.len() as f32 * 0.5;
     let weighted = weights
         .iter()
         .enumerate()
@@ -584,11 +601,15 @@ pub(super) mod tests {
     use crate::util::audio::{sine_wave, white_noise};
     use std::assert_matches;
 
-    fn process_samples(cfg: SpectrogramConfig, samples: &[f32]) -> SpectrogramUpdate {
-        let mut processor = SpectrogramProcessor::new(cfg);
+    pub fn feed(processor: &mut SpectrogramProcessor, samples: &[f32]) -> SpectrogramUpdate {
+        let rate = processor.config().sample_rate;
         processor
-            .process_block(&AudioBlock::fallback(samples, 1, cfg.sample_rate))
+            .process_block(&AudioBlock::fallback(samples, 1, rate))
             .expect("expected snapshot")
+    }
+
+    pub fn process_samples(cfg: SpectrogramConfig, samples: &[f32]) -> SpectrogramUpdate {
+        feed(&mut SpectrogramProcessor::new(cfg), samples)
     }
 
     fn process_sine(cfg: SpectrogramConfig, freq: f32, samples: usize) -> SpectrogramUpdate {
@@ -605,9 +626,11 @@ pub(super) mod tests {
         }
     }
 
-    // Samples a reassigned column reads at the default rate, which is more than its window.
-    fn block_len(fft_size: usize) -> usize {
-        SpectrogramProcessor::hilbert_layout(fft_size, SampleRate::DEFAULT).0
+    pub fn modes(size: usize, hop: usize) -> [SpectrogramConfig; 3] {
+        let real = cfg(size, hop, true);
+        let mut analytic = real;
+        analytic.use_hilbert = true;
+        [cfg(size, hop, false), real, analytic]
     }
 
     fn peak_point(points: &[SpectrogramPoint]) -> &SpectrogramPoint {
@@ -652,41 +675,33 @@ pub(super) mod tests {
 
     #[test]
     fn switching_analysis_modes_rebuilds_the_active_buffers() {
-        let mut processor = SpectrogramProcessor::new(cfg(64, 16, true));
-        let mut config = processor.config();
-        config.use_reassignment = false;
-        processor.update_config(config);
-        let classic = processor
-            .process_block(&AudioBlock::fallback(&[0.25; 64], 1, config.sample_rate))
-            .expect("expected classic snapshot");
+        let mut p = SpectrogramProcessor::new(cfg(64, 16, true));
+        let samples = sine_wave(6000.0, SampleRate::DEFAULT.hz(), 512, 1.0);
+        for (hilbert, audio, delay) in [(false, &samples[..66], 0), (true, &samples[66..], 127)] {
+            p.set_config_field(|c| &mut c.use_hilbert, hilbert);
+            let update = feed(&mut p, audio);
+            assert!(update.reset);
+            assert_eq!(update.edge_delay, delay);
+            let points = reassigned_points(&update.new_columns[0]);
+            assert!((peak_point(points).freq_hz - 6000.0).abs() < 0.01);
+            let power = points.iter().map(|p| p.power).sum::<f32>() * update.reassigned_power_scale;
+            assert!((power - 1.0).abs() < 0.01, "deposited {power} power");
+        }
+        p.set_config_field(|c| &mut c.use_reassignment, false);
+        let classic = feed(&mut p, &samples[..64]);
+        assert!(classic.reset);
         assert_matches!(classic.new_columns[0], SpectrogramColumn::Classic(_));
-
-        config.use_reassignment = true;
-        processor.update_config(config);
-        processor.reset_audio();
-        let samples = vec![0.25; block_len(64)];
-        let reassigned = processor
-            .process_block(&AudioBlock::fallback(&samples, 1, config.sample_rate))
-            .expect("expected reassigned snapshot");
-        assert_matches!(reassigned.new_columns[0], SpectrogramColumn::Reassigned(_));
+        p.set_config_field(|c| &mut c.use_hilbert, false);
+        assert!(!feed(&mut p, &samples[..16]).reset);
     }
 
     #[test]
     fn detects_sine_frequency_peak() {
-        let cfg = SpectrogramConfig {
-            history_length: 8,
-            window: WindowKind::Hann,
-            ..cfg(1024, 512, false)
-        };
+        let cfg = cfg(1024, 512, false);
         let freq = 200.0 * cfg.sample_rate.hz() / cfg.fft_size.get() as f32;
         let update = process_sine(cfg, freq, 2048);
         let mags = classic_mags(update.new_columns.last().unwrap());
-        let idx = mags
-            .iter()
-            .enumerate()
-            .max_by_key(|&(_, &db)| db)
-            .unwrap()
-            .0;
+        let (idx, _) = mags.iter().enumerate().max_by_key(|&(_, db)| db).unwrap();
 
         assert_eq!(mags.len(), cfg.fft_size.get() / 2 + 1);
         assert_eq!(idx, 200);
@@ -695,14 +710,13 @@ pub(super) mod tests {
 
     #[test]
     fn configured_sources_match_projected_input() {
-        let mono = sine_wave(3000.0, SampleRate::DEFAULT.hz(), block_len(64) + 128, 1.0);
+        let mono = sine_wave(3000.0, SampleRate::DEFAULT.hz(), 640, 1.0);
         let stereo: Vec<_> = mono
             .iter()
             .flat_map(|&sample| [sample, -0.5 * sample])
             .collect();
 
-        for use_reassignment in [false, true] {
-            let config = cfg(64, 16, use_reassignment);
+        for config in modes(64, 16) {
             for (source, mono_gain, stereo_gain) in [
                 (Channel::Left, 1.0, 1.0),
                 (Channel::Right, 1.0, -0.5),
@@ -733,27 +747,25 @@ pub(super) mod tests {
 
     #[test]
     fn source_changes_discard_pending_audio_and_reset_history() {
-        let samples: Vec<_> = sine_wave(3000.0, SampleRate::DEFAULT.hz(), block_len(64) + 128, 1.0)
+        let samples: Vec<_> = sine_wave(3000.0, SampleRate::DEFAULT.hz(), 640, 1.0)
             .into_iter()
             .flat_map(|sample| [sample, 0.0])
             .collect();
         let block = AudioBlock::fallback(&samples, 2, SampleRate::DEFAULT);
 
-        for use_reassignment in [false, true] {
-            for hop_size in [16, 256] {
-                let mut config = cfg(64, hop_size, use_reassignment);
+        for hop in [16, 256] {
+            for mut config in modes(64, hop) {
                 let mut processor = SpectrogramProcessor::new(config);
                 assert!(processor.process_block(&block).unwrap().reset);
-                assert!(processor.has_buffered_signal() || processor.audio.debt() > 0);
+                assert!(processor.has_buffered_signal());
 
                 config.history_length += 1;
                 processor.update_config(config);
-                assert!(!processor.reset);
+                assert!(!processor.process_block(&block).unwrap().reset);
 
                 config.source = Channel::Right;
                 processor.update_config(config);
                 assert_eq!(processor.audio.len(), 0);
-                assert_eq!(processor.audio.debt(), 0);
                 assert!(!processor.has_buffered_signal());
 
                 let update = processor
@@ -766,7 +778,6 @@ pub(super) mod tests {
                         .iter()
                         .all(SpectrogramColumn::is_quiescent)
                 );
-                assert!(!processor.reset);
             }
         }
     }
@@ -827,46 +838,55 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn fft_rebuild_keeps_newest_pending_audio() {
-        let mut p = SpectrogramProcessor::new(cfg(64, 16, false));
-        p.rebuild_fft();
-        let samples = Vec::from_fn(200, |i| i as f32);
-        p.audio.push(samples.iter().copied());
-        let mut next = p.config();
-        next.fft_size = FftSize::must(16);
-        p.update_config(next);
+    fn fft_changes_keep_scrolling_and_switch_on_the_first_full_window() {
+        for config in modes(1024, 256) {
+            let mut large = config;
+            large.fft_size = FftSize::must(16384);
+            let mut p = SpectrogramProcessor::new(config);
+            let first = config.layout().read_len;
+            let full = large.layout().read_len;
+            let samples = white_noise(full + 384);
+            feed(&mut p, &samples[..first]);
+            p.update_config(large);
+            for chunk in samples[first..full - 256].chunks(256) {
+                let snap = feed(&mut p, chunk);
+                assert!(!snap.reset);
+                assert_eq!((snap.fft_size, snap.new_columns.len()), (1024, 1));
+            }
+            let switched = feed(&mut p, &samples[full - 256..full]);
+            assert!(switched.reset);
+            assert_eq!(switched.fft_size, 16384);
+            let expected = process_samples(p.config(), &samples[..full]);
+            assert_eq!(switched.new_columns, expected.new_columns);
 
-        assert_eq!(p.audio.samples(), &samples[168..]);
+            p.update_config(config);
+            let small = feed(&mut p, &samples[full..=full]);
+            assert_eq!(small.fft_size, 1024);
+            if !config.use_reassignment {
+                let expected = process_samples(config, &samples[1..=full]).new_columns;
+                assert_eq!(small.new_columns, *expected.last_chunk::<1>().unwrap());
+            }
+        }
     }
 
     #[test]
     fn silent_input_advances_transparent_columns() {
-        let samples = vec![0.0; block_len(64) + 256];
-
-        let classic = process_samples(cfg(64, 16, false), &samples);
-        assert_eq!(classic.new_columns.len(), 4);
-        assert!(
-            classic
-                .new_columns
-                .iter()
-                .all(|col| classic_mags(col).is_empty())
-        );
-
-        let reassigned = process_samples(cfg(64, 16, true), &samples);
-        assert_eq!(reassigned.new_columns.len(), 4 + REASSIGNED_HISTORY_MARGIN);
-        assert!(
-            reassigned
-                .new_columns
-                .iter()
-                .all(|col| reassigned_points(col).is_empty())
-        );
+        let [classic, real, analytic] = modes(64, 16);
+        let silent = |config| process_samples(config, &[0.0; 1024]).new_columns;
+        let columns = silent(classic);
+        assert_eq!(columns.len(), 4);
+        assert!(columns.iter().all(|c| classic_mags(c).is_empty()));
+        for columns in [silent(real), silent(analytic)] {
+            assert_eq!(columns.len(), 4 + REASSIGNED_HISTORY_MARGIN);
+            assert!(columns.iter().all(|c| reassigned_points(c).is_empty()));
+        }
     }
 
     #[test]
     fn reassignment_places_peak_frequency_time_and_power() {
-        let cfg = cfg(2048, 512, true);
-        let len = block_len(cfg.fft_size.get());
-        let expected_time = -((cfg.fft_size.get() / 2 + 1) as f32) / cfg.hop_size.get() as f32;
+        let [_, _, cfg] = modes(2048, 512);
+        let len = cfg.layout().read_len;
+        let expected_time = -((cfg.fft_size.get() / 2 + 1) as f32) / 512.0;
 
         for bin in [3.4, 10.25, 50.25, 200.75, 800.4] {
             let freq = bin * cfg.sample_rate.hz() / cfg.fft_size.get() as f32;
@@ -874,15 +894,10 @@ pub(super) mod tests {
             let points = reassigned_points(update.new_columns.last().unwrap());
             let peak = peak_point(points);
 
-            assert!(
-                (peak.freq_hz - freq).abs() < 2.0,
-                "reassigned freq {:.4} vs expected {freq:.4}",
-                peak.freq_hz
-            );
+            assert!((peak.freq_hz - freq).abs() < 2.0, "{peak:?} vs {freq} Hz");
             assert!(
                 (peak.time_offset - expected_time).abs() < 5.0e-4,
-                "time offset {:.4} vs expected {expected_time:.4}",
-                peak.time_offset
+                "{peak:?} vs {expected_time}"
             );
             let accumulated_power = points.iter().map(|point| point.power).sum::<f32>();
             let power = accumulated_power * update.reassigned_power_scale;
@@ -893,60 +908,67 @@ pub(super) mod tests {
 
     #[test]
     fn reassignment_resolves_a_low_fractional_fft_bin() {
-        let config = cfg(2048, 512, true);
-        let frequency = 1.37 * config.sample_rate.hz() / config.fft_size.get() as f32;
-        let update = process_sine(config, frequency, block_len(config.fft_size.get()));
-        let peak = peak_point(reassigned_points(update.new_columns.last().unwrap()));
-
-        assert!((peak.freq_hz - frequency).abs() < 2.0);
+        let [_, real, analytic] = modes(2048, 512);
+        let frequency = 1.37 * real.sample_rate.hz() / real.fft_size.get() as f32;
+        let ideal = (frequency, 1.0);
+        for (config, startup, steady) in [
+            (real, (27.7844, 1.18265), (32.9961, 0.94855)),
+            (analytic, ideal, ideal),
+        ] {
+            let len = config.layout().read_len;
+            let samples = sine_wave(frequency, config.sample_rate.hz(), len + 8192, 1.0);
+            let mut p = SpectrogramProcessor::new(config);
+            for (input, (hz, expected)) in [(&samples[..len], startup), (&samples[len..], steady)] {
+                let update = feed(&mut p, input);
+                let points = reassigned_points(update.new_columns.last().unwrap());
+                let peak = peak_point(points);
+                let power =
+                    points.iter().map(|p| p.power).sum::<f32>() * update.reassigned_power_scale;
+                assert!((peak.freq_hz - hz).abs() < 0.01, "{peak:?} vs {hz} Hz");
+                assert!((power - expected).abs() < 0.001, "{power} vs {expected}");
+            }
+        }
     }
 
     #[test]
     fn reassignment_removes_constant_dc_without_allocating_points() {
-        let config = cfg(64, 16, true);
-        let update = process_samples(config, &vec![0.25; block_len(64) + 64]);
-
-        for column in &update.new_columns {
-            assert_eq!(reassigned_points(column).capacity(), 0);
+        let [_, real, analytic] = modes(64, 16);
+        for config in [real, analytic] {
+            let update = process_samples(config, &[0.25; 576]);
+            for column in &update.new_columns {
+                assert_eq!(reassigned_points(column).capacity(), 0);
+            }
         }
     }
 
     #[test]
     fn reassigned_times_stay_within_the_window() {
-        let config = SpectrogramConfig {
-            history_length: 512,
-            ..cfg(256, 32, true)
-        };
-        let update = process_samples(config, &white_noise(16_384));
-        let half = config.fft_size.get() as f32 * 0.5;
-        let hops = |samples: f32| (samples - half - 1.0) / config.hop_size.get() as f32;
-        // The smoothed Hann base window adds one nonzero tap after the window.
+        let [_, real, analytic] = modes(256, 32);
+        let half = real.fft_size.get() as f32 * 0.5;
+        let hops = |samples: f32| (samples - half - 1.0) / 32.0;
         let (earliest, latest) = (hops(-half - 0.5), hops(half + 0.5));
 
-        let times = update.new_columns.iter().flat_map(|column| {
-            reassigned_points(column)
-                .iter()
-                .map(|point| point.time_offset)
-        });
-        assert!(times.clone().count() > 10_000);
-        for time in times {
-            assert!((earliest..=latest).contains(&time), "time offset {time}");
+        for mut config in [real, analytic] {
+            config.history_length = 512;
+            let update = process_samples(config, &white_noise(16_384));
+            let points = update.new_columns.iter().flat_map(reassigned_points);
+            assert!(points.clone().count() > 10_000);
+            for p in points {
+                assert!((earliest..=latest).contains(&p.time_offset), "{p:?}");
+            }
         }
     }
 
     #[test]
-    fn reassignment_localizes_a_centered_impulse_in_time() {
-        let config = cfg(256, 32, true);
-        let (read_len, lookahead) =
-            SpectrogramProcessor::hilbert_layout(config.fft_size.get(), config.sample_rate);
-        let position = config.fft_size.get() / 2;
-        // Later columns have the first one compute their quadrature ahead.
-        let mut samples = vec![0.0; read_len + 3 * config.hop_size.get()];
-        samples[read_len - lookahead - config.fft_size.get() + position] = 1.0;
-        let update = process_samples(config, &samples);
+    fn hilbert_impulses_keep_their_time() {
+        let [_, _, config] = modes(256, 32);
+        let layout = config.layout();
+        let mut samples = vec![0.0; layout.read_len + 3 * 32];
+        samples[layout.read_len - layout.lookahead - layout.fft_size / 2 - 1] = 1.0;
+        let mut processor = SpectrogramProcessor::new(config);
+        let update = feed(&mut processor, &samples);
         let points = reassigned_points(&update.new_columns[0]);
-        let expected =
-            (position as f32 - config.fft_size.get() as f32 - 1.0) / config.hop_size.get() as f32;
+        let expected = -129.0 / 32.0;
 
         assert_eq!(update.new_columns.len(), 4);
         assert!(!points.is_empty() && points.capacity() == update.points_per_column);

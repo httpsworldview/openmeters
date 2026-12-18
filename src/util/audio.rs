@@ -10,7 +10,7 @@ mod window;
 pub use self::{
     frequency::{DISPLAY_MIN_HZ, FrequencyScale, TILT_PIVOT_HZ},
     level::{DB_FLOOR, db_to_power, power_to_db},
-    window::{DcHistory, HopQueue, RealFftPair, WindowKind, WindowedFft, dc_power_scale},
+    window::{HopQueue, RealFftPair, WindowKind, WindowedFft, dc_power_scale},
 };
 #[cfg(test)]
 pub(crate) use self::{
@@ -19,7 +19,7 @@ pub(crate) use self::{
 };
 pub(crate) use self::{
     level::{flush_denormal_f32, flush_denormal_f64},
-    window::{kaiser, mean_f32, normalized_blackman_harris, weighted_mean},
+    window::{kaiser, mean_f32},
 };
 
 // Caps configured FFT lengths and retained oscilloscope/stereometer frames.
