@@ -11,8 +11,6 @@ use crate::ui::widgets::{chip, pick, toggle};
 use crate::util::audio::{Channel, FrequencyScale, WindowKind};
 use crate::visuals::options::PianoRollOverlay;
 
-const ZERO_PAD_OPTIONS: [usize; 6] = [1, 2, 4, 8, 16, 32];
-
 settings_pane!(SpectrogramSettings);
 
 settings_messages!(pane, settings, value {
@@ -26,7 +24,6 @@ settings_messages!(pane, settings, value {
     TiltDb(f32) => settings.tilt_db.set(value);
     Rotation(i8) => set(&mut settings.rotation, value);
     Looping(bool) => set(&mut settings.looping, value);
-    ZeroPadding(usize) => set(&mut settings.zero_padding_factor, value);
     PianoRoll(PianoRollOverlay) => set(&mut settings.piano_roll_overlay, value);
 });
 
@@ -54,7 +51,6 @@ settings_view! {
         pick("FFT size", &FFT_OPTIONS[..], settings.fft_size.get(), FftSize);
         pick("Hop divisor", &HOP_DIVISORS[..], hop_divisor, HopDivisor);
         pick("Window", WindowKind::ALL, settings.window, Window);
-        pick("Zero pad", &ZERO_PAD_OPTIONS[..], settings.zero_padding_factor, ZeroPadding);
         toggle("Reassignment", settings.use_reassignment, UseReassignment);
     );
 }

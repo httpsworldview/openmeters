@@ -3,8 +3,8 @@
 
 use crate::dsp::{AudioBlock, SampleRate};
 use crate::util::audio::{
-    Channel, DB_FLOOR, DcHistory, FftSize, HopQueue, MAX_DSP_BUFFER_LEN, RealFftPair, WindowKind,
-    WindowedFft, dc_power_scale, kaiser, normalized_blackman_harris, power_to_db, weighted_mean,
+    Channel, DB_FLOOR, DcHistory, FftSize, HopQueue, RealFftPair, WindowKind, WindowedFft,
+    dc_power_scale, kaiser, normalized_blackman_harris, power_to_db, weighted_mean,
 };
 use crate::visuals::Configurable;
 use bytemuck::{Pod, Zeroable};
@@ -32,7 +32,6 @@ crate::macros::default_struct! {
         pub source: Channel = Channel::Mid,
         pub history_length: usize = 0,
         pub use_reassignment: bool = true,
-        pub zero_padding_factor: usize = 1,
     }
 }
 
@@ -84,7 +83,7 @@ pub(super) fn pack_classic_db(db: f32) -> u16 {
     ((db - CLASSIC_DB_STORE_LO) * SCALE + 0.5) as u16
 }
 
-// Correct coherent-gain power for ENBW and zero-padding after splat accumulation.
+// Correct coherent-gain power for ENBW after splat accumulation.
 fn reassigned_power_scale(window: &[f32], fft_size: usize) -> f32 {
     let (sum, sum_squares) = window.iter().fold((0.0, 0.0), |(sum, squares), &x| {
         let x = f64::from(x);
@@ -236,7 +235,6 @@ impl Configurable for SpectrogramProcessor {
         let rate_changed = prev.sample_rate != cfg.sample_rate;
         let hop_changed = prev.hop_size != cfg.hop_size;
         let rebuild = prev.fft_size != cfg.fft_size
-            || prev.zero_padding_factor != cfg.zero_padding_factor
             || prev.window != cfg.window
             || prev.use_reassignment != cfg.use_reassignment
             || (hop_changed && cfg.use_reassignment)
@@ -259,18 +257,14 @@ impl Analysis {
     // Also retunes `audio` to the history the analysis reads.
     fn new(config: SpectrogramConfig, audio: &mut HopQueue) -> Self {
         let window_size = config.fft_size.get();
-        let padding = config
-            .zero_padding_factor
-            .clamp(1, MAX_DSP_BUFFER_LEN / window_size);
-        let fft_size = window_size * padding;
         if config.use_reassignment {
-            let reassignment = Reassignment::new(config, fft_size, padding);
+            let reassignment = Reassignment::new(config);
             // Reassignment estimates DC over the samples each column reads.
             audio.retune(DcHistory::default(), 2 * reassignment.read_len);
             Self::Reassigned(Box::new(reassignment))
         } else {
-            audio.retune(DcHistory::new(window_size), 2 * fft_size);
-            Self::Classic(WindowedFft::new(config.window, window_size, fft_size))
+            audio.retune(DcHistory::new(window_size), 2 * window_size);
+            Self::Classic(WindowedFft::new(config.window, window_size))
         }
     }
 
@@ -365,8 +359,9 @@ impl Analysis {
 }
 
 impl Reassignment {
-    fn new(config: SpectrogramConfig, fft_size: usize, padding: usize) -> Self {
+    fn new(config: SpectrogramConfig) -> Self {
         let window_size = config.fft_size.get();
+        let fft_size = window_size;
         let window = config.window.coefficients(window_size);
         let (read_len, lookahead) =
             SpectrogramProcessor::hilbert_layout(window_size, config.sample_rate);
@@ -384,7 +379,7 @@ impl Reassignment {
             read_len,
             quadrature: Quadrature::new(lookahead, config.hop_size.get().min(base_window.len())),
             dc_weights: normalized_blackman_harris(read_len),
-            edge_bins: (config.window.main_lobe_half_width() * padding).min((fft_size - 2) / 4),
+            edge_bins: config.window.main_lobe_half_width().min((fft_size - 2) / 4),
             power_scale: reassigned_power_scale(&base_window, fft_size),
             bin_scale: dc_power_scale(&window),
             spectra: vec![Complex32::ZERO; fft_size * 3],
@@ -556,11 +551,9 @@ fn apply_complex_window([re, im]: [&[f32]; 2], dc: f32, window: &[f32], output: 
     let mut windowed = analytic
         .zip(window)
         .map(|(sample, &weight)| sample * weight);
-    let head = window.len().min(output.len());
-    for (out, value) in output[..head].iter_mut().zip(windowed.by_ref()) {
+    for (out, value) in output.iter_mut().zip(windowed.by_ref()) {
         *out = value;
     }
-    output[head..].fill(Complex32::ZERO);
     for (out, value) in output.iter_mut().zip(windowed) {
         *out += value;
     }
@@ -824,7 +817,7 @@ pub(super) mod tests {
 
     #[test]
     fn classic_retention_budget_uses_packed_column_width() {
-        let points = (16_384 * 32 / 2 + 1) as u32;
+        let points = 16_384_u32 / 2 + 1;
         let packed_stride = points.div_ceil(2) as usize * size_of::<u32>();
         assert_eq!(
             history_columns(ColumnKind::Classic, points, u32::MAX as usize),
@@ -871,10 +864,7 @@ pub(super) mod tests {
 
     #[test]
     fn reassignment_places_peak_frequency_time_and_power() {
-        let cfg = SpectrogramConfig {
-            zero_padding_factor: 4,
-            ..cfg(2048, 512, true)
-        };
+        let cfg = cfg(2048, 512, true);
         let len = block_len(cfg.fft_size.get());
         let expected_time = -((cfg.fft_size.get() / 2 + 1) as f32) / cfg.hop_size.get() as f32;
 
@@ -903,10 +893,7 @@ pub(super) mod tests {
 
     #[test]
     fn reassignment_resolves_a_low_fractional_fft_bin() {
-        let config = SpectrogramConfig {
-            zero_padding_factor: 4,
-            ..cfg(2048, 512, true)
-        };
+        let config = cfg(2048, 512, true);
         let frequency = 1.37 * config.sample_rate.hz() / config.fft_size.get() as f32;
         let update = process_sine(config, frequency, block_len(config.fft_size.get()));
         let peak = peak_point(reassigned_points(update.new_columns.last().unwrap()));

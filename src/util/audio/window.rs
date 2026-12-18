@@ -273,19 +273,18 @@ pub fn dc_power_scale(window: &[f32]) -> f32 {
     sum.recip().powi(2) as f32
 }
 
-fn fft_bin_normalization(window: &[f32], fft_size: usize) -> Vec<f32> {
-    let bins = fft_size / 2 + 1;
+fn fft_bin_normalization(window: &[f32]) -> Vec<f32> {
+    let bins = window.len() / 2 + 1;
     let dc_scale = dc_power_scale(window);
     let mut norms = vec![4.0 * dc_scale; bins];
     norms[0] = dc_scale;
-    if fft_size.is_multiple_of(2) {
+    if window.len().is_multiple_of(2) {
         norms[bins - 1] = dc_scale;
     }
     norms
 }
 
-// Normalized bin powers of DC-removed, windowed audio. A transform longer than the window
-// zero-pads it.
+// Normalized bin powers of DC-removed, windowed audio.
 pub struct WindowedFft {
     fft: Arc<dyn RealToComplex<f32>>,
     window: Vec<f32>,
@@ -297,11 +296,11 @@ pub struct WindowedFft {
 }
 
 impl WindowedFft {
-    pub fn new(kind: WindowKind, window_len: usize, fft_len: usize) -> Self {
-        let fft = RealFftPlanner::new().plan_fft_forward(fft_len);
-        let window = kind.coefficients(window_len);
+    pub fn new(kind: WindowKind, len: usize) -> Self {
+        let fft = RealFftPlanner::new().plan_fft_forward(len);
+        let window = kind.coefficients(len);
         Self {
-            normalization: fft_bin_normalization(&window, fft_len),
+            normalization: fft_bin_normalization(&window),
             window,
             buffer: fft.make_input_vec(),
             spectrum: fft.make_output_vec(),
@@ -321,9 +320,7 @@ impl WindowedFft {
     // One power per bin for the oldest window in `queue`.
     pub fn powers(&mut self, queue: &mut HopQueue) -> &mut [f32] {
         let (samples, dc) = queue.window(self.window.len());
-        let (windowed, padding) = self.buffer.split_at_mut(self.window.len());
-        copy_dc_removed_windowed(windowed, samples, &self.window, dc);
-        padding.fill(0.0);
+        copy_dc_removed_windowed(&mut self.buffer, samples, &self.window, dc);
         self.fft
             .process_with_scratch(&mut self.buffer, &mut self.spectrum, &mut self.scratch)
             .expect("internally sized FFT buffers");

@@ -117,7 +117,7 @@ impl SpectrumProcessor {
 
     fn rebuild_fft(&mut self) {
         let fft_size = self.config.fft_size.get();
-        self.fft = Some(WindowedFft::new(self.config.window, fft_size, fft_size));
+        self.fft = Some(WindowedFft::new(self.config.window, fft_size));
         self.queues = std::array::from_fn(|_| HopQueue::new(DcHistory::new(fft_size)));
         self.reset_buffers();
     }
