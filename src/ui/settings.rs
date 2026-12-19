@@ -9,6 +9,7 @@ mod stereometer;
 mod waveform;
 
 use crate::domain::visuals::VisualKind;
+use crate::dsp::SampleRate;
 use crate::persistence::settings::{PaletteSettings, SettingsHandle, VisualConfig};
 use crate::ui::theme::Palette;
 use crate::ui::widgets::SliderRange;
@@ -57,6 +58,11 @@ fn fmt_ms(seconds: f32, decimals: usize) -> String {
     format!("{:.decimals$} ms", seconds * 1000.0)
 }
 
+#[derive(Clone, Copy)]
+struct ViewContext {
+    rate: Option<SampleRate>,
+}
+
 macro_rules! settings_modules {
     ($($module:ident => $variant:ident),+ $(,)?) => {
         #[derive(Debug, Clone)]
@@ -81,9 +87,15 @@ macro_rules! settings_modules {
                 match self { $(Self::$variant(pane) => VisualConfig::$variant(pane.settings),)+ }
             }
 
-            pub(in crate::ui) fn view(&self) -> Element<'_, SettingsMessage> {
+            pub(in crate::ui) fn view(
+                &self,
+                rate: Option<SampleRate>,
+            ) -> Element<'_, SettingsMessage> {
+                let context = ViewContext {
+                    rate,
+                };
                 match self {
-                    $(Self::$variant(pane) => pane.view().map(SettingsMessage::$variant),)+
+                    $(Self::$variant(pane) => pane.view(context).map(SettingsMessage::$variant),)+
                 }
             }
 
@@ -237,12 +249,13 @@ macro_rules! settings_messages {
 /// A collapsible card evaluates only the one of its two expressions it shows.
 macro_rules! settings_view {
     (
-        $pane:ident as $settings:ident { $($body:tt)* }
+        $pane:ident as $settings:ident $(, $context:ident)? { $($body:tt)* }
         $($label:literal $([$summary:expr])? => $content:expr;)*
     ) => {
         impl Pane {
-            pub(super) fn view(&self) -> iced::Element<'_, Message> {
+            pub(super) fn view(&self, _context: super::ViewContext) -> iced::Element<'_, Message> {
                 use Message::*;
+                $(let $context = _context;)?
                 let $pane = self;
                 let $settings = &$pane.settings;
                 $($body)*

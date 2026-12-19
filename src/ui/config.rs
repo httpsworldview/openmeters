@@ -104,6 +104,10 @@ impl ConfigPage {
         self.update(ConfigMessage::BgPalette(PaletteEvent::Commit));
     }
 
+    pub(in crate::ui) fn sample_rate(&self) -> Option<crate::dsp::SampleRate> {
+        self.capture.view().sample_rate
+    }
+
     pub(in crate::ui) fn refresh_registry(&mut self) {
         if !self.capture.is_alive() {
             self.capture_view = None;

@@ -196,7 +196,7 @@ impl UiApp {
                 Subscription::run_with(heartbeat, frame_watchdog).map(Message::Watchdog),
             ]);
         }
-        if self.config_window.is_some() {
+        if self.config_window.is_some() || self.settings_window.is_some() {
             subs.push(notifications(self.capture_changes.clone()).map(|()| Message::Refresh));
         }
         let toasts = [self.toast_until, self.exit_warning_until];

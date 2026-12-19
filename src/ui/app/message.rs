@@ -235,7 +235,7 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
         }
         AppWindow::Settings(panel) => {
             let content = panel
-                .view()
+                .view(app.config_page.sample_rate())
                 .map(move |message| Message::Settings(window_id, message));
             page(
                 app.settings_scroll
