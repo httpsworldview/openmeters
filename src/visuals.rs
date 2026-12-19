@@ -96,6 +96,7 @@ pub mod spectrogram {
     pub mod processor;
     pub mod render;
     pub mod state;
+    mod time;
 }
 
 pub mod spectrum {

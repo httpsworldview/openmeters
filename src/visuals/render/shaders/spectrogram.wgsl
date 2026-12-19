@@ -51,7 +51,7 @@ struct Uniforms {
     ring_width: u32,                // reassigned: accumulation width, the view plus a margin
     image_start: f32,               // reassigned: scrolled x where the accumulation starts showing
     page_shift: u32,                // reassigned: where a page tag's stride begins
-    loop_offsets: vec2<f32>,        // reassigned: frame x to scrolled x, left and right of the loop cursor
+    time_offsets: vec2<f32>,        // physical scroll offset, split at the loop cursor when looping
     loop_columns: vec2<u32>,        // classic: (the loop cursor's column, period); period 0 scrolls
 
     // (pos1, pos2, pos3, spread0), (spread1, spread2, spread3, spread4).
@@ -186,32 +186,14 @@ fn unrotate(local: vec2<f32>, ext: vec2<f32>) -> vec2<f32> {
     }
 }
 
-@fragment
-fn fs_classic(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let ext = extents();
-    let pos = unrotate(position.xy - u.bounds.xy, ext);
-    var age = u32((ext.x - pos.x) / u.scale_factor);
-    let period = u.loop_columns.y;
-    if period != 0u {
-        // Columns tile the frame from its left edge, the newest left of the cursor.
-        let column = u32(pos.x / u.scale_factor) % period;
-        age = (u.loop_columns.x + period - 1u - column) % period;
-    }
-    if age >= u.col_count {
+fn classic_color(age: i32, bin_f: f32, freq_hz: f32) -> vec4<f32> {
+    if age < 0 || u32(age) >= u.col_count {
         return vec4<f32>(0.0);
     }
     let hl = u.history_length;
-    let slot = (u.newest_col + hl - age) % hl;
+    let slot = (u.newest_col + hl - u32(age)) % hl;
 
-    let zoomed = 1.0 - pos.y / ext.y;
-    let freq_norm = u.uv_y_range.x + zoomed / u.inv_uv_range;
-    let freq_hz = norm_to_freq(freq_norm);
     let max_bin = u.points_per_col - 1u;
-    let bin_f = freq_hz / u.bin_hz;
-    if bin_f > f32(max_bin) {
-        return vec4<f32>(0.0);
-    }
-
     let bin0 = u32(floor(bin_f));
     let bin1 = min(bin0 + 1u, max_bin);
     var mag = mix(unpack_mag(slot, bin0), unpack_mag(slot, bin1), fract(bin_f));
@@ -223,6 +205,39 @@ fn fs_classic(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> 
         mag += u.tilt_db * log2(freq_hz / TILT_PIVOT_HZ);
     }
     return shade_db(mag);
+}
+
+@fragment
+fn fs_classic(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let ext = extents();
+    let pos = unrotate(position.xy - u.bounds.xy, ext);
+    let period = u.loop_columns.y;
+    // Each FFT is centered at its timestamp. Leave the part of the window
+    // that still needs future samples empty.
+    var age = (ext.x - pos.x - u.time_offsets.x) / u.scale_factor;
+    if period != 0u {
+        let column = u32(pos.x / u.scale_factor) % period;
+        age = f32((u.loop_columns.x + period - 1u - column) % period);
+    }
+    if age <= -1.0 || age >= f32(u.col_count) {
+        return vec4<f32>(0.0);
+    }
+    let zoomed = 1.0 - pos.y / ext.y;
+    let freq_hz = norm_to_freq(u.uv_y_range.x + zoomed / u.inv_uv_range);
+    let bin_f = freq_hz / u.bin_hz;
+    if bin_f > f32(u.points_per_col - 1u) {
+        return vec4<f32>(0.0);
+    }
+    let column = i32(floor(age));
+    let coverage = clamp((fract(age) - 0.5) * max(1.0, u.scale_factor) + 0.5, 0.0, 1.0);
+    if coverage == 1.0 {
+        return classic_color(column + 1, bin_f, freq_hz);
+    }
+    let color = classic_color(column, bin_f, freq_hz);
+    if coverage == 0.0 {
+        return color;
+    }
+    return mix(color, classic_color(column + 1, bin_f, freq_hz), coverage);
 }
 
 fn shade_db(mag: f32) -> vec4<f32> {
@@ -248,20 +263,14 @@ fn fs_accum(in: AccumOutput) -> @location(0) vec2<f32> {
     return vec2<f32>(power, power * LOW_POWER_SCALE);
 }
 
-@fragment
-fn fs_resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let ext = extents();
-    let pos = unrotate(position.xy - u.bounds.xy, ext);
-    // The rounded loop offsets differ by up to ceil(ext.x), so wrapping there keeps x >= 0.
-    let shifted = pos.x + u.loop_offsets.x;
-    let scrolled = select(shifted, pos.x + u.loop_offsets.y, shifted >= ceil(ext.x));
+fn resolved_color(scrolled: f32, y: f32) -> vec4<f32> {
     // Show only the image: texels left of it may hold splats of evicted columns.
-    if scrolled < u.image_start {
+    if scrolled < u.image_start || scrolled >= f32(u.ring_width) {
         return vec4<f32>(0.0);
     }
     let x = scrolled + f32(u.ring_origin);
     let width = f32(u.ring_width);
-    let texel = vec2<i32>(vec2<f32>(select(x, x - width, x >= width), pos.y));
+    let texel = vec2<i32>(vec2<f32>(select(x, x - width, x >= width), y));
     let scaled = textureLoad(accum_tex, texel, 0).rg;
     let scaled_low_power = scaled.g > 0.0 && scaled.g < F16_MAX;
     let power = select(scaled.r, scaled.g * INV_LOW_POWER_SCALE, scaled_low_power)
@@ -270,4 +279,18 @@ fn fs_resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> 
         return vec4<f32>(0.0);
     }
     return shade_db(max(log(power) * LN_TO_DB, DB_ANALYSIS_FLOOR));
+}
+
+@fragment
+fn fs_resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let ext = extents();
+    let pos = unrotate(position.xy - u.bounds.xy, ext);
+    // Loop offsets are integral, keeping already painted pixels on their texels.
+    let offset = select(u.time_offsets.x, u.time_offsets.y, pos.x + u.time_offsets.x >= ceil(ext.x));
+    let x = floor(pos.x) + floor(offset);
+    let color = resolved_color(x, pos.y);
+    if fract(offset) == 0.0 {
+        return color;
+    }
+    return mix(color, resolved_color(x + 1.0, pos.y), fract(offset));
 }

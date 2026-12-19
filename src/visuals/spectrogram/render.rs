@@ -54,6 +54,9 @@ pub struct SpectrogramParams {
     pub ring_capacity: u32,
     pub points_per_column: u32,
     pub col_count: u32,
+    pub elapsed_columns: u64,
+    pub scroll_offset: f32,
+    pub scroll_margin: usize,
     pub write_slot: u32,
     pub pending: Arc<Mutex<PendingColumns>>,
     pub slot_counts: Arc<[u32]>,
@@ -115,20 +118,24 @@ impl Primitive for SpectrogramParams {
             .or_insert_with(|| Resources::new(device, layouts, self));
         let pending = std::mem::take(&mut *crate::util::unpoison(self.pending.lock()));
         res.resize_ring(device, queue, layouts, self, &pending);
-        res.resize_accum(device, &layouts.resolve, self, scale_factor);
+        let margin = if self.looping.is_none() {
+            (self.scroll_margin as f32 * scale_factor).ceil()
+        } else {
+            0.0
+        };
+        res.resize_accum(device, &layouts.resolve, self, scale_factor, margin as u32);
         res.upload_pending(queue, self, &pending.uploads);
         let mut uniforms = Uniforms::from_params(self, vp.logical_size().into(), scale_factor);
         uniforms.page_slot_mask = (res.ring.layout.page_columns as u32).next_power_of_two() - 1;
-        let (old, hl) = (&res.uniform_cache, uniforms.history_length);
-        let columns = pending.uploads.len() as u32;
-        let appended = !pending.resized
-            && uniforms.accumulation_key() == old.accumulation_key()
-            && uniforms.col_count == (old.col_count + columns).min(hl)
-            && uniforms.newest_col == (old.newest_col + columns) % hl;
-        res.columns += u64::from(columns);
-        res.plan(&mut uniforms, appended);
+        let appended = res.columns + pending.uploads.len() as u64 == self.elapsed_columns
+            && uniforms.accumulation_key() == res.uniform_cache.accumulation_key();
+        res.columns = self.elapsed_columns;
+        res.plan(&mut uniforms, appended, margin);
         if let Some(cursor) = self.looping {
             uniforms.set_loop(self.col_kind, cursor);
+        } else {
+            // Undo the accumulation's leading margin and whole-texel rounding.
+            uniforms.time_offsets = [self.scroll_offset * scale_factor - uniforms.scroll_phase; 2];
         }
         if crate::util::set_if_changed(&mut res.uniform_cache, uniforms) {
             queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -220,7 +227,7 @@ mirrored_struct! {
         ring_width: u32,
         image_start: f32,
         page_shift: u32,
-        loop_offsets: [f32; 2],
+        time_offsets: [f32; 2],
         loop_columns: [u32; 2],
         stops: [[f32; 4]; 2],
         palette: [[f32; 4]; SPECTROGRAM_PALETTE_SIZE],
@@ -262,7 +269,7 @@ impl Uniforms {
                 let cursor = (looping.position * sf + phase).rem_euclid(width);
                 let wrapped = cursor - phase < f64::from(self.col_count) * sf;
                 let right = if wrapped { -cursor } else { -2.0 * width };
-                self.loop_offsets = [width - cursor, right].map(|x| (x + 0.5).floor() as f32);
+                self.time_offsets = [width - cursor, right].map(|x| (x + 0.5).floor() as f32);
             }
         }
     }
@@ -301,7 +308,7 @@ impl Uniforms {
             ring_width: 0,
             image_start: 0.0,
             page_shift: hl.next_power_of_two().trailing_zeros(),
-            loop_offsets: [0.0; 2],
+            time_offsets: [0.0; 2],
             loop_columns: [0; 2],
             stops: [
                 [pos1, pos2, pos3, spread0],
@@ -738,7 +745,7 @@ impl Resources {
         }
     }
 
-    fn plan(&mut self, u: &mut Uniforms, appended: bool) {
+    fn plan(&mut self, u: &mut Uniforms, appended: bool, margin: f32) {
         let (spans, Some(accum)) = (&self.spans, &mut self.accum) else {
             return;
         };
@@ -746,9 +753,9 @@ impl Resources {
             crate::util::unpoison(accum.state.get_mut()),
             accum.tex.width(),
         );
-        u.scroll_phase = scroll_pixels(self.columns, u.scale_factor).1 as f32;
+        u.scroll_phase = scroll_pixels(self.columns, u.scale_factor).1 as f32 - margin;
         let scrollable = appended && !matches!(s.pending, Pending::Redraw);
-        s.pending = match scrollable.then_some(self.columns - s.columns) {
+        s.pending = match scrollable.then(|| self.columns - s.columns) {
             None => Pending::Redraw,
             Some(0) => Pending::Idle,
             Some(_) => plan_scroll(spans, self.reach, u, s, width, self.columns)
@@ -965,6 +972,7 @@ impl Resources {
         layout: &DataLayout,
         p: &SpectrogramParams,
         scale_factor: f32,
+        leading: u32,
     ) {
         if p.col_kind != ColumnKind::Reassigned {
             return;
@@ -976,7 +984,7 @@ impl Resources {
         let margin = ((RING_MARGIN_COLUMNS + 0.5) * scale_factor).ceil() as u32 + 2;
         let max = device.limits().max_texture_dimension_2d;
         let size = wgpu::Extent3d {
-            width: (width + margin).min(max),
+            width: (width + leading + margin).min(max),
             height: height.min(max),
             depth_or_array_layers: 1,
         };
@@ -1056,12 +1064,10 @@ fn time_span(points: &[SpectrogramPoint]) -> [f32; 2] {
     lanes.into_iter().chain(times).fold(NO_SPAN, merge)
 }
 
-// First scrolled column of the image, where the resolve starts showing it: evicted columns
-// splat only left of it. It is past zero only when the history budget keeps fewer columns than
-// the view spans, and it never decreases between redraws, as the reach only grows.
+// Evicted splats must stay left of the crop. Use the same phase as vs_accum,
+// including the margin reserved for delayed presentation.
 fn image_start(u: &Uniforms, reach: f32) -> f32 {
-    // Rightmost evicted splat edge at any phase.
-    let edge = u.extents()[0] + 0.5 - (u.history_length as f32 - reach) * u.scale_factor;
+    let edge = u.extents()[0] - u.scroll_phase - (u.history_length as f32 - reach) * u.scale_factor;
     edge.ceil().max(0.0)
 }
 
@@ -1303,7 +1309,7 @@ mod tests {
                     .filter(|x| (0.0..ext).contains(x))
                     .collect();
                 let texels = |u: &Uniforms, origin: u32| -> Vec<Option<u32>> {
-                    let [left, right] = u.loop_offsets;
+                    let [left, right] = u.time_offsets;
                     let read = |x: f32| {
                         let shifted = x + left;
                         let scrolled = if shifted >= ext.ceil() {

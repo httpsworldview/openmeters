@@ -179,14 +179,46 @@ mod tests {
     }
 
     #[test]
-    fn pause_gates_capture_at_the_producer() {
-        let visuals = std::rc::Rc::new(std::cell::RefCell::new(VisualManager::default()));
-        let mut meter = MeterEngine::new(crate::infra::pipewire::test_audio_reader(), visuals);
+    fn pause_gates_capture_and_holds_the_last_presented_batch() {
+        use crate::persistence::settings::{SpectrogramSettings, VisualConfig};
+        use crate::visuals::options::ScrollSpeed;
+        use std::time::Duration;
+        let mut manager = VisualManager::default();
+        let VisualContent::Spectrogram(state) = manager.set_enabled(VisualKind::Spectrogram, true)
+        else {
+            unreachable!()
+        };
+        let audio = crate::infra::pipewire::test_audio_reader();
+        let mut meter = MeterEngine::new(audio, std::rc::Rc::new(manager.into()));
+        let format = AudioFormat::fallback(1, SampleRate::DEFAULT);
+        let now = Instant::now();
+        let show = |m: &mut MeterEngine, speed, frames, ms| {
+            let mut manager = m.visuals.borrow_mut();
+            manager.apply_config(VisualConfig::Spectrogram(SpectrogramSettings {
+                scroll_speed: ScrollSpeed::must(speed),
+                use_reassignment: false,
+                ..Default::default()
+            }));
+            m.batcher.push(&mut manager, &[0.5; 4096][..frames], format);
+            drop(manager);
+            m.advance(now + Duration::from_millis(ms), false);
+            let state = state.borrow();
+            let p = state.visual_params(Default::default(), [0.0, 1.0]).unwrap();
+            p.elapsed_columns as f64 + f64::from(p.scroll_offset)
+        };
         assert!(meter.audio.is_active());
+        meter.advance(now, false); // Drain the test reader's initial disconnect.
+        // At 750 px/s, 2 ms advances 1.5 px and a full batch spans 4 px.
+        let start = show(&mut meter, 750.0, 4096, 0);
+        assert_eq!(show(&mut meter, 750.0, 0, 2), start + 1.5);
+        assert_eq!(show(&mut meter, 750.0, 0, 6), start + 4.0);
+        let paused = show(&mut meter, 187.5, 256, 7);
+        assert_eq!(paused, start + 4.1875);
         meter.set_paused(true);
         assert!(!meter.audio.is_active());
         meter.set_paused(false);
         assert!(meter.audio.is_active());
+        assert_eq!(show(&mut meter, 187.5, 100, 8), paused);
     }
 
     #[test]

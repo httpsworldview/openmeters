@@ -2,9 +2,8 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::{
-    DB_FLOOR_RANGE, FFT_OPTIONS, HOP_DIVISORS, get_closest_hop_divisor, quarter_turn_slider, set,
-    settings_messages, settings_pane, settings_view, tilt_slider, update_fft_size,
-    update_hop_divisor,
+    DB_FLOOR_RANGE, FFT_OPTIONS, SCROLL_SPEED_RANGE, quarter_turn_slider, set, settings_messages,
+    settings_pane, settings_view, tilt_slider,
 };
 use crate::persistence::settings::SpectrogramSettings;
 use crate::ui::widgets::{chip, pick, toggle};
@@ -14,8 +13,8 @@ use crate::visuals::options::PianoRollOverlay;
 settings_pane!(SpectrogramSettings);
 
 settings_messages!(pane, settings, value {
-    FftSize(usize) => update_fft_size(&mut settings.fft_size, &mut settings.hop_size, value);
-    HopDivisor(usize) => update_hop_divisor(settings.fft_size, &mut settings.hop_size, value);
+    FftSize(usize) => settings.fft_size.set(value);
+    Speed(f32) => settings.scroll_speed.set(value);
     Window(WindowKind) => set(&mut settings.window, value);
     Source(Channel) => set(&mut settings.source, value);
     Scale(FrequencyScale) => set(&mut settings.frequency_scale, value);
@@ -29,9 +28,7 @@ settings_messages!(pane, settings, value {
 });
 
 settings_view! {
-    pane as settings {
-        let hop_divisor = get_closest_hop_divisor(settings.fft_size.get(), settings.hop_size.get());
-    }
+    pane as settings {}
     "Display" => form!(
         pick("Source", Channel::ALL, settings.source, Source);
         pick("Frequency scale", FrequencyScale::ALL, settings.frequency_scale, Scale);
@@ -42,6 +39,7 @@ settings_view! {
         slider!("Floor", settings.floor_db.get(), DB_FLOOR_RANGE, FloorDb, "{:.0} dB");
         tilt_slider(settings.tilt_db.get(), TiltDb);
         quarter_turn_slider(settings.rotation, Rotation);
+        slider!("Scroll speed", settings.scroll_speed.get(), SCROLL_SPEED_RANGE, Speed, "{} px/s");
         toggle("Loop", settings.looping, Looping);
     );
     "Analysis" [[
@@ -54,7 +52,6 @@ settings_view! {
         })),
     ].into_iter().flatten()] => form!(
         pick("FFT size", &FFT_OPTIONS[..], settings.fft_size.get(), FftSize);
-        pick("Hop divisor", &HOP_DIVISORS[..], hop_divisor, HopDivisor);
         pick("Window", WindowKind::ALL, settings.window, Window);
         toggle("Reassignment", settings.use_reassignment, UseReassignment);
         settings.use_reassignment.then(|| toggle("Hilbert transform", settings.use_hilbert, UseHilbert));

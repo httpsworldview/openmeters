@@ -240,7 +240,7 @@ visual_settings!(SpectrumSettings from SpectrumConfig {
 });
 
 visual_settings!(SpectrogramSettings from SpectrogramConfig {
-    fft_size: FftSize, hop_size: NonZeroUsize, window: WindowKind, use_reassignment: bool,
+    fft_size: FftSize, scroll_speed: ScrollSpeed, window: WindowKind, use_reassignment: bool,
     use_hilbert: bool, source: Channel,
 } extra {
     frequency_scale: FrequencyScale = FrequencyScale::default(),

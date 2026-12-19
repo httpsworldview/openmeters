@@ -2,9 +2,8 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::{
-    DB_FLOOR_RANGE, FFT_OPTIONS, HOP_DIVISORS, fmt_ms, get_closest_hop_divisor, quarter_turn_label,
-    quarter_turn_slider, set, settings_messages, settings_pane, settings_view, tilt_slider,
-    update_fft_size, update_hop_divisor,
+    DB_FLOOR_RANGE, FFT_OPTIONS, fmt_ms, quarter_turn_label, quarter_turn_slider, set,
+    settings_messages, settings_pane, settings_view, tilt_slider,
 };
 use crate::persistence::settings::SpectrumSettings;
 use crate::ui::widgets::{SliderRange, chip, pick, toggle};
@@ -16,7 +15,9 @@ use crate::visuals::options::{
 use crate::visuals::spectrum::processor::{
     AveragingMode, DEFAULT_SPECTRUM_PEAK_DECAY, DEFAULT_SPECTRUM_TIME_CONSTANT,
 };
+use std::num::NonZeroUsize;
 
+const HOP_DIVISORS: [usize; 7] = [4, 6, 8, 16, 32, 64, 128];
 const TIME_CONSTANT_RANGE: SliderRange = SliderRange::new(0.0, 1.0, 0.005);
 const DECAY_RANGE: SliderRange = SliderRange::new(0.0, 120.0, 0.5);
 const BARS_RANGE: SliderRange = SliderRange::new(8.0, 128.0, 1.0);
@@ -56,9 +57,30 @@ fn averaging(mode: AvgMode, time_constant: Seconds, decay_per_second: Finite) ->
     }
 }
 
+fn hop_divisor(settings: &SpectrumSettings) -> usize {
+    let ratio = settings.fft_size.get() as f32 / settings.hop_size.get() as f32;
+    let distance = |d: usize| (ratio - d as f32).abs();
+    HOP_DIVISORS
+        .into_iter()
+        .min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
+        .unwrap()
+}
+
+fn set_hop(settings: &mut SpectrumSettings, divisor: usize) -> bool {
+    let hop = NonZeroUsize::new(settings.fft_size.get() / divisor).unwrap_or(NonZeroUsize::MIN);
+    set(&mut settings.hop_size, hop)
+}
+
 settings_messages!(pane, settings, value {
-    FftSize(usize) => update_fft_size(&mut settings.fft_size, &mut settings.hop_size, value);
-    HopDivisor(usize) => update_hop_divisor(settings.fft_size, &mut settings.hop_size, value);
+    FftSize(usize) => {
+        let divisor = hop_divisor(settings);
+        let changed = settings.fft_size.set(value);
+        if changed {
+            set_hop(settings, divisor);
+        }
+        changed
+    };
+    HopDivisor(usize) => set_hop(settings, value);
     Source(Channel) => set(&mut settings.source, value);
     SecondarySource(Channel) => set(&mut settings.secondary_source, value);
     Scale(FrequencyScale) => set(&mut settings.frequency_scale, value);
@@ -100,7 +122,7 @@ settings_view! {
         let primary = settings.source != Channel::None;
         let secondary = settings.secondary_source != Channel::None;
         let bars = settings.display_mode == SpectrumDisplayMode::Bar;
-        let hop_divisor = get_closest_hop_divisor(settings.fft_size.get(), settings.hop_size.get());
+        let hop_divisor = hop_divisor(settings);
         let direction = if settings.reverse_frequency { HighToLow } else { LowToHigh };
 
         let (avg_mode, averaging) = match settings.averaging {

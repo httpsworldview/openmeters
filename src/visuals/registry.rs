@@ -135,11 +135,10 @@ visuals! {
     Spectrogram(320.0, 300.0) =>
         spectrogram::SpectrogramProcessor, SpectrogramState;
         buffered_signal(has_buffered_signal);
+        presentation(offset_frames);
         pre_ingest(p, s) {
-            let width = s.borrow().view_width as usize;
-            if width > 0 {
-                p.set_config_field(|cfg| &mut cfg.history_length, width);
-            }
+            let width = s.borrow().view_width;
+            p.set_config_field(|cfg| &mut cfg.history_length, width);
         };
         config(cfg);
         apply(p, s, set);

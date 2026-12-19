@@ -13,17 +13,16 @@ use crate::persistence::settings::{PaletteSettings, SettingsHandle, VisualConfig
 use crate::ui::theme::Palette;
 use crate::ui::widgets::SliderRange;
 use crate::ui::widgets::palette_editor::{PaletteChange, PaletteEditor, PaletteEvent};
-use crate::util::audio::{DB_FLOOR, FftSize, NegativeDb};
+use crate::util::audio::{DB_FLOOR, NegativeDb};
 use crate::util::set_if_changed as set;
 use crate::visuals::registry::VisualManagerHandle;
 use iced::Element;
-use std::num::NonZeroUsize;
 
 const FFT_OPTIONS: [usize; 5] = [1024, 2048, 4096, 8192, 16384];
-const HOP_DIVISORS: [usize; 7] = [4, 6, 8, 16, 32, 64, 128];
 const QUARTER_TURNS: SliderRange = SliderRange::new(-1.0, 2.0, 1.0);
 const DB_FLOOR_RANGE: SliderRange = SliderRange::new(DB_FLOOR, NegativeDb::MAX, 1.0);
 const TILT_RANGE: SliderRange = SliderRange::new(-6.0, 6.0, 0.5);
+const SCROLL_SPEED_RANGE: SliderRange = SliderRange::new(10.0, 1000.0, 0.5);
 
 fn quarter_turn_label(rotation: i8) -> String {
     format!("{}\u{00b0}", i32::from(rotation) * 90)
@@ -160,33 +159,6 @@ fn show_palette(
             };
         });
     }
-}
-
-fn get_closest_hop_divisor(fft_size: usize, hop_size: usize) -> usize {
-    let ratio = fft_size as f32 / hop_size as f32;
-    HOP_DIVISORS
-        .into_iter()
-        .min_by(|&left, &right| {
-            (ratio - left as f32)
-                .abs()
-                .total_cmp(&(ratio - right as f32).abs())
-        })
-        .unwrap()
-}
-
-// Preserve the nearest supported hop divisor.
-fn update_fft_size(fft_size: &mut FftSize, hop_size: &mut NonZeroUsize, new_size: usize) -> bool {
-    let hop_divisor = get_closest_hop_divisor(fft_size.get(), hop_size.get());
-    if !fft_size.set(new_size) {
-        return false;
-    }
-    update_hop_divisor(*fft_size, hop_size, hop_divisor);
-    true
-}
-
-fn update_hop_divisor(fft_size: FftSize, hop_size: &mut NonZeroUsize, divisor: usize) -> bool {
-    let hop = NonZeroUsize::new(fft_size.get() / divisor).unwrap_or(NonZeroUsize::MIN);
-    set(hop_size, hop)
 }
 
 macro_rules! settings_pane {

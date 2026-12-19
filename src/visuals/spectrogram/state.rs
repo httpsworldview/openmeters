@@ -5,6 +5,7 @@ use super::processor::{
     ColumnKind, SpectrogramColumn, SpectrogramConfig, SpectrogramUpdate, history_columns,
 };
 use super::render::{PendingColumns, SPECTROGRAM_PALETTE_SIZE, SpectrogramParams};
+use super::time::TimeAxis;
 use crate::persistence::settings::SpectrogramSettings;
 use crate::util::{
     audio::musical::MusicalNote,
@@ -67,6 +68,7 @@ crate::macros::default_struct! {
         pending: Arc<Mutex<PendingColumns>> = Arc::default(),
         quiescent_columns: u32 = 0,
         looping: LoopCursor = LoopCursor::default(),
+        time: TimeAxis = TimeAxis::default(),
     }
 }
 
@@ -79,7 +81,8 @@ impl SpectrogramHistory {
                 ..Default::default()
             };
         }
-        self.looping.position += snap.new_columns.len() as f64;
+        self.looping.position += (snap.time.columns - self.time.columns) as f64;
+        self.time = snap.time;
         let capacity = snap.ring_capacity;
         let resized = capacity != self.ring_capacity;
         if snap.new_columns.is_empty() && !resized {
@@ -132,13 +135,14 @@ crate::macros::default_struct! {
         stop_spreads: [f32; SPECTROGRAM_PALETTE_SIZE] = [1.0; SPECTROGRAM_PALETTE_SIZE],
         settings: SpectrogramSettings = SpectrogramSettings::default(),
         sample_rate: f32 = SpectrogramConfig::default().sample_rate.hz(),
+        pub(in crate::visuals) offset_frames: f64 = 0.0,
+        scroll_margin: usize = 0,
         bin_hz: f32 = 0.0,
-        hop_size: usize = SpectrogramConfig::default().hop_size.get(),
         reassigned_power_scale: f32 = 1.0,
-        edge_delay: usize = 0,
+        reassigned_window: usize = 0,
         zoom: f32 = 1.0,
         pan: f32 = 0.5,
-        pub(in crate::visuals) view_width: u32 = 0,
+        pub(in crate::visuals) view_width: usize = 0,
         piano_labels: [Paragraph; 8] = std::array::from_fn(|octave| {
             let text = format!("C{}", octave + 1);
             let mut label = paragraph(&text, PIANO_LABEL_SIZE, Size::INFINITE);
@@ -160,14 +164,15 @@ impl SpectrogramState {
 
     pub fn reset_audio(&mut self) {
         self.history = SpectrogramHistory::default();
+        self.offset_frames = 0.0;
     }
 
     pub fn apply_snapshot(&mut self, snap: SpectrogramUpdate) {
         self.sample_rate = snap.sample_rate.hz();
         self.bin_hz = self.sample_rate / snap.fft_size as f32;
-        self.hop_size = snap.hop_size;
         self.reassigned_power_scale = snap.reassigned_power_scale;
-        self.edge_delay = snap.edge_delay;
+        self.reassigned_window = snap.reassigned_window;
+        self.scroll_margin = snap.scroll_margin;
         self.history.apply_update(snap);
     }
 
@@ -175,7 +180,7 @@ impl SpectrogramState {
         let capacity = history_columns(
             self.history.col_kind,
             self.history.points_per_column,
-            self.view_width as usize,
+            self.view_width + self.scroll_margin,
         );
         self.view_width > 0
             && self.history.ring_capacity == capacity
@@ -198,6 +203,9 @@ impl SpectrogramState {
             ring_capacity: history.ring_capacity,
             points_per_column: history.points_per_column,
             col_count: history.col_count,
+            elapsed_columns: history.time.columns,
+            scroll_offset: history.time.display_offset(self.offset_frames) as f32,
+            scroll_margin: self.scroll_margin,
             write_slot: history.write_slot,
             pending: Arc::clone(&history.pending),
             slot_counts: Arc::clone(&history.slot_counts),
@@ -253,17 +261,42 @@ impl SpectrogramState {
         (1.0 - offset.y / size.height).clamp(0.0, 1.0)
     }
 
-    // 1 column = 1 logical pixel on the time axis, matching the shader.
-    fn time_ago_at_cursor(&self, cursor: Point, bounds: Rectangle) -> Option<f32> {
-        let (offset, size) = self.frame_cursor(cursor, bounds);
-        let age = if self.settings.looping {
-            let LoopCursor { period, position } = self.history.looping;
-            (position - f64::from(offset.x)).rem_euclid(period) as f32
+    fn seconds_ago(&self, x: f32, width: f32) -> Option<f32> {
+        let history = &self.history;
+        if history.col_count == 0 {
+            return None;
+        }
+        let time = &history.time;
+        let x = f64::from(x);
+        let count = f64::from(history.col_count);
+        let (age, offset) = if self.settings.looping {
+            let cursor = history.looping.column();
+            let period = history.looping.period;
+            if history.col_kind == ColumnKind::Classic {
+                let age = (cursor - 1.0 - x.floor()).rem_euclid(period);
+                return (age < count).then(|| {
+                    let frame = time.column(time.columns - 1 - age as u64).frame;
+                    (time.frame - frame) as f32 / self.sample_rate
+                });
+            }
+            if x >= cursor && cursor >= count {
+                return None;
+            }
+            ((cursor - x).rem_euclid(period), 0.0)
         } else {
-            size.width - offset.x
+            let live = f64::from(width) - time.display_offset(self.offset_frames);
+            (live - x, self.offset_frames)
         };
-        (age < self.history.col_count as f32)
-            .then(|| (age * self.hop_size as f32 + self.edge_delay as f32) / self.sample_rate)
+        // Reassigned points can reach back a whole window before the oldest column.
+        if age >= count - 0.5 {
+            let oldest = time.column(time.columns - u64::from(history.col_count));
+            let first = oldest.frame - self.reassigned_window as u64;
+            if time.frame_at_age(age - 0.5) <= first as f64 {
+                return None;
+            }
+        }
+        let frames = time.frame as f64 + offset - time.frame_at_age(age);
+        Some((frames.max(0.0) / f64::from(self.sample_rate)) as f32)
     }
 
     fn inspection_lines(
@@ -273,7 +306,16 @@ impl SpectrogramState {
         uv_range: [f32; 2],
     ) -> Option<readout::Lines> {
         let freq = self.frequency_at_cursor(cursor, bounds, uv_range);
-        let age = self.time_ago_at_cursor(cursor, bounds).map_or_else(
+        // The pointer cannot reach the exclusive edge of the pane. Let the
+        // one-pixel crosshair touch zero even at slow scroll speeds.
+        let center = Point::new(cursor.x.floor() + 0.5, cursor.y.floor() + 0.5);
+        let (offset, size) = self.frame_cursor(center, bounds);
+        let x = if !self.settings.looping && offset.x + 0.5 >= size.width {
+            size.width
+        } else {
+            offset.x.clamp(0.0, size.width.next_down().max(0.0))
+        };
+        let age = self.seconds_ago(x, size.width).map_or_else(
             || String::from("--"),
             |seconds| format!("{} ago", fmt_duration(seconds)),
         );
@@ -554,7 +596,7 @@ crate::visuals::visualization_widget!(Spectrogram<Message>, SpectrogramState, {
         let bounds = layout.bounds();
         let mut state = this.state.borrow_mut();
         let time_extent = state.turn().frame(bounds).width.max(1.0);
-        state.view_width = time_extent.ceil() as u32;
+        state.view_width = time_extent.ceil() as usize;
         state.anchor_loop(time_extent);
         let uv_y_range = state.uv_y_range();
         let piano_roll = state.settings.piano_roll_overlay;
@@ -591,10 +633,100 @@ crate::visuals::visualization_widget!(Spectrogram<Message>, SpectrogramState, {
 
 #[cfg(test)]
 mod tests {
-    use super::super::processor::tests::reassigned_points;
+    use super::super::processor::{
+        SpectrogramProcessor,
+        tests::{feed, modes, process_samples, reassigned_points},
+    };
     use super::*;
     use crate::dsp::SampleRate;
-    use crate::util::audio::DB_FLOOR;
+    use crate::util::audio::{DB_FLOOR, WindowKind, white_noise};
+    use crate::visuals::Configurable;
+    use crate::visuals::options::ScrollSpeed;
+
+    fn frames_ago(state: &SpectrogramState, x: f32, width: f32) -> Option<usize> {
+        let seconds = state.seconds_ago(x, width)?;
+        Some((seconds * SampleRate::DEFAULT.hz()).round() as usize)
+    }
+
+    #[test]
+    fn crosshair_tracks_a_speed_change_halfway_through_a_column() {
+        let [classic, real, analytic] = modes(64, 20.0);
+        for (mut cfg, len, delay) in [(classic, 64, 32), (real, 66, 0), (analytic, 512, 127)] {
+            cfg.history_length = 3;
+            let mut p = SpectrogramProcessor::new(cfg);
+            let mut state = SpectrogramState::default();
+            let mut advance = |state: &mut SpectrogramState, speed, n| {
+                p.set_config_field(|c| &mut c.scroll_speed, ScrollSpeed::must(speed));
+                let snap = feed(&mut p, &white_noise(n));
+                assert!(snap.new_columns.iter().all(|column| !column.is_quiescent()));
+                let count = snap.new_columns.len();
+                state.apply_snapshot(snap);
+                state.anchor_loop(3.0);
+                count
+            };
+            assert_eq!(advance(&mut state, 20.0, len + 1200 - delay), 1);
+            assert_eq!(frames_ago(&state, 2.5, 3.0), Some(1200));
+            assert_eq!(advance(&mut state, 200.0, 119 + delay), 0);
+            assert_eq!(frames_ago(&state, 2.75, 3.0), Some(60));
+            assert_eq!(advance(&mut state, 200.0, 1), 1);
+            let newest = 3.0 - delay as f32 / 240.0;
+            let ages =
+                [3.0, newest, newest - 0.5, newest - 1.0].map(|x| frames_ago(&state, x, 3.0));
+            assert_eq!(ages, [0, delay, delay + 120, delay + 1320].map(Some));
+            if !cfg.use_reassignment {
+                assert_eq!(frames_ago(&state, 0.0, 3.0), None);
+                state.settings.looping = true;
+                advance(&mut state, 200.0, 480);
+                let ages = [0.0, 1.0, 2.0].map(|x| frames_ago(&state, x, 3.0));
+                assert_eq!(ages, [32, 512, 272].map(Some));
+            }
+        }
+    }
+
+    #[test]
+    fn inspection_snaps_to_the_live_edge_without_wrapping_loop_edges() {
+        let mut state = SpectrogramState::default();
+        let [classic, ..] = modes(64, 10.0);
+        state.apply_snapshot(process_samples(classic, &white_noise(48_000)));
+        for (looping, origin, x, expected) in [
+            (true, 0.25, 4.20, "0.10 s ago"),
+            (true, 0.55, 0.55, "0.40 s ago"),
+            (false, 0.0, 3.0, "0.00 s ago"),
+        ] {
+            state.settings.looping = looping;
+            state.anchor_loop(4.0);
+            let bounds = Rectangle::new(Point::new(origin, origin), Size::new(4.0, 4.0));
+            for (rotation, cursor) in [(0, Point::new(x, 1.0)), (1, Point::new(1.0, x))] {
+                state.settings.rotation = rotation;
+                assert_eq!(
+                    state.inspection_lines(cursor, bounds, [0.0, 1.0]).unwrap()[2],
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crosshair_dates_an_impulse_in_the_first_reassigned_window() {
+        let [_, real, analytic] = modes(4096, 187.5);
+        for (mut config, len, delay) in [(real, 4098, 0), (analytic, 8192, 2047)] {
+            let mut state = SpectrogramState::default();
+            config.window = WindowKind::Rectangular;
+            let mut samples = vec![0.0; len];
+            let age = delay + 2049 + 128;
+            let center = len - age;
+            samples[center - 1..=center + 1].copy_from_slice(&[-0.5, 1.0, -0.5]);
+            let snap = process_samples(config, &samples);
+            let points = reassigned_points(&snap.new_columns[0]);
+            let impulse = points[points.len() / 2].time_offset;
+            state.apply_snapshot(snap);
+            state.offset_frames = -144.0;
+            let pixels = visual_params(&state).0.scroll_offset - impulse;
+            assert!((pixels * 256.0 - (age - 144) as f32).abs() < 0.01);
+            assert_eq!(frames_ago(&state, 32.0 - pixels, 32.0), Some(age - 144));
+            assert_eq!(frames_ago(&state, 0.5, 32.0), None);
+        }
+    }
 
     impl SpectrogramState {
         fn append(&mut self, width: usize, new_columns: Vec<SpectrogramColumn>) {
@@ -604,16 +736,23 @@ mod tests {
                 ColumnKind::Classic => (2, 1.0),
             };
             let capacity = history_columns(kind, points_per_column as u32, width);
-            let reset = self.history.col_count == 0;
+            let mut time = self.history.time.clone();
+            let reset = time.columns == 0;
+            time.push(new_columns.len(), (1, 1));
+            if reset {
+                time.restart_at(1);
+            }
+            time.advance(time.frame, capacity, 0);
             self.apply_snapshot(SpectrogramUpdate {
                 fft_size: (points_per_column - 1) * 2,
                 points_per_column,
-                hop_size: 1,
+                time,
                 sample_rate: SampleRate::DEFAULT,
                 ring_capacity: capacity,
+                scroll_margin: 0,
                 reset,
                 reassigned_power_scale,
-                edge_delay: 0,
+                reassigned_window: 0,
                 new_columns,
             });
         }
