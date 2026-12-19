@@ -44,6 +44,8 @@ crate::macros::default_struct! {
             (kind, ModuleSettings { enabled: true, ..ModuleSettings::new(kind) })
         }).collect(),
         pub order: Vec<VisualKind> = Vec::new(),
+        #[serde(skip_serializing_if = "Option::is_none")]
+        linked_scroll_speed: Option<ScrollSpeed> = None,
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         pub width_basis: BTreeMap<VisualKind, WidthBasis> = BTreeMap::new(),
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -55,6 +57,8 @@ impl VisualSettings {
     pub(super) fn read_fields(map: &mut Map<String, Value>, out: &mut Self, scope: &str) {
         let modules = ModuleSettings::from_value_lossy;
         lossy::keyed(map, "modules", &mut out.modules, scope, modules);
+        lossy::fields!(map, out, scope; linked_scroll_speed);
+        out.link_speeds(out.linked_scroll_speed);
         lossy::list(map, "order", &mut out.order, scope);
         let basis = |_, value, scope: &str| lossy::value(value, scope);
         lossy::keyed(map, "width_basis", &mut out.width_basis, scope, basis);
@@ -96,8 +100,31 @@ impl VisualSettings {
     }
 
     pub(crate) fn set_config(&mut self, config: VisualConfig) {
-        let kind = config.kind();
-        self.module_mut(kind).config = config;
+        let linked = self.linked_scroll_speed;
+        let stored = &mut self.module_mut(config.kind()).config;
+        *stored = config;
+        if let (Some(old), Some(speed)) = (linked, stored.scroll_speed_mut().copied())
+            && old != speed
+        {
+            self.link_speeds(Some(speed));
+        }
+    }
+
+    pub(crate) fn speeds_linked(&self) -> bool {
+        self.linked_scroll_speed.is_some()
+    }
+
+    // The link overrides even missing modules on load. Unlinking preserves both speeds.
+    pub(crate) fn link_speeds(&mut self, speed: Option<ScrollSpeed>) {
+        self.linked_scroll_speed = speed;
+        let Some(speed) = speed else { return };
+        for &kind in VisualKind::ALL {
+            let mut config = self.config(kind);
+            if let Some(value) = config.scroll_speed_mut() {
+                *value = speed;
+                self.module_mut(kind).config = config;
+            }
+        }
     }
 }
 
@@ -156,7 +183,6 @@ macro_rules! visual_configs {
                     })*
                 }
             }
-
         }
     };
 }
@@ -168,6 +194,16 @@ visual_configs! {
     Spectrogram(SpectrogramSettings),
     Spectrum(SpectrumSettings),
     Stereometer(StereometerSettings),
+}
+
+impl VisualConfig {
+    fn scroll_speed_mut(&mut self) -> Option<&mut ScrollSpeed> {
+        match self {
+            Self::Waveform(s) => Some(&mut s.scroll_speed),
+            Self::Spectrogram(s) => Some(&mut s.scroll_speed),
+            _ => None,
+        }
+    }
 }
 
 macro_rules! visual_settings {
@@ -286,6 +322,20 @@ mod tests {
 
     fn load(value: Value) -> VisualSettings {
         lossy::settings(value, "visuals", VisualSettings::read_fields)
+    }
+
+    #[test]
+    fn linked_speed_overrides_conflicts_without_enabling_missing_modules() {
+        let settings = load(json!({"linked_scroll_speed": 345.5, "modules": {
+            "spectrogram": {"config": {"scroll_speed": 12.0}}
+        }}));
+        assert!(!settings.is_enabled(VisualKind::Waveform));
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["linked_scroll_speed"], 345.5);
+        for kind in ["spectrogram", "waveform"] {
+            assert_eq!(saved["modules"][kind]["config"]["scroll_speed"], 345.5);
+        }
+        assert_eq!(load(saved), settings);
     }
 
     #[test]

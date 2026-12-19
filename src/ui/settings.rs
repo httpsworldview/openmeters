@@ -12,10 +12,11 @@ use crate::domain::visuals::VisualKind;
 use crate::dsp::SampleRate;
 use crate::persistence::settings::{PaletteSettings, SettingsHandle, VisualConfig};
 use crate::ui::theme::Palette;
-use crate::ui::widgets::SliderRange;
 use crate::ui::widgets::palette_editor::{PaletteChange, PaletteEditor, PaletteEvent};
+use crate::ui::widgets::{SliderRange, toggle};
 use crate::util::audio::{DB_FLOOR, NegativeDb};
 use crate::util::set_if_changed as set;
+use crate::visuals::options::ScrollSpeed;
 use crate::visuals::registry::VisualManagerHandle;
 use iced::Element;
 
@@ -54,13 +55,72 @@ fn tilt_slider<'a, M: Clone + 'a>(
     slider!("Spectral tilt", tilt_db, TILT_RANGE, on_change, label)
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum ScrollEdit {
+    Slide(f32),
+    Link(bool),
+}
+
+impl ScrollEdit {
+    fn apply(self, speed: &mut ScrollSpeed) -> Change {
+        match self {
+            Self::Slide(value) => Change::Config(speed.set(value)),
+            Self::Link(linked) => Change::Link(linked.then_some(*speed)),
+        }
+    }
+}
+
+fn scroll_controls<'a>(speed: ScrollSpeed, linked: bool) -> Element<'a, ScrollEdit> {
+    form!(
+        slider!("Scroll speed", speed.get(), SCROLL_SPEED_RANGE, ScrollEdit::Slide, "{} px/s");
+        toggle("Link speeds", linked, ScrollEdit::Link);
+    )
+    .into()
+}
+
 fn fmt_ms(seconds: f32, decimals: usize) -> String {
     format!("{:.decimals$} ms", seconds * 1000.0)
 }
 
 #[derive(Clone, Copy)]
 struct ViewContext {
+    speeds_linked: bool,
     rate: Option<SampleRate>,
+}
+
+enum Change {
+    Config(bool),
+    Link(Option<ScrollSpeed>),
+    Palette(Option<PaletteChange>),
+}
+
+impl From<bool> for Change {
+    fn from(changed: bool) -> Self {
+        Self::Config(changed)
+    }
+}
+
+impl Change {
+    fn apply(
+        self,
+        settings: &SettingsHandle,
+        config: VisualConfig,
+        editor: &mut PaletteEditor,
+    ) -> Option<PaletteChange> {
+        match self {
+            Self::Palette(change) => return change,
+            Self::Config(false) => return None,
+            Self::Config(true) => settings.edit(|s| s.visuals.set_config(config)),
+            Self::Link(speed) => {
+                if settings.borrow().data.visuals.speeds_linked() == speed.is_some() {
+                    return None;
+                }
+                settings.edit(|s| s.visuals.link_speeds(speed));
+            }
+        }
+        // Saving settings also saves a drag whose release was lost.
+        editor.save_changes()
+    }
 }
 
 macro_rules! settings_modules {
@@ -73,7 +133,10 @@ macro_rules! settings_modules {
         impl ActiveSettings {
             pub(in crate::ui) fn open(kind: VisualKind, settings: &SettingsHandle) -> Self {
                 let settings = settings.borrow();
-                let palette = load_palette(kind, settings.theme().palettes.get(&kind));
+                let mut palette = PaletteEditor::new(Palette::for_kind(kind));
+                if let Some(stored) = settings.theme().palettes.get(&kind) {
+                    palette.load(stored);
+                }
                 match settings.data.visuals.config(kind) {
                     $(VisualConfig::$variant(config) => Self::$variant($module::create(config, palette)),)+
                 }
@@ -89,9 +152,11 @@ macro_rules! settings_modules {
 
             pub(in crate::ui) fn view(
                 &self,
+                settings: &SettingsHandle,
                 rate: Option<SampleRate>,
             ) -> Element<'_, SettingsMessage> {
                 let context = ViewContext {
+                    speeds_linked: settings.borrow().data.visuals.speeds_linked(),
                     rate,
                 };
                 match self {
@@ -118,20 +183,14 @@ macro_rules! settings_modules {
                 manager: &VisualManagerHandle,
                 settings: &SettingsHandle,
             ) {
-                match (self, message) {
+                let (change, config, palette) = match (self, message) {
                     $((Self::$variant(pane), SettingsMessage::$variant(message)) => {
-                        let (changed, change) = pane.handle(message);
-                        if changed {
-                            let config = VisualConfig::$variant(pane.settings);
-                            settings.edit(|s| s.visuals.set_config(config));
-                        }
-                        if let Some(change) = change {
-                            let palette = pane.palette.settings();
-                            let palette = palette.as_ref();
-                            show_palette(VisualKind::$variant, palette, change, manager, settings);
-                        }
+                        (pane.handle(message), VisualConfig::$variant(pane.settings), &mut pane.palette)
                     })+
-                    _ => {}
+                    _ => return,
+                };
+                if let Some(change) = change.apply(settings, config, palette) {
+                    show_palette(config.kind(), palette.settings().as_ref(), change, manager, settings);
                 }
             }
         }
@@ -145,14 +204,6 @@ settings_modules! {
     spectrum => Spectrum,
     stereometer => Stereometer,
     waveform => Waveform,
-}
-
-fn load_palette(kind: VisualKind, stored: Option<&PaletteSettings>) -> PaletteEditor {
-    let mut editor = PaletteEditor::new(Palette::for_kind(kind));
-    if let Some(stored) = stored {
-        editor.load(stored);
-    }
-    editor
 }
 
 fn show_palette(
@@ -193,10 +244,7 @@ macro_rules! settings_pane {
             loaded_settings: $settings_ty,
             palette: $crate::ui::widgets::palette_editor::PaletteEditor,
         ) -> Pane {
-            $(
-                let $source = &loaded_settings;
-                $(let $field: $ty = $init;)*
-            )?
+            $(let $source = &loaded_settings;)?
             $(
                 let mut palette = palette;
                 let $editor = &mut palette;
@@ -207,7 +255,7 @@ macro_rules! settings_pane {
                 settings: loaded_settings,
                 palette,
                 disclosure: Default::default(),
-                $($($field,)*)?
+                $($($field: $init,)*)?
             }
         }
     };
@@ -225,20 +273,17 @@ macro_rules! settings_messages {
         }
 
         impl Pane {
-            /// Whether settings changed, and how the palette did.
-            pub(super) fn handle(&mut self, message: Message) -> (bool, Option<super::PaletteChange>) {
+            pub(super) fn handle(&mut self, message: Message) -> super::Change {
                 let $pane = self;
                 let $settings = &mut $pane.settings;
-                let changed = match message {
-                    $(Message::$variant($value) => $handler,)+
-                    Message::Palette($value) => return (false, $pane.palette.update($value)),
+                match message {
+                    $(Message::$variant($value) => super::Change::from($handler),)+
+                    Message::Palette($value) => super::Change::Palette($pane.palette.update($value)),
                     Message::Toggle(title) => {
                         $pane.disclosure.toggle(title);
-                        return (false, None);
+                        super::Change::Config(false)
                     }
-                };
-                // Saving settings also saves a drag whose release was lost.
-                (changed, changed.then(|| $pane.palette.save_changes()).flatten())
+                }
             }
         }
     };
@@ -286,7 +331,37 @@ use {settings_messages, settings_pane, settings_view};
 mod tests {
     use super::*;
     use crate::ui::widgets::palette_editor::{HsvEdit::Alpha, PaletteEvent::*};
-    use waveform::Message::{Palette, ScrollSpeed};
+    use waveform::Message::{Looping, Palette};
+
+    #[test]
+    fn either_panel_can_link_speeds_without_linking_loops() {
+        use ScrollEdit::{Link, Slide};
+        use VisualKind::{Spectrogram, Waveform};
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = SettingsHandle::load_from(dir.path());
+        let manager = VisualManagerHandle::default();
+        let edit = |kind, message| {
+            ActiveSettings::open(kind, &settings).handle(message, &manager, &settings);
+            let settings = settings.borrow();
+            let configs = [Waveform, Spectrogram].map(|kind| settings.data.visuals.config(kind));
+            let [VisualConfig::Waveform(w), VisualConfig::Spectrogram(s)] = configs else {
+                unreachable!()
+            };
+            assert!(w.looping && !s.looping);
+            [w.scroll_speed.get(), s.scroll_speed.get()]
+        };
+        let wave = |e| SettingsMessage::Waveform(waveform::Message::Speed(e));
+        let spec = |e| SettingsMessage::Spectrogram(spectrogram::Message::Speed(e));
+        let looping = SettingsMessage::Waveform(Looping(true));
+        assert_eq!(edit(Waveform, looping), [200.0, 187.5]);
+        assert_eq!(edit(Spectrogram, spec(Link(true))), [187.5; 2]);
+        assert_eq!(edit(Waveform, wave(Slide(600.5))), [600.5; 2]);
+        assert_eq!(edit(Spectrogram, spec(Link(false))), [600.5; 2]);
+        assert_eq!(edit(Waveform, wave(Slide(180.0))), [180.0, 600.5]);
+        assert_eq!(edit(Waveform, wave(Link(true))), [180.0; 2]);
+        assert_eq!(edit(Spectrogram, spec(Slide(100.5))), [100.5; 2]);
+    }
 
     #[test]
     fn palette_drags_save_with_settings_and_only_when_changed() {
@@ -310,8 +385,13 @@ mod tests {
         send(Palette(Adjust(Alpha(0.5))));
         send(Palette(EditHex(Some("#123".into()))));
         assert!(theme().is_none());
-        send(ScrollSpeed(123.0));
+        send(waveform::Message::Speed(ScrollEdit::Link(false)));
+        assert!(theme().is_none());
+        send(waveform::Message::Speed(ScrollEdit::Link(true)));
         assert!(theme().unwrap().stops().next().unwrap().a < 1.0);
+        send(Palette(Adjust(Alpha(0.25))));
+        send(Looping(true));
+        assert_eq!(theme().unwrap().stops().next().unwrap().a, 64.0 / 255.0);
     }
 
     #[test]
