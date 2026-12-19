@@ -48,10 +48,15 @@ open an issue or pull request.
   - Zero-crossing trigger for traditional scope behavior.
 - **Spectrogram**
   - Selectable source: left, right, mid/mono (default), side, or none.
-  - A multitude of window types, lengths, and hop sizes.
+  - Adjustable scroll speed in logical pixels per second, optionally
+    linked to the waveform.
+  - Selectable window type and length, with an overlap or gap readout.
   - Classic STFT rendering.
   - Time-frequency reassignment (Similar to Wavecandy's "Enhanced
-    frequency" mode, or MiniMeters' "Sharper" mode.)
+    frequency" mode, or MiniMeters' "Sharper" mode.) 
+	- Optionally enhanced via [**Hilbert
+    transform**](https://en.wikipedia.org/wiki/Hilbert_transform)
+    (under "Analysis" in settings).
   - Click-and-hold crosshair with frequency, note, and time tooltip.
   - Piano-roll overlay.
   - Loop mode: overwrites the oldest columns instead of scrolling. A
@@ -79,7 +84,8 @@ open an issue or pull request.
     dot size, and grid.
 - **Waveform**
   - Selectable left, right, mid/mono, side, or `none` channel lanes.
-  - Adjustable scroll speed.
+  - Adjustable scroll speed in logical pixels per second, optionally
+    linked to the spectrogram.
   - Loop mode, as in the spectrogram.
   - Optional low/mid/high band-level history overlay, clipped out at
     the history floor.
