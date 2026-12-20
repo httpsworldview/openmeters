@@ -51,10 +51,10 @@ lossy::settings_struct! {
     #[derive(Debug, Clone, PartialEq, Serialize)]
     pub struct BarSettings {
         pub enabled: bool = true,
-        pub alignment: BarAlignment = BarAlignment::default(),
+        pub alignment: BarAlignment,
         pub height: BarHeight = BarHeight::must(BAR_DEFAULT_HEIGHT),
         #[serde(skip_serializing_if = "Option::is_none")]
-        pub monitor: Option<String> = None,
+        pub monitor: Option<String>,
     }
 }
 

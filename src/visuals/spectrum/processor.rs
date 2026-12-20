@@ -41,7 +41,7 @@ crate::macros::default_struct! {
         pub window: WindowKind = WindowKind::Hann,
         pub averaging: AveragingMode = AveragingMode::None,
         // Keeps every peak, whatever the averaging, while the traces are inspected.
-        pub hold: bool = false,
+        pub hold: bool,
         pub source: Channel = Channel::Mid,
         pub secondary_source: Channel = Channel::Side,
         pub floor_db: NegativeDb = NegativeDb::must(DEFAULT_SPECTRUM_DB_FLOOR),

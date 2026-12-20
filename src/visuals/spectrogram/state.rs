@@ -60,15 +60,15 @@ crate::macros::default_struct! {
     struct SpectrogramHistory {
         key: u64 = crate::visuals::next_key(),
         col_kind: ColumnKind = ColumnKind::Reassigned,
-        ring_capacity: u32 = 0,
-        write_slot: u32 = 0,
-        col_count: u32 = 0,
-        points_per_column: u32 = 0,
-        slot_counts: Arc<[u32]> = Arc::from([]),
-        pending: Arc<Mutex<PendingColumns>> = Arc::default(),
-        quiescent_columns: u32 = 0,
-        looping: LoopCursor = LoopCursor::default(),
-        time: TimeAxis = TimeAxis::default(),
+        ring_capacity: u32,
+        write_slot: u32,
+        col_count: u32,
+        points_per_column: u32,
+        slot_counts: Arc<[u32]>,
+        pending: Arc<Mutex<PendingColumns>>,
+        quiescent_columns: u32,
+        looping: LoopCursor,
+        time: TimeAxis,
     }
 }
 
@@ -133,25 +133,25 @@ crate::macros::default_struct! {
         palette: [Color; SPECTROGRAM_PALETTE_SIZE] = palettes::spectrogram::COLORS,
         stop_positions: [f32; SPECTROGRAM_PALETTE_SIZE] = palettes::spectrogram::DEFAULT_POSITIONS,
         stop_spreads: [f32; SPECTROGRAM_PALETTE_SIZE] = [1.0; SPECTROGRAM_PALETTE_SIZE],
-        settings: SpectrogramSettings = SpectrogramSettings::default(),
+        settings: SpectrogramSettings,
         sample_rate: f32 = SpectrogramConfig::default().sample_rate.hz(),
-        pub(in crate::visuals) offset_frames: f64 = 0.0,
-        scroll_margin: usize = 0,
-        bin_hz: f32 = 0.0,
+        pub(in crate::visuals) offset_frames: f64,
+        scroll_margin: usize,
+        bin_hz: f32,
         reassigned_power_scale: f32 = 1.0,
-        reassigned_window: usize = 0,
+        reassigned_window: usize,
         zoom: f32 = 1.0,
         pan: f32 = 0.5,
-        pub(in crate::visuals) view_width: usize = 0,
+        pub(in crate::visuals) view_width: usize,
         piano_labels: [Paragraph; 8] = std::array::from_fn(|octave| {
             let text = format!("C{}", octave + 1);
             let mut label = paragraph(&text, PIANO_LABEL_SIZE, Size::INFINITE);
             label.resize(label.min_bounds());
             label
         }),
-        piano_keys: PianoKeys = PianoKeys::default(),
-        tooltip: Readout = Readout::default(),
-        history: SpectrogramHistory = SpectrogramHistory::default(),
+        piano_keys: PianoKeys,
+        tooltip: Readout,
+        history: SpectrogramHistory,
     }
 }
 

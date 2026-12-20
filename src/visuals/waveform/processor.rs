@@ -40,9 +40,9 @@ pub enum Bands {
 crate::macros::default_struct! {
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct WaveColumn {
-        pub min: f32 = 0.0,
-        pub max: f32 = 0.0,
-        pub color_bands: [f32; BAND_COUNT] = [0.0; BAND_COUNT],
+        pub min: f32,
+        pub max: f32,
+        pub color_bands: [f32; BAND_COUNT],
         pub rms_db: [[f32; BAND_COUNT]; 2] = [[DB_FLOOR; BAND_COUNT]; 2],
     }
 }
@@ -119,11 +119,11 @@ impl BandTracker {
 
 crate::macros::default_struct! {
     pub struct WaveformProcessor {
-        config: WaveformConfig = WaveformConfig::default(),
-        band_analysis: Option<BandTracker> = None,
-        column_phase: u32 = 0,
+        config: WaveformConfig,
+        band_analysis: Option<BandTracker>,
+        column_phase: u32,
         extrema: [(f32, f32); DERIVED_CHANNELS] = EMPTY_EXTREMA,
-        pending_columns: Vec<WaveFrame> = Vec::new(),
+        pending_columns: Vec<WaveFrame>,
         reset_pending: bool = true,
     }
 }

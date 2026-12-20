@@ -234,7 +234,7 @@ impl VisualSlot {
 crate::macros::default_struct! {
     pub(crate) struct VisualManager {
         entries: Vec<Entry> = entries(),
-        format_generation: Option<u64> = None,
+        format_generation: Option<u64>,
     }
 }
 impl VisualManager {

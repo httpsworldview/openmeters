@@ -14,14 +14,14 @@ const INITIAL_VIEW_COLUMNS: usize = 512;
 
 crate::macros::default_struct! {
     pub(crate) struct WaveformState {
-        data: Arc<Mutex<WaveHistory>> = Arc::default(),
-        preview: WaveformPreview = WaveformPreview::default(),
-        pub(in crate::visuals) offset_frames: f64 = 0.0,
+        data: Arc<Mutex<WaveHistory>>,
+        preview: WaveformPreview,
+        pub(in crate::visuals) offset_frames: f64,
         view_columns: usize = INITIAL_VIEW_COLUMNS,
-        quiescent_columns: usize = 0,
-        looping: LoopCursor = LoopCursor::default(),
+        quiescent_columns: usize,
+        looping: LoopCursor,
         palette: [Color; BAND_COUNT] = palettes::waveform::COLORS,
-        settings: WaveformSettings = WaveformSettings::default(),
+        settings: WaveformSettings,
         keys: [u64; 2] = std::array::from_fn(|_| crate::visuals::next_key()),
     }
 }

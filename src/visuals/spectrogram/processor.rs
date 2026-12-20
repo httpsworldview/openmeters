@@ -32,9 +32,9 @@ crate::macros::default_struct! {
         pub scroll_speed: ScrollSpeed = ScrollSpeed::must(187.5),
         pub window: WindowKind = WindowKind::Hann,
         pub source: Channel = Channel::Mid,
-        pub history_length: usize = 0,
+        pub history_length: usize,
         pub use_reassignment: bool = true,
-        pub use_hilbert: bool = false,
+        pub use_hilbert: bool,
     }
 }
 

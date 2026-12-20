@@ -41,7 +41,7 @@ crate::macros::default_struct! {
     pub struct OscilloscopeConfig {
         pub sample_rate: SampleRate = SampleRate::DEFAULT,
         pub segment_duration: Finite = Finite::must(0.05),
-        pub trigger_mode: TriggerMode = TriggerMode::default(),
+        pub trigger_mode: TriggerMode,
         pub trigger_source: Channel = Channel::None,
         pub channel_1: Channel = Channel::Mid,
         pub channel_2: Channel = Channel::None,

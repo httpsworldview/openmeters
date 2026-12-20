@@ -22,9 +22,9 @@ crate::macros::default_struct! {
         samples: Vec<f32> = Vec::with_capacity(
             SILENCE.len() + SampleRate::DEFAULT.batch_frames() * MAX_AUDIO_CHANNELS,
         ),
-        format: Option<AudioFormat> = None,
-        last_frame: Option<Instant> = None,
-        lag_frames: f64 = 0.0,
+        format: Option<AudioFormat>,
+        last_frame: Option<Instant>,
+        lag_frames: f64,
     }
 }
 

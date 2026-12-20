@@ -124,13 +124,13 @@ macro_rules! settings_struct {
     (
         $(#[$attr:meta])*
         $vis:vis struct $name:ident {
-            $($(#[$field_attr:meta])* $field_vis:vis $field:ident: $ty:ty = $default:expr),* $(,)?
+            $($(#[$field_attr:meta])* $field_vis:vis $field:ident: $ty:ty $(= $default:expr)?),* $(,)?
         }
     ) => {
         $crate::macros::default_struct! {
             $(#[$attr])*
             $vis struct $name {
-                $($(#[$field_attr])* $field_vis $field: $ty = $default,)*
+                $($(#[$field_attr])* $field_vis $field: $ty $(= $default)?,)*
             }
         }
 

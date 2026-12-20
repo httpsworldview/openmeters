@@ -74,7 +74,7 @@ static EMPTY_POINTS: LazyLock<SharedPoints> = LazyLock::new(|| Arc::new(Vec::new
 
 crate::macros::default_struct! {
     pub(crate) struct SpectrumState {
-        settings: SpectrumSettings = SpectrumSettings::default(),
+        settings: SpectrumSettings,
         palette: [Color; PALETTE_SIZE] = palettes::spectrum::COLORS,
         stop_positions: [f32; RAMP_SIZE] = palettes::spectrum::DEFAULT_POSITIONS,
         stop_spreads: [f32; RAMP_SIZE] = [1.0; RAMP_SIZE],
@@ -82,16 +82,16 @@ crate::macros::default_struct! {
         // The buffers shown before `points`, free to refill once their frame is gone.
         spare_points: [SharedPoints; 2] = std::array::repeat(Arc::clone(&EMPTY_POINTS)),
         geometry: crate::visuals::GeometryKey = crate::visuals::GeometryKey::new(),
-        peak: Option<PeakLabel> = None,
-        tooltip: Readout = Readout::default(),
-        pub(in crate::visuals) inspected: bool = false,
-        effective_range: Option<(f32, f32)> = None,
+        peak: Option<PeakLabel>,
+        tooltip: Readout,
+        pub(in crate::visuals) inspected: bool,
+        effective_range: Option<(f32, f32)>,
         x_cache_key: (usize, u32, FrequencyScale, bool) = (0, 0, FrequencyScale::default(), false),
         x_cache: Vec<f32> = Vec::new(),
         bin_octaves: Vec<f32> = Vec::new(),
         tilt_span: [f32; 2] = [0.0; 2],
-        grid_ticks: Vec<GridTick> = Vec::new(),
-        grid_labels: Vec<GridLabelLayout> = Vec::new(),
+        grid_ticks: Vec<GridTick>,
+        grid_labels: Vec<GridLabelLayout>,
         grid_layout_key: Option<GridLayoutKey> = None,
     }
 }

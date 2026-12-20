@@ -105,7 +105,7 @@ crate::macros::default_struct! {
     pub struct LoopCursor {
         // Unbounded until the first draw.
         pub period: f64 = f64::INFINITY,
-        pub position: f64 = 0.0,
+        pub position: f64,
     }
 }
 

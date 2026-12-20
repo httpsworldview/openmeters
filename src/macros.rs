@@ -22,12 +22,14 @@ macro_rules! choice_enum {
 pub(super) use choice_enum;
 
 macro_rules! default_struct {
+    (@value) => { std::default::Default::default() };
+    (@value $value:expr) => { $value };
     (
         $(#[$struct_attr:meta])*
         $visibility:vis struct $name:ident {
             $(
                 $(#[$field_attr:meta])*
-                $field_visibility:vis $field:ident: $field_type:ty = $default:expr
+                $field_visibility:vis $field:ident: $field_type:ty $(= $default:expr)?
             ),* $(,)?
         }
     ) => {
@@ -38,7 +40,7 @@ macro_rules! default_struct {
 
         impl std::default::Default for $name {
             fn default() -> Self {
-                Self { $($field: $default,)* }
+                Self { $($field: $crate::macros::default_struct!(@value $($default)?),)* }
             }
         }
     };
@@ -49,7 +51,8 @@ pub(super) use default_struct;
 macro_rules! bounded {
     ($($(#[$attr:meta])* $vis:vis struct $name:ident($ty:ty) in $range:expr;)+) => {$(
         $(#[$attr])*
-        #[derive(Debug, Clone, Copy, PartialEq)]
+        #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+        #[serde(transparent)]
         $vis struct $name($ty);
 
         impl $name {
@@ -78,12 +81,6 @@ macro_rules! bounded {
             #[allow(dead_code, reason = "not every bounded type takes UI input")]
             pub fn set(&mut self, value: $ty) -> bool {
                 Self::new(value).is_some_and(|value| $crate::util::set_if_changed(self, value))
-            }
-        }
-
-        impl serde::Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serde::Serialize::serialize(&self.0, serializer)
             }
         }
 

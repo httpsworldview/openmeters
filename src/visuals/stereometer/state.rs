@@ -21,11 +21,11 @@ const CORR_LABEL_SIZE: f32 = 10.0;
 
 crate::macros::default_struct! {
     pub(crate) struct StereometerState {
-        points: [Arc<[(f32, f32)]>; BAND_COUNT + 1] = Default::default(),
-        trails: [FixedTrail; BAND_COUNT + 1] = Default::default(),
-        trail_clock: f32 = 0.0,
+        points: [Arc<[(f32, f32)]>; BAND_COUNT + 1],
+        trails: [FixedTrail; BAND_COUNT + 1],
+        trail_clock: f32,
         palette: [Color; PALETTE_SIZE] = palettes::stereometer::COLORS,
-        settings: StereometerSettings = StereometerSettings::default(),
+        settings: StereometerSettings,
         labels: [Paragraph; 3] = ["+1", "0", "-1"].map(|label| {
             paragraph(label, CORR_LABEL_SIZE, Size::new(CORR_LABEL_W, CORR_LABEL_H))
         }),

@@ -30,8 +30,8 @@ crate::macros::bounded! {
 lossy::settings_struct! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
     pub struct PopoutWindowSettings {
-        pub width: u32 = 0,
-        pub height: u32 = 0,
+        pub width: u32,
+        pub height: u32,
         #[serde(skip_serializing_if = "std::clone::Clone::clone")]
         pub popped_out: bool = true,
     }
@@ -43,13 +43,13 @@ crate::macros::default_struct! {
         modules: BTreeMap<VisualKind, ModuleSettings> = VisualKind::ALL.iter().map(|&kind| {
             (kind, ModuleSettings { enabled: true, ..ModuleSettings::new(kind) })
         }).collect(),
-        pub order: Vec<VisualKind> = Vec::new(),
+        pub order: Vec<VisualKind>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        linked_scroll_speed: Option<ScrollSpeed> = None,
+        linked_scroll_speed: Option<ScrollSpeed>,
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-        pub width_basis: BTreeMap<VisualKind, WidthBasis> = BTreeMap::new(),
+        pub width_basis: BTreeMap<VisualKind, WidthBasis>,
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-        pub popouts: BTreeMap<VisualKind, PopoutWindowSettings> = BTreeMap::new(),
+        pub popouts: BTreeMap<VisualKind, PopoutWindowSettings>,
     }
 }
 
@@ -209,22 +209,20 @@ impl VisualConfig {
 macro_rules! visual_settings {
     ($name:ident from $config_ty:ty {
         $($field:ident: $ty:ty),* $(,)?
-    } extra {
-        $($extra:ident: $extra_ty:ty = $default:expr),* $(,)?
-    }) => {
+    } extra { $($extra:tt)* }) => {
         visual_settings!($name {
             $($field: $ty = <$config_ty>::default().$field,)*
-            $($extra: $extra_ty = $default,)*
+            $($extra)*
         });
         impl $name {
             pub fn apply_to(&self, cfg: &mut $config_ty) { $(cfg.$field = self.$field;)* }
         }
     };
-    ($name:ident { $($field:ident: $ty:ty = $default:expr),* $(,)? }) => {
+    ($name:ident { $($field:ident: $ty:ty $(= $default:expr)?),* $(,)? }) => {
         lossy::settings_struct! {
             #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
             pub struct $name {
-                $(pub $field: $ty = $default,)*
+                $(pub $field: $ty $(= $default)?,)*
             }
         }
     };
@@ -235,7 +233,7 @@ visual_settings!(OscilloscopeSettings from OscilloscopeConfig {
     channel_1: Channel, channel_2: Channel,
 } extra {
     persistence_time_constant: Seconds = Seconds::must(0.0),
-    stacked: bool = false,
+    stacked: bool,
 });
 
 visual_settings!(WaveformSettings from WaveformConfig {
@@ -244,9 +242,9 @@ visual_settings!(WaveformSettings from WaveformConfig {
     band_db_floor: NegativeDb = NegativeDb::must(DEFAULT_BAND_DB_FLOOR),
     channel_1: Channel = Channel::Mid,
     channel_2: Channel = Channel::None,
-    color_mode: WaveformColorMode = WaveformColorMode::default(),
-    history_mode: WaveformHistoryMode = WaveformHistoryMode::default(),
-    looping: bool = false,
+    color_mode: WaveformColorMode,
+    history_mode: WaveformHistoryMode,
+    looping: bool,
 });
 
 impl WaveformSettings {
@@ -266,11 +264,11 @@ visual_settings!(SpectrumSettings from SpectrumConfig {
     source: Channel, secondary_source: Channel, floor_db: NegativeDb, tilt_db: Finite,
 } extra {
     frequency_scale: FrequencyScale = FrequencyScale::Logarithmic,
-    reverse_frequency: bool = false, rotation: i8 = 0, show_grid: bool = true,
-    peak_label: PeakLabelMode = PeakLabelMode::default(),
-    display_mode: SpectrumDisplayMode = SpectrumDisplayMode::default(),
-    weighting_mode: SpectrumWeightingMode = SpectrumWeightingMode::default(),
-    secondary_weighting_mode: SpectrumWeightingMode = SpectrumWeightingMode::default(),
+    reverse_frequency: bool, rotation: i8, show_grid: bool = true,
+    peak_label: PeakLabelMode,
+    display_mode: SpectrumDisplayMode,
+    weighting_mode: SpectrumWeightingMode,
+    secondary_weighting_mode: SpectrumWeightingMode,
     bar_count: usize = 64,
     bar_gap: BarGap = BarGap::must(0.16),
 });
@@ -279,23 +277,23 @@ visual_settings!(SpectrogramSettings from SpectrogramConfig {
     fft_size: FftSize, scroll_speed: ScrollSpeed, window: WindowKind, use_reassignment: bool,
     use_hilbert: bool, source: Channel,
 } extra {
-    frequency_scale: FrequencyScale = FrequencyScale::default(),
+    frequency_scale: FrequencyScale,
     floor_db: NegativeDb = NegativeDb::must(-120.0),
     tilt_db: Finite = Finite::must(4.5),
-    piano_roll_overlay: PianoRollOverlay = PianoRollOverlay::default(),
-    rotation: i8 = 0,
-    looping: bool = false,
+    piano_roll_overlay: PianoRollOverlay,
+    rotation: i8,
+    looping: bool,
 });
 
 visual_settings!(StereometerSettings from StereometerConfig {
     segment_duration: Finite, target_sample_count: usize, correlation_window: Seconds,
 } extra {
     dot_radius: DotRadius = DotRadius::must(1.0),
-    mode: StereometerMode = StereometerMode::default(),
-    scale: StereometerScale = StereometerScale::default(),
+    mode: StereometerMode,
+    scale: StereometerScale,
     rotation: EighthTurns = EighthTurns::must(-1), flip: bool = true, unipolar: bool = true,
-    correlation_meter: CorrelationMeterMode = CorrelationMeterMode::default(),
-    correlation_meter_side: CorrelationMeterSide = CorrelationMeterSide::default(),
+    correlation_meter: CorrelationMeterMode,
+    correlation_meter_side: CorrelationMeterSide,
 });
 
 impl StereometerSettings {
