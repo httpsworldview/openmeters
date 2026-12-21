@@ -4,7 +4,7 @@
 use super::{PendingWrite, lossy};
 use crate::util::{Notifier, unpoison};
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::{
     fs, io,
     marker::PhantomData,
@@ -17,15 +17,13 @@ use tracing::{debug, warn};
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
-pub(super) trait Stored: Serialize + Default {
+pub(super) trait Stored: Serialize + Default + lossy::ReadFields {
     const SCOPE: &'static str;
-
-    fn read_fields(map: &mut Map<String, Value>, out: &mut Self, scope: &str);
 
     // Fails unless `raw` is a JSON object; its invalid fields keep their defaults.
     fn from_json_lossy(raw: &[u8]) -> serde_json::Result<Self> {
         let value = Value::Object(serde_json::from_slice(raw)?);
-        Ok(lossy::settings(value, Self::SCOPE, Self::read_fields))
+        Ok(lossy::settings(value, Self::SCOPE))
     }
 }
 
@@ -38,6 +36,7 @@ fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// The file as this app last read or wrote it.
+#[derive(Default)]
 struct Disk {
     bytes: Option<Vec<u8>>,
     generation: u64,
@@ -65,10 +64,7 @@ impl<T: Stored> Document<T> {
     pub(super) fn open(path: PathBuf, changes: &Notifier) -> (Self, Option<T>) {
         let file = Arc::new(File {
             path,
-            disk: Mutex::new(Disk {
-                bytes: None,
-                generation: 0,
-            }),
+            disk: Mutex::default(),
             changes: changes.clone(),
         });
         let mut document = Self {

@@ -6,59 +6,12 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use tracing::warn;
 
-pub(super) fn object(value: Value, scope: &str) -> Option<Map<String, Value>> {
+fn object(value: Value, scope: &str) -> Option<Map<String, Value>> {
     let Value::Object(map) = value else {
         warn!("[settings] {scope} must be an object");
         return None;
     };
     Some(map)
-}
-
-// The object at `value` read over `out`, or None when it is not an object.
-pub(super) fn read<T>(
-    value: Value,
-    scope: &str,
-    mut out: T,
-    fields: impl FnOnce(&mut Map<String, Value>, &mut T, &str),
-) -> Option<T> {
-    let mut map = object(value, scope)?;
-    fields(&mut map, &mut out, scope);
-    unknown(scope, &map);
-    Some(out)
-}
-
-pub(super) fn settings<T: Default>(
-    value: Value,
-    scope: &str,
-    fields: impl FnOnce(&mut Map<String, Value>, &mut T, &str),
-) -> T {
-    read(value, scope, T::default(), fields).unwrap_or_default()
-}
-
-// The object under `key`, read over defaults in a scope that extends this one.
-pub(super) fn nested<T: Default>(
-    map: &mut Map<String, Value>,
-    key: &str,
-    out: &mut T,
-    scope: &str,
-    fields: impl FnOnce(&mut Map<String, Value>, &mut T, &str),
-) {
-    if let Some(value) = map.remove(key) {
-        *out = settings(value, &format!("{scope}.{key}"), fields);
-    }
-}
-
-pub(super) fn field<T: DeserializeOwned>(
-    map: &mut Map<String, Value>,
-    key: &str,
-    out: &mut T,
-    scope: &str,
-) {
-    if let Some(value) = map.remove(key)
-        && let Some(value) = self::value(value, &format!("{scope}.{key}"))
-    {
-        *out = value;
-    }
 }
 
 pub(super) fn value<T: DeserializeOwned>(value: Value, scope: &str) -> Option<T> {
@@ -67,57 +20,86 @@ pub(super) fn value<T: DeserializeOwned>(value: Value, scope: &str) -> Option<T>
         .ok()
 }
 
-pub(super) fn keyed<K: DeserializeOwned + Ord + Copy, T>(
-    map: &mut Map<String, Value>,
-    key: &str,
-    out: &mut BTreeMap<K, T>,
-    scope: &str,
-    mut parse: impl FnMut(K, Value, &str) -> Option<T>,
-) {
-    let Some(value) = map.remove(key) else {
-        return;
-    };
-    let scope = format!("{scope}.{key}");
-    let Some(map) = object(value, &scope) else {
-        return;
-    };
-    *out = map
-        .into_iter()
-        .filter_map(|(key, value)| {
-            let scope = format!("{scope}.{key}");
-            let key = self::value(Value::String(key), &scope)?;
-            parse(key, value, &scope).map(|value| (key, value))
-        })
-        .collect();
+pub(super) struct Fields<'a> {
+    map: Map<String, Value>,
+    scope: &'a str,
 }
 
-pub(super) fn list<T: DeserializeOwned>(
-    map: &mut Map<String, Value>,
-    key: &str,
-    out: &mut Vec<T>,
-    scope: &str,
-) {
-    let Some(value) = map.remove(key) else {
-        return;
-    };
-    let Value::Array(items) = value else {
-        warn!("[settings] {scope}.{key} must be an array");
-        return;
-    };
-    let item = format!("{scope}.{key} item");
-    *out = items
-        .into_iter()
-        .filter_map(|value| self::value(value, &item))
-        .collect();
+pub(super) trait ReadFields {
+    fn read_fields(&mut self, fields: &mut Fields<'_>);
 }
 
-macro_rules! fields {
-    ($map:expr, $out:expr, $scope:expr; $($field:ident),+ $(,)?) => {{
-        let (map, out, scope) = (&mut *$map, &mut *$out, $scope);
-        $($crate::persistence::lossy::field(map, stringify!($field), &mut out.$field, scope);)+
-    }};
+// The object at `value` read over `out`, or None when it is not an object.
+pub(super) fn read<T: ReadFields>(value: Value, scope: &str, mut out: T) -> Option<T> {
+    let mut input = Fields {
+        map: object(value, scope)?,
+        scope,
+    };
+    out.read_fields(&mut input);
+    for key in input.map.keys() {
+        warn!("[settings] unsupported {scope}.{key}");
+    }
+    Some(out)
 }
-pub(super) use fields;
+
+pub(super) fn settings<T: ReadFields + Default>(value: Value, scope: &str) -> T {
+    read(value, scope, T::default()).unwrap_or_default()
+}
+
+impl Fields<'_> {
+    pub(super) fn parse<T>(
+        &mut self,
+        key: &str,
+        out: &mut T,
+        parse: impl FnOnce(Value, &str) -> Option<T>,
+    ) {
+        if let Some(raw) = self.map.remove(key)
+            && let Some(parsed) = parse(raw, &format!("{}.{key}", self.scope))
+        {
+            *out = parsed;
+        }
+    }
+
+    pub(super) fn field<T: DeserializeOwned>(&mut self, key: &str, out: &mut T) {
+        self.parse(key, out, value);
+    }
+
+    pub(super) fn nested<T: ReadFields + Default>(&mut self, key: &str, out: &mut T) {
+        self.parse(key, out, |raw, scope| Some(settings(raw, scope)));
+    }
+
+    pub(super) fn keyed<K: DeserializeOwned + Ord + Copy, T>(
+        &mut self,
+        key: &str,
+        out: &mut BTreeMap<K, T>,
+        mut parse: impl FnMut(K, Value, &str) -> Option<T>,
+    ) {
+        self.parse(key, out, |raw, scope| {
+            let entries = object(raw, scope)?.into_iter().filter_map(|(key, raw)| {
+                let scope = format!("{scope}.{key}");
+                let key = value(Value::String(key), &scope)?;
+                Some((key, parse(key, raw, &scope)?))
+            });
+            Some(entries.collect())
+        });
+    }
+
+    pub(super) fn list<T: DeserializeOwned>(&mut self, key: &str, out: &mut Vec<T>) {
+        self.parse(key, out, |raw, scope| {
+            let Value::Array(items) = raw else {
+                warn!("[settings] {scope} must be an array");
+                return None;
+            };
+            let item = format!("{scope} item");
+            Some(
+                items
+                    .into_iter()
+                    .filter_map(|raw| value(raw, &item))
+                    .collect(),
+            )
+        });
+    }
+}
 
 // A struct with per-field defaults, and a reader over exactly those fields.
 macro_rules! settings_struct {
@@ -134,21 +116,11 @@ macro_rules! settings_struct {
             }
         }
 
-        impl $name {
-            pub(in $crate::persistence) fn read_fields(
-                map: &mut serde_json::Map<String, serde_json::Value>,
-                out: &mut Self,
-                scope: &str,
-            ) {
-                $crate::persistence::lossy::fields!(map, out, scope; $($field),*);
+        impl $crate::persistence::lossy::ReadFields for $name {
+            fn read_fields(&mut self, fields: &mut $crate::persistence::lossy::Fields<'_>) {
+                $(fields.field(stringify!($field), &mut self.$field);)*
             }
         }
     };
 }
 pub(super) use settings_struct;
-
-fn unknown(scope: &str, map: &Map<String, Value>) {
-    for key in map.keys() {
-        warn!("[settings] unsupported {scope}.{key}");
-    }
-}

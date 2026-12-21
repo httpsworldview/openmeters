@@ -18,6 +18,20 @@ pub mod routing {
         pub device: Option<Arc<str>>,
         pub disabled_streams: BTreeSet<StreamIdentity>,
     }
+
+    impl CaptureConfig {
+        pub fn stream_enabled(&self, identity: &StreamIdentity) -> bool {
+            !self.disabled_streams.contains(identity)
+        }
+
+        pub fn set_stream_enabled(&mut self, identity: StreamIdentity, enabled: bool) {
+            if enabled {
+                self.disabled_streams.remove(&identity);
+            } else {
+                self.disabled_streams.insert(identity);
+            }
+        }
+    }
 }
 
 pub mod visuals {

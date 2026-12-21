@@ -32,7 +32,7 @@ fn main() -> ExitCode {
     info!("OpenMeters starting up");
 
     let settings_handle = SettingsHandle::load_and_watch();
-    let capture_config = settings_handle.borrow().data.capture_config();
+    let capture_config = settings_handle.borrow().data.capture.clone();
     let (mut backend, capture, audio) = match AudioBackend::start(capture_config) {
         Ok(backend) => backend,
         Err(err) => {

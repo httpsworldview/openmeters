@@ -18,7 +18,7 @@ use crate::visuals::{
     waveform::processor::{Bands as WaveformBands, DEFAULT_BAND_DB_FLOOR, WaveformConfig},
 };
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
@@ -40,9 +40,8 @@ lossy::settings_struct! {
 crate::macros::default_struct! {
     #[derive(Debug, Clone, PartialEq, Serialize)]
     pub struct VisualSettings {
-        modules: BTreeMap<VisualKind, ModuleSettings> = VisualKind::ALL.iter().map(|&kind| {
-            (kind, ModuleSettings { enabled: true, ..ModuleSettings::new(kind) })
-        }).collect(),
+        modules: BTreeMap<VisualKind, ModuleSettings> = VisualKind::ALL.iter()
+            .map(|&kind| (kind, ModuleSettings::new(kind, true))).collect(),
         pub order: Vec<VisualKind>,
         #[serde(skip_serializing_if = "Option::is_none")]
         linked_scroll_speed: Option<ScrollSpeed>,
@@ -53,22 +52,24 @@ crate::macros::default_struct! {
     }
 }
 
-impl VisualSettings {
-    pub(super) fn read_fields(map: &mut Map<String, Value>, out: &mut Self, scope: &str) {
-        let modules = ModuleSettings::from_value_lossy;
-        lossy::keyed(map, "modules", &mut out.modules, scope, modules);
-        lossy::fields!(map, out, scope; linked_scroll_speed);
-        out.link_speeds(out.linked_scroll_speed);
-        lossy::list(map, "order", &mut out.order, scope);
-        let basis = |_, value, scope: &str| lossy::value(value, scope);
-        lossy::keyed(map, "width_basis", &mut out.width_basis, scope, basis);
-        let popout = |_, value, scope: &str| {
-            let popout = PopoutWindowSettings::default();
-            lossy::read(value, scope, popout, PopoutWindowSettings::read_fields)
-        };
-        lossy::keyed(map, "popouts", &mut out.popouts, scope, popout);
+impl lossy::ReadFields for VisualSettings {
+    fn read_fields(&mut self, fields: &mut lossy::Fields<'_>) {
+        fields.keyed("modules", &mut self.modules, |kind, raw, scope| {
+            lossy::read(raw, scope, ModuleSettings::new(kind, false))
+        });
+        fields.field("linked_scroll_speed", &mut self.linked_scroll_speed);
+        self.link_speeds(self.linked_scroll_speed);
+        fields.list("order", &mut self.order);
+        fields.keyed("width_basis", &mut self.width_basis, |_, raw, scope| {
+            lossy::value(raw, scope)
+        });
+        fields.keyed("popouts", &mut self.popouts, |_, raw, scope| {
+            lossy::read(raw, scope, PopoutWindowSettings::default())
+        });
     }
+}
 
+impl VisualSettings {
     pub(crate) fn config(&self, kind: VisualKind) -> VisualConfig {
         self.modules
             .get(&kind)
@@ -92,7 +93,7 @@ impl VisualSettings {
     fn module_mut(&mut self, kind: VisualKind) -> &mut ModuleSettings {
         self.modules
             .entry(kind)
-            .or_insert_with(|| ModuleSettings::new(kind))
+            .or_insert_with(|| ModuleSettings::new(kind, false))
     }
 
     pub(crate) fn set_enabled(&mut self, kind: VisualKind, enabled: bool) {
@@ -135,27 +136,27 @@ struct ModuleSettings {
 }
 
 impl ModuleSettings {
-    fn new(kind: VisualKind) -> Self {
+    fn new(kind: VisualKind, enabled: bool) -> Self {
         Self {
-            enabled: false,
+            enabled,
             config: VisualConfig::default_for(kind),
         }
     }
+}
 
-    fn from_value_lossy(kind: VisualKind, value: Value, scope: &str) -> Option<Self> {
-        lossy::read(value, scope, Self::new(kind), |map, out, scope| {
-            lossy::field(map, "enabled", &mut out.enabled, scope);
-            if let Some(mut value) = map.remove("config") {
-                if kind == VisualKind::Spectrum
-                    && let Some(config) = value.as_object_mut()
-                    && config.remove("show_peak_label") == Some(Value::Bool(true))
-                {
-                    config.entry("peak_label").or_insert("docked".into());
-                }
-                let scope = format!("{scope}.config");
-                out.config = VisualConfig::from_value_lossy(kind, value, &scope);
+impl lossy::ReadFields for ModuleSettings {
+    fn read_fields(&mut self, fields: &mut lossy::Fields<'_>) {
+        fields.field("enabled", &mut self.enabled);
+        let defaults = self.config;
+        fields.parse("config", &mut self.config, |mut value, scope| {
+            if matches!(defaults, VisualConfig::Spectrum(_))
+                && let Some(config) = value.as_object_mut()
+                && config.remove("show_peak_label") == Some(Value::Bool(true))
+            {
+                config.entry("peak_label").or_insert("docked".into());
             }
-        })
+            lossy::read(value, scope, defaults)
+        });
     }
 }
 
@@ -175,13 +176,11 @@ macro_rules! visual_configs {
             pub(crate) fn default_for(kind: VisualKind) -> Self {
                 match kind { $(VisualKind::$variant => Self::$variant($settings::default())),* }
             }
+        }
 
-            fn from_value_lossy(kind: VisualKind, value: Value, scope: &str) -> Self {
-                match kind {
-                    $(VisualKind::$variant => {
-                        Self::$variant(lossy::settings(value, scope, $settings::read_fields))
-                    })*
-                }
+        impl lossy::ReadFields for VisualConfig {
+            fn read_fields(&mut self, fields: &mut lossy::Fields<'_>) {
+                match self { $(Self::$variant(settings) => settings.read_fields(fields),)* }
             }
         }
     };
@@ -319,7 +318,7 @@ mod tests {
     use serde_json::json;
 
     fn load(value: Value) -> VisualSettings {
-        lossy::settings(value, "visuals", VisualSettings::read_fields)
+        lossy::settings(value, "visuals")
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use crate::domain::routing::{CaptureMode, StreamIdentity};
+use crate::domain::routing::{CaptureConfig, CaptureMode, StreamIdentity};
 use crate::domain::visuals::VisualKind;
 use crate::infra::pipewire::{CaptureControl, CaptureView};
 use crate::persistence::settings::{
@@ -109,44 +109,34 @@ impl ConfigPage {
     }
 
     pub(in crate::ui) fn refresh_registry(&mut self) {
-        if !self.capture.is_alive() {
-            self.capture_view = None;
-            return;
-        }
-        let view = self.capture.view();
-        if self
-            .capture_view
-            .as_ref()
-            .is_none_or(|current| !Arc::ptr_eq(current, &view))
+        let next = self.capture.is_alive().then(|| self.capture.view());
+        if let Some(view) = &next
+            && let Some(selected) = &view.selected_device
+            && self
+                .capture_view
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, view))
         {
-            if let Some(selected) = &view.selected_device {
-                let selected = Some(Arc::clone(selected));
-                self.settings
-                    .observe(|s| s.last_device_name.clone_from(&selected));
-            }
-            self.capture_view = Some(view);
+            self.settings
+                .observe(|s| s.capture.device = Some(Arc::clone(selected)));
         }
+        self.capture_view = next;
     }
 
     pub(in crate::ui) fn update(&mut self, message: ConfigMessage) {
+        use ConfigMessage::*;
         let settings = &self.settings;
         match message {
-            ConfigMessage::ToggleChanged { identity, enabled } => settings.edit(|s| {
-                if enabled {
-                    s.disabled_streams.remove(&identity);
-                } else {
-                    s.disabled_streams.insert(identity);
-                }
-            }),
-            ConfigMessage::ToggleSection(title) => self.disclosure.toggle(title),
-            ConfigMessage::VisualToggled { kind, enabled } => {
-                settings.edit(|s| s.visuals.set_enabled(kind, enabled));
+            ToggleChanged { identity, enabled } => {
+                settings.edit(|s| s.capture.set_stream_enabled(identity, enabled))
             }
-            ConfigMessage::CaptureModeChanged(mode) => settings.edit(|s| s.capture_mode = mode),
-            ConfigMessage::CaptureDeviceChanged(token) => {
-                settings.edit(|s| s.last_device_name = token);
+            ToggleSection(title) => self.disclosure.toggle(title),
+            VisualToggled { kind, enabled } => {
+                settings.edit(|s| s.visuals.set_enabled(kind, enabled))
             }
-            ConfigMessage::BgPalette(event) => {
+            CaptureModeChanged(mode) => settings.edit(|s| s.capture.mode = mode),
+            CaptureDeviceChanged(token) => settings.edit(|s| s.capture.device = token),
+            BgPalette(event) => {
                 let Some(change) = self.bg_palette.update(event) else {
                     return;
                 };
@@ -158,25 +148,19 @@ impl ConfigPage {
                     settings.edit_theme(|theme| theme.background = background);
                 }
             }
-            ConfigMessage::VisualFrameRateChanged(rate) => {
-                settings.edit(|s| s.visual_frame_rate = rate);
-            }
-            ConfigMessage::DecorationsToggled(value) => settings.edit(|s| s.decorations = value),
-            ConfigMessage::BarModeToggled(value) => settings.edit(|s| s.bar.enabled = value),
-            ConfigMessage::BarAlignmentChanged(value) => {
-                settings.edit(|s| s.bar.alignment = value);
-            }
-            ConfigMessage::BarHeightChanged(value) => {
-                settings.edit(|s| s.bar.height = clamp_bar_height(value));
-            }
-            ConfigMessage::BarMonitorChanged(value) => settings.edit(|s| s.bar.monitor = value),
-            ConfigMessage::ThemeChanged(name) => settings.edit(|s| s.theme = name),
-            ConfigMessage::SaveTheme(name) => {
+            VisualFrameRateChanged(rate) => settings.edit(|s| s.visual_frame_rate = rate),
+            DecorationsToggled(value) => settings.edit(|s| s.decorations = value),
+            BarModeToggled(value) => settings.edit(|s| s.bar.enabled = value),
+            BarAlignmentChanged(value) => settings.edit(|s| s.bar.alignment = value),
+            BarHeightChanged(value) => settings.edit(|s| s.bar.height = clamp_bar_height(value)),
+            BarMonitorChanged(value) => settings.edit(|s| s.bar.monitor = value),
+            ThemeChanged(name) => settings.edit(|s| s.theme = name),
+            SaveTheme(name) => {
                 settings.save_theme_as(name);
                 self.save_theme_name.clear();
             }
-            ConfigMessage::ThemeNameInput(val) => self.save_theme_name = val,
-            ConfigMessage::Scrolled(event) => self.scroll.update(event),
+            ThemeNameInput(val) => self.save_theme_name = val,
+            Scrolled(event) => self.scroll.update(event),
         }
     }
 
@@ -185,7 +169,7 @@ impl ConfigPage {
         manager: &VisualManager,
         bar_outputs: Option<&BarOutputs>,
     ) -> Element<'_, ConfigMessage> {
-        let mode = self.settings.borrow().data.capture_mode;
+        let mode = self.settings.borrow().data.capture.mode;
         let content = column![
             self.render_capture_card(mode),
             (mode == CaptureMode::Applications).then(|| self.render_applications_card()),
@@ -212,7 +196,7 @@ impl ConfigPage {
             .as_ref()
             .map_or_default(|view| view.applications.as_slice());
         let settings = self.settings.borrow();
-        let disabled = &settings.data.disabled_streams;
+        let capture = &settings.data.capture;
         let (empty_status, empty_message) = if self.capture_view.is_some() {
             (
                 "none detected",
@@ -227,7 +211,7 @@ impl ConfigPage {
             }
             let enabled = applications
                 .iter()
-                .filter(|application| !disabled.contains(&application.identity))
+                .filter(|application| capture.stream_enabled(&application.identity))
                 .count();
             [chip(format!("{enabled} of {} enabled", applications.len()))]
         };
@@ -236,7 +220,7 @@ impl ConfigPage {
                 return note(empty_message).into();
             }
             toggle_grid(applications.iter().map(|application| {
-                let enabled = !disabled.contains(&application.identity);
+                let enabled = capture.stream_enabled(&application.identity);
                 let paused = if application.active { "" } else { " (paused)" };
                 let message = ConfigMessage::ToggleChanged {
                     identity: application.identity.clone(),
@@ -254,12 +238,29 @@ impl ConfigPage {
         let Some(view) = &self.capture_view else {
             return note(REGISTRY_UNAVAILABLE_MESSAGE).into();
         };
-        let choices = self.device_choices(view);
-        let selected_token = self.settings.borrow().data.last_device_name.clone();
+        let default = view.default_sink.as_deref().unwrap_or("(none)");
+        let mut choices = vec![DeviceOption {
+            label: format!("Default sink - {default}").into(),
+            selection: None,
+        }];
+        choices.extend(view.devices.iter().map(|token| DeviceOption {
+            label: Arc::clone(token),
+            selection: Some(Arc::clone(token)),
+        }));
+        let device = &self.settings.borrow().data.capture.device;
         let selected = choices
             .iter()
-            .find(|opt| opt.selection == selected_token)
-            .cloned();
+            .find(|opt| opt.selection == *device)
+            .cloned()
+            .or_else(|| {
+                let token = device.as_ref()?;
+                let missing = DeviceOption {
+                    label: format!("{token} (unavailable)").into(),
+                    selection: Some(Arc::clone(token)),
+                };
+                choices.push(missing.clone());
+                Some(missing)
+            });
         let picker = dropdown(choices, selected, |opt| {
             ConfigMessage::CaptureDeviceChanged(opt.selection)
         });
@@ -374,36 +375,8 @@ impl ConfigPage {
             .card("Visuals", summary, ConfigMessage::ToggleSection, body)
     }
 
-    fn device_choices(&self, view: &CaptureView) -> Vec<DeviceOption> {
-        let mut choices = vec![DeviceOption {
-            label: Arc::from(format!(
-                "Default sink - {}",
-                view.default_sink.as_deref().unwrap_or("(none)")
-            )),
-            selection: None,
-        }];
-        choices.extend(view.devices.iter().map(|token| DeviceOption {
-            label: Arc::clone(token),
-            selection: Some(Arc::clone(token)),
-        }));
-        if let Some(token) = &self.settings.borrow().data.last_device_name
-            && !choices
-                .iter()
-                .any(|choice| choice.selection.as_ref() == Some(token))
-        {
-            choices.push(DeviceOption {
-                label: Arc::from(format!("{token} (unavailable)")),
-                selection: Some(Arc::clone(token)),
-            });
-        }
-        choices
-    }
-
-    pub(in crate::ui) fn dispatch_capture_config(&self) {
-        if !self
-            .capture
-            .configure(self.settings.borrow().data.capture_config())
-        {
+    pub(in crate::ui) fn dispatch_capture_config(&self, config: CaptureConfig) {
+        if !self.capture.configure(config) {
             tracing::error!("[ui] PipeWire capture backend is unavailable");
         }
     }

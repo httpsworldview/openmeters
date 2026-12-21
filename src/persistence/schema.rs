@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 use super::{document::Stored, lossy, theme::ThemeName, visuals::VisualSettings};
-use crate::domain::routing::{CaptureConfig, CaptureMode, StreamIdentity};
-use serde::Serialize;
-use serde_json::{Map, Value};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use crate::domain::routing::CaptureConfig;
+use serde::{Serialize, Serializer, ser::SerializeMap};
+use std::time::Duration;
 
 const MAIN_WINDOW_DEFAULT_WIDTH: u32 = 1200;
 const MAIN_WINDOW_DEFAULT_HEIGHT: u32 = 520;
@@ -65,53 +64,44 @@ pub struct UiSettings {
     pub decorations: bool,
     pub main_window: MainWindowSettings,
     pub bar: BarSettings,
-    pub capture_mode: CaptureMode,
-    pub last_device_name: Option<Arc<str>>,
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    pub disabled_streams: BTreeSet<StreamIdentity>,
+    #[serde(flatten)]
+    pub capture: CaptureConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<ThemeName>,
 }
 
-impl UiSettings {
-    pub(crate) fn capture_config(&self) -> CaptureConfig {
-        CaptureConfig {
-            mode: self.capture_mode,
-            device: self.last_device_name.clone(),
-            disabled_streams: self.disabled_streams.clone(),
+impl Serialize for CaptureConfig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("capture_mode", &self.mode)?;
+        map.serialize_entry("last_device_name", &self.device)?;
+        if !self.disabled_streams.is_empty() {
+            map.serialize_entry("disabled_streams", &self.disabled_streams)?;
         }
+        map.end()
     }
 }
 
 impl Stored for UiSettings {
     const SCOPE: &'static str = "settings";
+}
 
-    fn read_fields(map: &mut Map<String, Value>, out: &mut Self, scope: &str) {
-        let (window, bar) = (&mut out.main_window, &mut out.bar);
-        lossy::nested(
-            map,
-            "visuals",
-            &mut out.visuals,
-            scope,
-            VisualSettings::read_fields,
-        );
-        lossy::nested(
-            map,
-            "main_window",
-            window,
-            scope,
-            MainWindowSettings::read_fields,
-        );
-        lossy::nested(map, "bar", bar, scope, BarSettings::read_fields);
-        out.bar.monitor.take_if(|name| name.is_empty());
-        lossy::fields!(map, out, scope;
-            visual_frame_rate, decorations, capture_mode, last_device_name,
-            disabled_streams
-        );
-        out.last_device_name.take_if(|name| name.is_empty());
+impl lossy::ReadFields for UiSettings {
+    fn read_fields(&mut self, fields: &mut lossy::Fields<'_>) {
+        fields.nested("visuals", &mut self.visuals);
+        fields.nested("main_window", &mut self.main_window);
+        fields.nested("bar", &mut self.bar);
+        self.bar.monitor.take_if(|name| name.is_empty());
+        fields.field("visual_frame_rate", &mut self.visual_frame_rate);
+        fields.field("decorations", &mut self.decorations);
+        let capture = &mut self.capture;
+        fields.field("capture_mode", &mut capture.mode);
+        fields.field("last_device_name", &mut capture.device);
+        fields.field("disabled_streams", &mut capture.disabled_streams);
+        capture.device.take_if(|name| name.is_empty());
         let mut theme: Option<String> = None;
-        lossy::field(map, "theme", &mut theme, scope);
-        out.theme = theme.as_deref().and_then(ThemeName::new);
+        fields.field("theme", &mut theme);
+        self.theme = theme.as_deref().and_then(ThemeName::new);
     }
 }
 
@@ -119,11 +109,13 @@ impl Stored for UiSettings {
 mod tests {
     use super::super::visuals::{PopoutWindowSettings, SpectrumSettings, VisualConfig};
     use super::*;
+    use crate::domain::routing::{CaptureMode, StreamIdentity};
     use crate::{domain::visuals::VisualKind, visuals::spectrum::processor::AveragingMode};
+    use serde_json::Value;
     use std::assert_matches;
 
     fn load(value: Value) -> UiSettings {
-        lossy::settings(value, UiSettings::SCOPE, UiSettings::read_fields)
+        lossy::settings(value, UiSettings::SCOPE)
     }
 
     #[test]
@@ -166,23 +158,23 @@ mod tests {
             },
         );
         settings
+            .capture
             .disabled_streams
             .insert(StreamIdentity("app.id".into()));
-        settings.last_device_name = Some("device.name".into());
+        settings.capture.mode = CaptureMode::Device;
+        settings.capture.device = Some("device.name".into());
 
         let value = serde_json::to_value(&settings).unwrap();
         assert!(value["bar"].get("monitor").is_none());
         let popouts = &value["visuals"]["popouts"];
         assert!(popouts["spectrum"].get("popped_out").is_none());
         assert_eq!(popouts["waveform"]["popped_out"], false);
+        assert_eq!(value["capture_mode"], "device");
         assert_eq!(value["disabled_streams"], serde_json::json!(["app.id"]));
         assert_eq!(value["last_device_name"], "device.name");
-        assert_eq!(
-            settings.capture_config().device.as_deref(),
-            Some("device.name")
-        );
+        assert_eq!(load(value).capture, settings.capture);
         let unnamed = load(serde_json::json!({ "last_device_name": "" }));
-        assert!(unnamed.capture_config().device.is_none());
+        assert!(unnamed.capture.device.is_none());
     }
 
     #[test]
@@ -240,7 +232,7 @@ mod tests {
 
         assert!(settings.decorations);
         assert_eq!(settings.visual_frame_rate, VisualFrameRate::Display);
-        assert_eq!(settings.capture_mode, CaptureMode::default());
+        assert_eq!(settings.capture.mode, CaptureMode::default());
         assert_eq!(settings.main_window.width, 640);
         assert_eq!(settings.main_window.height, MAIN_WINDOW_DEFAULT_HEIGHT);
         assert!(!settings.bar.enabled);

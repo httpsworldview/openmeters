@@ -19,8 +19,9 @@ impl UiApp {
 
     fn apply_settings(&mut self, old: &Snapshot, new: &Snapshot) -> Task<Message> {
         let (was, now) = (&old.settings, &new.settings);
-        if was.capture_config() != now.capture_config() {
-            self.config_page.dispatch_capture_config();
+        if was.capture != now.capture {
+            self.config_page
+                .dispatch_capture_config(now.capture.clone());
         }
         if was.visual_frame_rate != now.visual_frame_rate {
             self.frames.borrow_mut().set_rate(now.visual_frame_rate);

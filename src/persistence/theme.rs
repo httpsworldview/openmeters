@@ -7,7 +7,6 @@ use super::palette::{ColorSetting, PaletteSettings};
 use crate::domain::visuals::VisualKind;
 use crate::visuals::palettes::Palette;
 use serde::Serialize;
-use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -67,11 +66,14 @@ pub struct ThemeFile {
 
 impl Stored for ThemeFile {
     const SCOPE: &'static str = "theme";
+}
 
-    fn read_fields(map: &mut Map<String, Value>, out: &mut Self, scope: &str) {
-        lossy::fields!(map, out, scope; name, author, background);
-        let palettes = &mut out.palettes;
-        lossy::keyed(map, "palettes", palettes, scope, |kind, value, scope| {
+impl lossy::ReadFields for ThemeFile {
+    fn read_fields(&mut self, fields: &mut lossy::Fields<'_>) {
+        fields.field("name", &mut self.name);
+        fields.field("author", &mut self.author);
+        fields.field("background", &mut self.background);
+        fields.keyed("palettes", &mut self.palettes, |kind, value, scope| {
             PaletteSettings::decode(value, &Palette::for_kind(kind), scope)
         });
     }
