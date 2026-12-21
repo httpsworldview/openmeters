@@ -13,9 +13,8 @@ use crate::dsp::SampleRate;
 use crate::persistence::settings::{SettingsHandle, VisualConfig};
 use crate::ui::theme::Palette;
 use crate::ui::widgets::palette_editor::{PaletteChange, PaletteEditor, PaletteEvent};
-use crate::ui::widgets::{SliderRange, toggle};
+use crate::ui::widgets::{Disclosure, SliderRange, toggle};
 use crate::util::audio::{DB_FLOOR, NegativeDb};
-use crate::util::set_if_changed as set;
 use crate::visuals::options::ScrollSpeed;
 use crate::visuals::registry::VisualManagerHandle;
 use iced::Element;
@@ -34,13 +33,7 @@ fn quarter_turn_slider<'a, M: Clone + 'a>(
     rotation: i8,
     on_change: impl Fn(i8) -> M + 'a,
 ) -> iced::widget::Row<'a, M> {
-    slider!(
-        "Rotation",
-        f32::from(rotation),
-        QUARTER_TURNS,
-        move |value| on_change(value.round() as i8),
-        quarter_turn_label(rotation)
-    )
+    slider!(integer "Rotation", rotation, QUARTER_TURNS, on_change, quarter_turn_label(rotation))
 }
 
 fn tilt_slider<'a, M: Clone + 'a>(
@@ -143,6 +136,13 @@ impl Change {
     }
 }
 
+pub(super) struct Pane<S, M = ()> {
+    settings: S,
+    palette: PaletteEditor,
+    disclosure: Disclosure,
+    remembered: M,
+}
+
 macro_rules! settings_modules {
     ($($module:ident => $variant:ident),+ $(,)?) => {
         #[derive(Debug, Clone)]
@@ -151,19 +151,12 @@ macro_rules! settings_modules {
         pub(in crate::ui) enum ActiveSettings { $($variant($module::Pane),)+ }
 
         impl ActiveSettings {
-            pub(in crate::ui) fn open(kind: VisualKind, settings: &SettingsHandle) -> Self {
-                let settings = settings.borrow();
-                let mut palette = PaletteEditor::new(Palette::for_kind(kind));
-                if let Some(stored) = settings.theme.palettes.get(&kind) {
-                    palette.load(stored);
+            fn new(config: VisualConfig, palette: PaletteEditor) -> Self {
+                match config {
+                    $(VisualConfig::$variant(settings) => Self::$variant(Pane {
+                        settings, palette, disclosure: Disclosure::default(), remembered: Default::default(),
+                    }),)+
                 }
-                match settings.data.visuals.config(kind) {
-                    $(VisualConfig::$variant(config) => Self::$variant($module::create(config, palette)),)+
-                }
-            }
-
-            pub(in crate::ui) fn kind(&self) -> VisualKind {
-                match self { $(Self::$variant(_) => VisualKind::$variant,)+ }
             }
 
             pub(in crate::ui) fn config(&self) -> VisualConfig {
@@ -221,51 +214,36 @@ settings_modules! {
     waveform => Waveform,
 }
 
-macro_rules! settings_pane {
-    (
-        $settings_ty:ty
-        $(, extra_from_settings($source:ident) {
-            $($field:ident: $ty:ty = $init:expr),* $(,)?
-        })?
-        $(, init_palette($editor:ident, $palette_source:ident) $init_body:block)?
-        $(,)?
-    ) => {
-        pub(in crate::ui) struct Pane {
-            pub(super) settings: $settings_ty,
-            pub(super) palette: $crate::ui::widgets::palette_editor::PaletteEditor,
-            disclosure: $crate::ui::widgets::Disclosure,
-            $($($field: $ty,)*)?
+impl ActiveSettings {
+    pub(super) fn open(kind: VisualKind, settings: &SettingsHandle) -> Self {
+        let settings = settings.borrow();
+        let config = settings.data.visuals.config(kind);
+        let mut palette = PaletteEditor::new(Palette::for_kind(kind));
+        if let Some(stored) = settings.theme.palettes.get(&kind) {
+            palette.load(stored);
         }
+        if let VisualConfig::Waveform(s) = config {
+            waveform::configure_palette_for_mode(&mut palette, s.color_mode);
+        }
+        Self::new(config, palette)
+    }
 
-        pub(super) fn create(
-            loaded_settings: $settings_ty,
-            palette: $crate::ui::widgets::palette_editor::PaletteEditor,
-        ) -> Pane {
-            $(let $source = &loaded_settings;)?
-            $(
-                let mut palette = palette;
-                let $editor = &mut palette;
-                let $palette_source = &loaded_settings;
-                $init_body
-            )?
-            Pane {
-                settings: loaded_settings,
-                palette,
-                disclosure: Default::default(),
-                $($($field: $init,)*)?
-            }
-        }
-    };
+    pub(super) fn kind(&self) -> VisualKind {
+        self.config().kind()
+    }
 }
 
 macro_rules! settings_messages {
-    ($pane:ident, $settings:ident, $value:ident {
-        $($variant:ident($ty:ty) => $handler:expr;)+
-    }) => {
+    (
+        $pane:ident, $settings:ident, $value:ident;
+        set { $($setter:ident($field_ty:ty) => $field:ident),* $(,)? }
+        $($variant:ident($ty:ty) => $handler:expr;)*
+    ) => {
         #[derive(Debug, Clone)]
         pub enum Message {
-            $($variant($ty),)+
-            Palette($crate::ui::widgets::palette_editor::PaletteEvent),
+            $($setter($field_ty),)*
+            $($variant($ty),)*
+            Palette(super::PaletteEvent),
             Toggle(&'static str),
         }
 
@@ -274,7 +252,10 @@ macro_rules! settings_messages {
                 let $pane = self;
                 let $settings = &mut $pane.settings;
                 match message {
-                    $(Message::$variant($value) => super::Change::from($handler),)+
+                    $(Message::$setter($value) => super::Change::Config(
+                        $crate::util::set_if_changed(&mut $settings.$field, $value)
+                    ),)*
+                    $(Message::$variant($value) => super::Change::from($handler),)*
                     Message::Palette(event) => super::Change::Palette(event),
                     Message::Toggle(title) => {
                         $pane.disclosure.toggle(title);
@@ -322,7 +303,7 @@ macro_rules! settings_view {
     };
 }
 
-use {settings_messages, settings_pane, settings_view};
+use {settings_messages, settings_view};
 
 #[cfg(test)]
 mod tests {

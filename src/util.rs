@@ -6,6 +6,10 @@ pub mod color;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+pub(crate) trait Choice: Copy + PartialEq + std::fmt::Display + 'static {
+    const ALL: &'static [Self];
+}
+
 /// Coalesces wakes: at most one is pending, and receivers compete for it.
 #[derive(Clone)]
 pub struct Notifier(Arc<(async_channel::Sender<()>, async_channel::Receiver<()>)>);

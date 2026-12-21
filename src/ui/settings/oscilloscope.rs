@@ -1,22 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use super::{fmt_ms, set, settings_messages, settings_pane, settings_view};
+use super::{fmt_ms, settings_messages, settings_view};
 use crate::persistence::settings::OscilloscopeSettings;
-use crate::ui::widgets::{SliderRange, pick, toggle};
-use crate::util::audio::Channel;
+use crate::ui::widgets::{SliderRange, pick, pick_from, toggle};
+use crate::util::{audio::Channel, set_if_changed as set};
 use crate::visuals::oscilloscope::processor::{DEFAULT_STABLE_CYCLES, TriggerMode};
 use std::fmt;
-
-settings_pane!(
-    OscilloscopeSettings,
-    extra_from_settings(settings) {
-        num_cycles: usize = match settings.trigger_mode {
-            TriggerMode::Stable { num_cycles } => num_cycles,
-            TriggerMode::ZeroCrossing => DEFAULT_STABLE_CYCLES,
-        },
-    }
-);
 
 const DURATION_RANGE: SliderRange = SliderRange::new(0.005, 0.1, 0.001);
 const PERSISTENCE_RANGE: SliderRange = SliderRange::new(0.0, 1.0, 0.01);
@@ -34,28 +24,35 @@ impl fmt::Display for TriggerSourceChoice {
     }
 }
 
-settings_messages!(pane, settings, value {
+pub(super) type Pane = super::Pane<OscilloscopeSettings, Option<usize>>;
+
+settings_messages! {
+    pane, settings, value;
+    set {
+        TriggerSource(Channel) => trigger_source,
+        Channel1(Channel) => channel_1,
+        Channel2(Channel) => channel_2,
+        Stacked(bool) => stacked,
+    }
     SegmentDuration(f32) => settings.segment_duration.set(value);
     Persistence(f32) => settings.persistence_time_constant.set(value);
     Preset(TriggerPreset) => {
+        if let TriggerMode::Stable { num_cycles } = settings.trigger_mode {
+            pane.remembered = Some(num_cycles);
+        }
         let mode = match value {
-            TriggerPreset::Stable => TriggerMode::Stable { num_cycles: pane.num_cycles },
+            TriggerPreset::Stable => TriggerMode::Stable {
+                num_cycles: pane.remembered.unwrap_or(DEFAULT_STABLE_CYCLES),
+            },
             TriggerPreset::ZeroCrossing => TriggerMode::ZeroCrossing,
         };
         set(&mut settings.trigger_mode, mode)
     };
-    NumCycles(usize) => match settings.trigger_mode {
-        TriggerMode::Stable { .. } => {
-            pane.num_cycles = value;
-            set(&mut settings.trigger_mode, TriggerMode::Stable { num_cycles: value })
-        }
+    NumCycles(usize) => match &mut settings.trigger_mode {
+        TriggerMode::Stable { num_cycles } => set(num_cycles, value),
         TriggerMode::ZeroCrossing => false,
     };
-    TriggerSource(Channel) => set(&mut settings.trigger_source, value);
-    Channel1(Channel) => set(&mut settings.channel_1, value);
-    Channel2(Channel) => set(&mut settings.channel_2, value);
-    Stacked(bool) => set(&mut settings.stacked, value);
-});
+}
 
 settings_view! {
     pane as settings {
@@ -64,17 +61,14 @@ settings_view! {
             TriggerMode::Stable { num_cycles } => (
                 TriggerPreset::Stable,
                 "Fallback duration",
-                Some(slider!(
-                    "Cycles", num_cycles as f32, CYCLES_RANGE,
-                    |value| NumCycles(value.round() as usize), num_cycles.to_string()
-                )),
+                Some(slider!(integer "Cycles", num_cycles, CYCLES_RANGE, NumCycles)),
             ),
         };
         let channels = Channel::ALL.iter().copied().filter(|&channel| channel != Channel::None);
         let sources: Vec<_> = [Channel::None].into_iter().chain(channels).map(TriggerSourceChoice).collect();
         let trigger = form!(
-            pick("Mode", TriggerPreset::ALL, preset, Preset);
-            pick(
+            pick("Mode", preset, Preset);
+            pick_from(
                 "Trigger source", sources, TriggerSourceChoice(settings.trigger_source),
                 |choice| TriggerSource(choice.0)
             );
@@ -86,8 +80,8 @@ settings_view! {
         );
     }
     "Signal" => form!(
-        pick("Channel 1", Channel::ALL, settings.channel_1, Channel1);
-        pick("Channel 2", Channel::ALL, settings.channel_2, Channel2);
+        pick("Channel 1", settings.channel_1, Channel1);
+        pick("Channel 2", settings.channel_2, Channel2);
     );
     "Trigger" => trigger;
     "Display" => form!(

@@ -8,6 +8,15 @@ macro_rules! form {
 }
 
 macro_rules! slider {
+    (integer $label:expr, $value:expr, $range:expr, $on_change:expr) => {{
+        let value = $value;
+        slider!(integer $label, value, $range, $on_change, value.to_string())
+    }};
+    (integer $label:expr, $value:expr, $range:expr, $on_change:expr, $display:expr) => {
+        $crate::ui::widgets::slide($label, $value as f32, $display, $range, move |next| {
+            $on_change(next.round() as _)
+        })
+    };
     ($label:expr, $value:expr, $range:expr, $on_change:expr, $fmt:literal) => {{
         let (label, value) = ($label, $value);
         $crate::ui::widgets::slide(label, value, format!($fmt, value), $range, $on_change)

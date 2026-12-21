@@ -303,7 +303,15 @@ where
         .menu_style(theme::menu_style)
 }
 
-pub(super) fn pick<'a, T, M>(
+pub(super) fn pick<'a, T: crate::util::Choice, M: Clone + 'a>(
+    label: impl IntoFragment<'a>,
+    selected: T,
+    on_select: impl Fn(T) -> M + 'a,
+) -> Row<'a, M> {
+    pick_from(label, T::ALL, selected, on_select)
+}
+
+pub(super) fn pick_from<'a, T, M>(
     label: impl IntoFragment<'a>,
     options: impl Into<Cow<'a, [T]>>,
     selected: T,

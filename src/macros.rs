@@ -8,6 +8,10 @@ macro_rules! choice_enum {
         $(#[$attr])*
         $vis enum $name { $($(#[$var_attr])* $variant,)+ }
 
+        impl $crate::util::Choice for $name {
+            const ALL: &'static [Self] = $name::ALL;
+        }
+
         impl $name {
             pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
             pub const fn label(self) -> &'static str { match self { $(Self::$variant => $label),+ } }

@@ -2,41 +2,41 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::{
-    DB_FLOOR_RANGE, FFT_OPTIONS, ScrollEdit, fmt_ms, quarter_turn_slider, scroll_controls, set,
-    settings_messages, settings_pane, settings_view, tilt_slider,
+    DB_FLOOR_RANGE, FFT_OPTIONS, ScrollEdit, fmt_ms, quarter_turn_slider, scroll_controls,
+    settings_messages, settings_view, tilt_slider,
 };
 use crate::persistence::settings::SpectrogramSettings;
-use crate::ui::widgets::{chip, pick, toggle};
+use crate::ui::widgets::{chip, pick, pick_from, toggle};
 use crate::util::audio::{Channel, FrequencyScale, WindowKind};
 use crate::visuals::options::PianoRollOverlay;
 use crate::visuals::spectrogram::processor::hilbert_reach;
 
-settings_pane!(SpectrogramSettings);
+pub(super) type Pane = super::Pane<SpectrogramSettings>;
 
-settings_messages!(pane, settings, value {
+settings_messages! {
+    pane, settings, value;
+    set {
+        Window(WindowKind) => window,
+        Source(Channel) => source,
+        Scale(FrequencyScale) => frequency_scale,
+        UseReassignment(bool) => use_reassignment,
+        UseHilbert(bool) => use_hilbert,
+        Rotation(i8) => rotation,
+        Looping(bool) => looping,
+        PianoRoll(PianoRollOverlay) => piano_roll_overlay,
+    }
     FftSize(usize) => settings.fft_size.set(value);
     Speed(ScrollEdit) => value.apply(&mut settings.scroll_speed);
-    Window(WindowKind) => set(&mut settings.window, value);
-    Source(Channel) => set(&mut settings.source, value);
-    Scale(FrequencyScale) => set(&mut settings.frequency_scale, value);
-    UseReassignment(bool) => set(&mut settings.use_reassignment, value);
-    UseHilbert(bool) => set(&mut settings.use_hilbert, value);
     FloorDb(f32) => settings.floor_db.set(value);
     TiltDb(f32) => settings.tilt_db.set(value);
-    Rotation(i8) => set(&mut settings.rotation, value);
-    Looping(bool) => set(&mut settings.looping, value);
-    PianoRoll(PianoRollOverlay) => set(&mut settings.piano_roll_overlay, value);
-});
+}
 
 settings_view! {
     pane as settings, context {}
     "Display" => form!(
-        pick("Source", Channel::ALL, settings.source, Source);
-        pick("Frequency scale", FrequencyScale::ALL, settings.frequency_scale, Scale);
-        pick(
-            "Piano roll overlay", PianoRollOverlay::ALL,
-            settings.piano_roll_overlay, PianoRoll
-        );
+        pick("Source", settings.source, Source);
+        pick("Frequency scale", settings.frequency_scale, Scale);
+        pick("Piano roll overlay", settings.piano_roll_overlay, PianoRoll);
         slider!("Floor", settings.floor_db.get(), DB_FLOOR_RANGE, FloorDb, "{:.0} dB");
         tilt_slider(settings.tilt_db.get(), TiltDb);
         quarter_turn_slider(settings.rotation, Rotation);
@@ -61,8 +61,8 @@ settings_view! {
             "Reassign"
         })),
     ].into_iter().flatten()] => form!(
-        pick("FFT size", &FFT_OPTIONS[..], settings.fft_size.get(), FftSize);
-        pick("Window", WindowKind::ALL, settings.window, Window);
+        pick_from("FFT size", &FFT_OPTIONS[..], settings.fft_size.get(), FftSize);
+        pick("Window", settings.window, Window);
         toggle("Reassignment", settings.use_reassignment, UseReassignment);
         settings.use_reassignment.then(|| {
             let cost = context.rate.map(|rate| {

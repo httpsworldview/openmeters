@@ -13,7 +13,7 @@ use crate::ui::theme;
 use crate::ui::widgets::palette_editor::{PaletteChange, PaletteEditor, PaletteEvent};
 use crate::ui::widgets::scroll_glow::{Axis, ScrollEvent, ScrollGlow};
 use crate::ui::widgets::{
-    Disclosure, SliderRange, action_button, card, chip, dropdown, field, input, pick,
+    Disclosure, SliderRange, action_button, card, chip, dropdown, field, input, pick, pick_from,
     selectable_button, toggle,
 };
 use crate::visuals::registry::VisualManager;
@@ -195,7 +195,7 @@ impl ConfigPage {
 
     fn render_capture_card(&self, mode: CaptureMode) -> Element<'_, ConfigMessage> {
         let content = form!(
-            pick("Mode", CaptureMode::ALL, mode, ConfigMessage::CaptureModeChanged);
+            pick("Mode", mode, ConfigMessage::CaptureModeChanged);
             (mode == CaptureMode::Device).then(|| self.render_device_section());
         );
         card("Audio Capture", content)
@@ -314,7 +314,7 @@ impl ConfigPage {
         };
         let data = &self.settings.borrow().data;
         let content = form!(
-            pick("Frame rate", VisualFrameRate::ALL, data.visual_frame_rate, FrameRate);
+            pick("Frame rate", data.visual_frame_rate, FrameRate);
             toggle("Window decorations", data.decorations, Decorations);
         );
         card("Global", content)
@@ -343,17 +343,13 @@ impl ConfigPage {
                     |current| format!("Fallback: {current}"),
                 )
             });
-            let monitor = pick("Monitor", monitors, selected, |choice| {
+            let monitor = pick_from("Monitor", monitors, selected, |choice| {
                 BarMonitorChanged(choice.monitor())
             });
-            let alignment = pick("Alignment", BarAlignment::ALL, bar.alignment, Alignment);
+            let alignment = pick("Alignment", bar.alignment, Alignment);
             let height_range = SliderRange::new(BarHeight::MIN as f32, BarHeight::MAX as f32, 1.0);
             let height_slider = slider!(
-                "Height",
-                height as f32,
-                height_range,
-                |value| BarHeightChanged(value.round() as u32),
-                format!("{height} px")
+                integer "Height", height, height_range, BarHeightChanged, format!("{height} px")
             );
             content = content
                 .push(monitor)
