@@ -205,7 +205,7 @@ impl UiApp {
     }
 
     /// Takes the settings window if `take` accepts it, committing its unfinished edits.
-    pub(super) fn take_settings_if(
+    fn take_settings_if(
         &mut self,
         take: impl FnOnce(&(window::Id, ActiveSettings)) -> bool,
     ) -> Option<(window::Id, VisualKind)> {

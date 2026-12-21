@@ -505,6 +505,48 @@ mod tests {
     }
 
     #[test]
+    fn disabling_a_visual_commits_only_uncontested_palette_edits() {
+        use crate::ui::settings::WaveformPalette;
+        use crate::ui::widgets::palette_editor::{HsvEdit::Alpha, PaletteEvent::*};
+
+        let (dir, mut app, _) = app("{}");
+        let kind = VisualKind::Waveform;
+        let edit = |app: &mut UiApp| {
+            let open = Visuals(VisualsMessage::SettingsRequested(kind));
+            let id = base(update(app, open));
+            for event in [Select(Some(0)), Adjust(Alpha(0.5))] {
+                let msg = SettingsMessage::Waveform(WaveformPalette(event));
+                assert_actions!(update(app, Settings(id, msg)), []);
+            }
+            id
+        };
+        let saved = |app: &UiApp| {
+            let settings = app.settings_handle.borrow();
+            let first = settings.theme.palettes[&kind].stops().next().unwrap();
+            first.into_rgba8()
+        };
+        let id = edit(&mut app);
+        let theme = r##"{"palettes":{"waveform":{"stops":["#123456"]}}}"##;
+        let path = dir.path().join("themes/incoming.json");
+        std::fs::create_dir(dir.path().join("themes")).unwrap();
+        std::fs::write(&path, theme).unwrap();
+        let settings =
+            r#"{"theme":"incoming","visuals":{"modules":{"waveform":{"enabled":false}}}}"#;
+        std::fs::write(dir.path().join("settings.json"), settings).unwrap();
+        assert_actions!(update(&mut app, SettingsFilesChanged), [Window(Close(closed))] if *closed == id);
+        assert!(app.settings_window.is_none());
+        app.settings_handle.flush();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theme);
+        assert_eq!(saved(&app), [0x12, 0x34, 0x56, 255]);
+
+        let toggle = |enabled| Config(ConfigMessage::VisualToggled { kind, enabled });
+        assert_actions!(update(&mut app, toggle(true)), []);
+        let id = edit(&mut app);
+        assert_actions!(update(&mut app, toggle(false)), [Window(Close(closed))] if *closed == id);
+        assert_eq!(saved(&app), [0x12, 0x34, 0x56, 128]);
+    }
+
+    #[test]
     fn outside_settings_edits_reach_the_running_app() {
         let (dir, mut app, initial) = app(r#"{"bar":{"enabled":false}}"#);
         let main = base(initial);

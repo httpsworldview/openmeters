@@ -306,6 +306,9 @@ macro_rules! settings_view {
 use {settings_messages, settings_view};
 
 #[cfg(test)]
+pub(super) use waveform::Message::Palette as WaveformPalette;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::widgets::palette_editor::{HsvEdit::Alpha, PaletteEvent::*};

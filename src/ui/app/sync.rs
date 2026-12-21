@@ -53,21 +53,23 @@ impl UiApp {
     }
 
     fn sync_settings_panel(&mut self, old: &Snapshot, new: &Snapshot) -> Task<Message> {
-        let visuals = &new.data.visuals;
-        let closed = self.take_settings_if(|(_, panel)| !visuals.is_enabled(panel.kind()));
-        if let Some((id, _)) = closed {
-            return window::close(id);
-        }
-        let Some((_, panel)) = &mut self.settings_window else {
+        let Some((id, panel)) = &mut self.settings_window else {
             return Task::none();
         };
+        let visuals = &new.data.visuals;
         let kind = panel.kind();
+        let enabled = visuals.is_enabled(kind);
         // Outside palette changes win over unfinished panel edits
         if old.theme.palettes.get(&kind) == new.theme.palettes.get(&kind) {
-            if panel.config() == visuals.config(kind) {
+            if enabled && panel.config() == visuals.config(kind) {
                 return Task::none();
             }
             panel.commit_edits(&self.visual_manager, &self.settings_handle);
+        }
+        if !enabled {
+            let close = window::close(*id);
+            self.settings_window = None;
+            return close;
         }
         *panel = ActiveSettings::open(kind, &self.settings_handle);
         Task::none()
