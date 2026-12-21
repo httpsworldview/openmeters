@@ -13,7 +13,6 @@ use iced::{Size, Task, exit, window};
 use iced_exwlshell::reexport::{
     Anchor, KeyboardInteractivity, Layer, LayerSize, NewLayerShellSettings, OutputOption, PixelSize,
 };
-use std::collections::HashMap;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, QueueHandle};
@@ -197,13 +196,6 @@ impl UiApp {
         }
     }
 
-    fn open_popout_base_window(&self, kind: VisualKind) -> (window::Id, Task<Message>) {
-        let settings = &self.settings_handle.borrow().data;
-        let saved = settings.visuals.popouts.get(&kind).copied();
-        let size = popout_window_size(saved.unwrap_or_default());
-        open_base_window(self.use_layershell, size, settings.decorations)
-    }
-
     /// Takes the settings window if `take` accepts it, committing its unfinished edits.
     fn take_settings_if(
         &mut self,
@@ -250,26 +242,23 @@ impl UiApp {
         let visuals = &new.visuals;
         let wanted = |kind| visuals.is_enabled(kind) && visuals.popped_out(kind);
         let restyle = old.decorations != new.decorations;
-        let mut tasks: Vec<_> = self
-            .popout_windows
+        let windows = &mut self.popout_windows;
+        let mut tasks: Vec<_> = windows
             .extract_if(|_, popout| restyle || !wanted(popout.kind()))
             .map(|(id, _)| window::close(id))
             .collect();
-        let has_window = |windows: &HashMap<window::Id, VisualContent>, kind| {
-            windows.values().any(|popout| popout.kind() == kind)
-        };
         let manager = self.visual_manager.borrow();
         for slot in manager.slots() {
             let kind = slot.kind();
-            if wanted(kind) && !has_window(&self.popout_windows, kind) {
-                let (id, open) = self.open_popout_base_window(kind);
-                self.popout_windows.insert(id, slot.content.clone());
+            if wanted(kind) && !windows.values().any(|popout| popout.kind() == kind) {
+                let size = popout_window_size(visuals.popouts[&kind]);
+                let (id, open) = open_base_window(self.use_layershell, size, new.decorations);
+                windows.insert(id, slot.content.clone());
                 tasks.push(open);
             }
         }
-        self.visuals_page.show_slots(manager.slots(), |kind| {
-            has_window(&self.popout_windows, kind)
-        });
+        self.visuals_page
+            .show_slots(manager.slots(), |kind| visuals.popped_out(kind));
         Task::batch(tasks)
     }
 
@@ -304,55 +293,30 @@ impl UiApp {
             .edit(|s| s.visuals.popout_mut(kind).popped_out = popped_out);
     }
 
-    fn apply_bar_layout(&self) -> Task<Message> {
-        let MainWindow::Bar(Some(id)) = self.main_window else {
-            return Task::none();
-        };
-        let bar = &self.settings_handle.borrow().data.bar;
-        let height = bar.height.get();
-        Task::batch([
-            Task::done(Message::LayoutChange {
-                id,
-                anchor: bar_anchor(bar.alignment),
-                size: LayerSize::fill_width(height),
-            }),
-            Task::done(Message::ExclusiveZoneChange {
-                id,
-                zone_size: height as i32,
-            }),
-        ])
-    }
-
     pub(super) fn handle_window_resize(
         &self,
         window_id: window::Id,
         new_size: Size,
     ) -> Task<Message> {
-        if let Some(popout) = self.popout_windows.get(&window_id) {
-            let kind = popout.kind();
-            let (width, height) = persisted_window_size(new_size);
-            self.settings_handle.observe(|s| {
-                let popout = s.visuals.popout_mut(kind);
-                (popout.width, popout.height) = (width, height);
-            });
-            return Task::none();
-        }
-        if Some(window_id) != self.main_window.id() {
-            return Task::none();
-        }
-
-        if self.main_window.is_bar() {
-            let height = clamp_bar_height(new_size.height.round() as u32);
-            self.settings_handle.observe(|s| s.bar.height = height);
-            return Task::done(Message::ExclusiveZoneChange {
-                id: window_id,
-                zone_size: height.get() as i32,
-            });
-        }
-
         let (width, height) = persisted_window_size(new_size);
-        let settings = MainWindowSettings { width, height };
-        self.settings_handle.observe(|s| s.main_window = settings);
+        match self.window(window_id) {
+            AppWindow::Main if self.main_window.is_bar() => {
+                let height = clamp_bar_height(new_size.height.round() as u32);
+                self.settings_handle.observe(|s| s.bar.height = height);
+                return Task::done(Message::ExclusiveZoneChange {
+                    id: window_id,
+                    zone_size: height.get() as i32,
+                });
+            }
+            AppWindow::Main => self.settings_handle.observe(|s| {
+                s.main_window = MainWindowSettings { width, height };
+            }),
+            AppWindow::Popout(content) => self.settings_handle.observe(|s| {
+                let popout = s.visuals.popout_mut(content.kind());
+                (popout.width, popout.height) = (width, height);
+            }),
+            _ => {}
+        }
         Task::none()
     }
 
@@ -381,11 +345,24 @@ impl UiApp {
             self.main_window.is_bar() || old.decorations != new.decorations
         };
         if rebuild {
-            self.recreate_main_window()
-        } else if bar && old.bar != new.bar {
-            self.apply_bar_layout()
-        } else {
-            Task::none()
+            return self.recreate_main_window();
         }
+        if let MainWindow::Bar(Some(id)) = self.main_window
+            && old.bar != new.bar
+        {
+            let height = new.bar.height.get();
+            return Task::batch([
+                Task::done(Message::LayoutChange {
+                    id,
+                    anchor: bar_anchor(new.bar.alignment),
+                    size: LayerSize::fill_width(height),
+                }),
+                Task::done(Message::ExclusiveZoneChange {
+                    id,
+                    zone_size: height as i32,
+                }),
+            ]);
+        }
+        Task::none()
     }
 }

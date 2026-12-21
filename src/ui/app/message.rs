@@ -63,20 +63,16 @@ pub(super) fn layershell_open(settings: NewLayerShellSettings) -> (window::Id, T
 pub(super) fn shell_event(event: ShellEvent) -> Option<Message> {
     use BarOutputEvent as Change;
 
-    match event {
-        ShellEvent::OutputAdded(o) => Some(Message::BarOutput(o.id, o.info.name, Change::Added)),
-        ShellEvent::OutputUpdated(o) => {
-            Some(Message::BarOutput(o.id, o.info.name, Change::Updated))
+    let (output, change) = match event {
+        ShellEvent::OutputAdded(output) => (output, Change::Added),
+        ShellEvent::OutputUpdated(output) => (output, Change::Updated),
+        ShellEvent::OutputRemoved(output) => (output, Change::Removed),
+        ShellEvent::WindowOutputChanged { window, output } => {
+            return Some(Message::BarWindowOutput(window, output.map(|o| o.id)));
         }
-        ShellEvent::OutputRemoved(o) => {
-            Some(Message::BarOutput(o.id, o.info.name, Change::Removed))
-        }
-        ShellEvent::WindowOutputChanged { window, output } => Some(Message::BarWindowOutput(
-            window,
-            output.map(|output| output.id),
-        )),
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(Message::BarOutput(output.id, output.info.name, change))
 }
 
 pub(super) fn bar_drag_events(evt: Event, _: event::Status, _: window::Id) -> Option<Message> {
@@ -197,8 +193,7 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             }
         }
         Message::BarWindowOutput(window, output)
-            if app.main_window.is_bar()
-                && Some(window) == app.main_window.id()
+            if matches!(app.main_window, super::MainWindow::Bar(Some(id)) if id == window)
                 && app.bar_outputs.set_current(
                     output,
                     app.settings_handle.borrow().data.bar.monitor.as_deref(),

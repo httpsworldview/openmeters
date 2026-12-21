@@ -83,37 +83,30 @@ impl BarOutputs {
             self.current = None;
         }
         let name = name.filter(|name| !name.is_empty());
-        let previous = if event == Removed {
-            self.names.remove(&id)
-        } else {
-            self.names.insert(id, name.clone())
+        let selected_here = name.as_deref() == selected;
+        let previous = match event {
+            Removed => {
+                let Some(old) = self.names.remove(&id) else {
+                    return false;
+                };
+                old
+            }
+            Added | Updated if self.names.get(&id) == Some(&name) => return false,
+            Added | Updated => self.names.insert(id, name).flatten(),
         };
 
-        let topology_changed = event != Updated;
-        let changed = match event {
-            Removed => previous.is_some(),
-            Added | Updated => previous.as_ref() != Some(&name),
+        let Some(selected) = selected else {
+            return match event {
+                Added => self.current != Some(id) && (!has_surface || self.current.is_some()),
+                Removed => self.current.is_none(),
+                Updated => false,
+            };
         };
-        let route_changed = changed
-            && match selected {
-                None => match event {
-                    Added => self.current != Some(id),
-                    Removed => self.current.is_none(),
-                    Updated => false,
-                },
-                Some(selected) => {
-                    self.current == Some(id)
-                        || previous.as_ref().and_then(|name| name.as_deref()) == Some(selected)
-                        || name.as_deref() == Some(selected)
-                        || topology_changed && self.current.is_none()
-                }
-            };
-        let retarget = route_changed
-            && match selected {
-                None => event == Added && self.current.is_some_and(|current| current != id),
-                Some(selected) => self.selected_is_elsewhere(selected),
-            };
-        route_changed && (!has_surface || event == Removed || retarget)
+        let affected = selected_here
+            || previous.as_deref() == Some(selected)
+            || self.current == Some(id)
+            || event != Updated && self.current.is_none();
+        affected && (!has_surface || event == Removed || self.selected_is_elsewhere(selected))
     }
 
     // Whether the bar should move to `selected`, which is connected elsewhere.
