@@ -2,22 +2,26 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::processor::{BAND_COUNT, FULL_BAND, StereometerSnapshot};
-use super::render::{
-    CORR_LABEL_GAP, CORR_LABEL_H, CORR_LABEL_W, CORR_TRAIL_STEP, FixedTrail, StereometerParams,
-};
+use super::render::{FixedTrail, Projection, StereometerParams};
 use crate::persistence::settings::StereometerSettings;
 use crate::util::color::color_to_rgba;
 use crate::visuals::{
-    options::{CorrelationMeterMode, CorrelationMeterSide, StereometerMode},
+    options::{CorrelationMeterMode, CorrelationMeterSide, StereometerMode, StereometerScale},
     palettes::{self, stereometer::SIZE as PALETTE_SIZE},
     render::common::{amplitude_y, paragraph},
 };
 use iced::advanced::text::Paragraph as _;
 use iced::advanced::{graphics::text::Paragraph, text};
-use iced::{Color, Point, Size};
+use iced::{Color, Point, Rectangle, Size};
 use std::sync::Arc;
 
-const CORR_LABEL_SIZE: f32 = 10.0;
+const CORR_TRAIL_STEP: f32 = 1.0 / 60.0;
+const CORR_LABEL_SIZE: Size = Size::new(16.0, 12.0);
+const CORR_LABEL_GAP: f32 = 5.0;
+const CORR_W: f32 = 28.0;
+const CORR_PAD: f32 = 4.0;
+const CORR_EDGE: f32 = 6.0;
+const CORR_VPAD_RATIO: f32 = 5.0 / 64.0;
 
 crate::macros::default_struct! {
     pub(crate) struct StereometerState {
@@ -26,9 +30,7 @@ crate::macros::default_struct! {
         trail_clock: f32,
         palette: [Color; PALETTE_SIZE] = palettes::stereometer::COLORS,
         settings: StereometerSettings,
-        labels: [Paragraph; 3] = ["+1", "0", "-1"].map(|label| {
-            paragraph(label, CORR_LABEL_SIZE, Size::new(CORR_LABEL_W, CORR_LABEL_H))
-        }),
+        labels: [Paragraph; 3] = ["+1", "0", "-1"].map(|label| paragraph(label, 10.0, CORR_LABEL_SIZE)),
         geometry: crate::visuals::GeometryKey = crate::visuals::GeometryKey::new(),
         grid: crate::visuals::GeometryKey = crate::visuals::GeometryKey::new(),
     }
@@ -81,11 +83,47 @@ impl StereometerState {
             .all(|trail| !trail.is_empty() && trail.iter().all(|value| *value == 0.0))
     }
 
-    pub fn visual_params(&self, bounds: iced::Rectangle) -> Option<StereometerParams> {
-        let s = &self.settings;
+    fn meter_layout(&self, bounds: Rectangle) -> (Rectangle, Option<Rectangle>) {
+        let factor = match self.settings.correlation_meter {
+            CorrelationMeterMode::Off => return (bounds, None),
+            CorrelationMeterMode::SingleBand => 0.5,
+            CorrelationMeterMode::MultiBand => 1.0,
+        };
+        let left = self.settings.correlation_meter_side == CorrelationMeterSide::Left;
+        let height = bounds.height.max(0.0);
+        let width = (height * 5.0 / 32.0).min(CORR_W) * factor;
+        let margin = CORR_EDGE + width + CORR_LABEL_GAP + CORR_LABEL_SIZE.width + CORR_PAD;
+        let vector = Rectangle {
+            x: bounds.x + if left { margin } else { 0.0 },
+            width: (bounds.width - margin).max(0.0),
+            ..bounds
+        };
+        let vpad = (height * CORR_VPAD_RATIO)
+            .max(CORR_LABEL_SIZE.height * 0.5)
+            .min(height * 0.5);
+        let meter = Rectangle {
+            x: if left {
+                bounds.x + CORR_EDGE
+            } else {
+                (bounds.x + bounds.width - width - CORR_EDGE).max(bounds.x)
+            },
+            y: bounds.y + vpad,
+            width,
+            height: height - 2.0 * vpad,
+        };
+        (vector, (meter.height > 0.0).then_some(meter))
+    }
+
+    fn visual_params(&self, bounds: Rectangle) -> Option<StereometerParams> {
         if self.points[FULL_BAND].is_empty() {
             return None;
         }
+        let s = &self.settings;
+        let (vector, meter) = self.meter_layout(bounds);
+        let (scale, unipolar) = match s.mode {
+            StereometerMode::Lissajous => (StereometerScale::Linear, false),
+            _ => (s.scale, s.unipolar),
+        };
         Some(StereometerParams {
             geometry: self.geometry,
             grid: self.grid,
@@ -93,13 +131,10 @@ impl StereometerState {
             points: self.points.clone(),
             palette: self.palette.map(color_to_rgba),
             mode: s.mode,
-            scale: s.scale,
             dot_radius: s.dot_radius.get(),
-            rotation: s.rotation.get(),
-            flip: s.flip,
-            unipolar: s.unipolar && s.mode != StereometerMode::Lissajous,
+            projection: Projection::new(scale, s.rotation.get(), s.flip, unipolar, vector),
+            meter,
             correlation_meter: s.correlation_meter,
-            correlation_meter_side: s.correlation_meter_side,
             trails: self.trails,
         })
     }
@@ -113,12 +148,11 @@ crate::visuals::visualization_widget!(
         let Some(params) = state.visual_params(bounds) else {
             return;
         };
-        let side = params.correlation_meter_side;
-        let (_, meter) = params.meter_layout();
+        let meter = params.meter;
         renderer.draw_primitive(bounds, params);
 
-        if let Some(meter) = meter.filter(|meter| meter.width > 0.0 && meter.height > 0.0) {
-            let left = side == CorrelationMeterSide::Left;
+        if let Some(meter) = meter {
+            let left = state.settings.correlation_meter_side == CorrelationMeterSide::Left;
             let x = if left {
                 meter.x + meter.width + CORR_LABEL_GAP
             } else {

@@ -7,9 +7,7 @@ use std::sync::Arc;
 
 use super::processor::{BAND_COUNT, FULL_BAND};
 use crate::util::{color::rgba_scale_alpha, lerp};
-use crate::visuals::options::{
-    CorrelationMeterMode, CorrelationMeterSide, StereometerMode, StereometerScale,
-};
+use crate::visuals::options::{CorrelationMeterMode, StereometerMode, StereometerScale};
 use crate::visuals::palettes::stereometer::{SIZE as PALETTE_SIZE, slot};
 use crate::visuals::render::common::{
     ClipTransform, RadialDotTemplate, SdfInstance, amplitude_y, bounds_fingerprint,
@@ -30,19 +28,7 @@ const GRID_CORNERS: [(f32, f32); 4] = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1
 const GRID_AXES: [((f32, f32), (f32, f32)); 2] =
     [((1.0, 1.0), (-1.0, -1.0)), ((1.0, -1.0), (-1.0, 1.0))];
 
-const CORR_W: f32 = 28.0;
-const CORR_PAD: f32 = 4.0;
-pub(super) const CORR_LABEL_GAP: f32 = 5.0;
-pub(super) const CORR_LABEL_H: f32 = 12.0;
-pub(super) const CORR_LABEL_W: f32 = 16.0;
-pub(super) const CORR_TRAIL_LEN: usize = 32;
-pub(super) const CORR_TRAIL_STEP: f32 = 1.0 / 60.0;
-const CORR_VPAD_RATIO: f32 = 5.0 / 64.0;
-const CORR_EDGE: f32 = 6.0;
-
-fn corr_opacity(age: usize, trail_len: usize) -> f32 {
-    (1.0 - (age + 1) as f32 / trail_len as f32).powf(2.4)
-}
+const CORR_TRAIL_LEN: usize = 32;
 
 fn scaled_point(x: f32, y: f32) -> (f32, f32) {
     let squared = x * x + y * y;
@@ -67,8 +53,23 @@ impl FixedTrail {
     pub(super) fn advance(&mut self, value: f32, steps: usize) {
         let steps = steps.min(CORR_TRAIL_LEN);
         self.1 = (self.1 + steps).clamp(1, CORR_TRAIL_LEN);
-        self.0[..self.1].rotate_right(steps);
+        self.0.copy_within(..self.1 - steps, steps);
         self.0[..steps.max(1)].fill(value);
+    }
+
+    fn paint(&self, alpha: &mut Vec<f32>, bounds: Rectangle) {
+        alpha.clear();
+        if self.len() < 2 {
+            return;
+        }
+        let height = bounds.height as i32 + 1;
+        let row = |y: f32, end: i32| (y as i32 - bounds.y as i32 + end).clamp(0, height) as usize;
+        alpha.resize(height as usize, 0.0);
+        for (age, &[newer, older]) in self.array_windows().enumerate().rev() {
+            let [a, b] = [newer, older].map(|v| amplitude_y(bounds, v));
+            let opacity = (1.0 - (age + 1) as f32 / self.len() as f32).powf(2.4);
+            alpha[row(a.min(b), 0)..row(a.max(b) + 2.0, 1)].fill(opacity);
+        }
     }
 }
 
@@ -87,18 +88,15 @@ pub struct StereometerParams {
     pub points: [Arc<[(f32, f32)]>; BAND_COUNT + 1],
     pub palette: [[f32; 4]; PALETTE_SIZE],
     pub mode: StereometerMode,
-    pub scale: StereometerScale,
     pub dot_radius: f32,
-    pub rotation: i8,
-    pub flip: bool,
-    pub unipolar: bool,
+    pub(super) projection: Projection,
+    pub meter: Option<Rectangle>,
     pub correlation_meter: CorrelationMeterMode,
-    pub correlation_meter_side: CorrelationMeterSide,
     pub trails: [FixedTrail; BAND_COUNT + 1],
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Projection {
+pub(super) struct Projection {
     cx: f32,
     cy: f32,
     sin_t: f32,
@@ -111,16 +109,7 @@ struct Projection {
 }
 
 impl Projection {
-    fn from_params(p: &StereometerParams, bounds: Rectangle) -> Self {
-        let scale = if p.mode == StereometerMode::Lissajous {
-            StereometerScale::Linear
-        } else {
-            p.scale
-        };
-        Self::new(scale, p.rotation, p.flip, p.unipolar, bounds)
-    }
-
-    fn new(
+    pub(super) fn new(
         scale: StereometerScale,
         rotation: i8,
         flip: bool,
@@ -219,12 +208,9 @@ fn fading(points: &[(f32, f32)], alpha: f32) -> impl Iterator<Item = (f32, f32, 
 }
 
 impl StereometerParams {
-    fn add_grid_vertices(
-        &self,
-        vertices: &mut Vec<SdfInstance>,
-        projection: Projection,
-        clip: ClipTransform,
-    ) {
+    fn add_grid_vertices(&self, vertices: &mut Vec<SdfInstance>) {
+        let projection = self.projection;
+        let clip = ClipTransform::from_bounds(self.bounds);
         let color = self.palette[slot::GRID];
         if color[3] < f32::EPSILON {
             return;
@@ -257,50 +243,8 @@ impl StereometerParams {
         GRID_AXES[..axes].iter().for_each(|&(a, b)| add_line(a, b));
     }
 
-    pub(super) fn meter_layout(&self) -> (Rectangle, Option<Rectangle>) {
-        let has_meter = self.correlation_meter != CorrelationMeterMode::Off;
-        let left = self.correlation_meter_side == CorrelationMeterSide::Left;
-        let scale = match self.correlation_meter {
-            CorrelationMeterMode::SingleBand => 0.5,
-            _ => 1.0,
-        };
-        let available_height = self.bounds.height.max(0.0);
-        let width = (available_height * 5.0 / 32.0).min(CORR_W) * scale;
-        let margin = if has_meter {
-            CORR_EDGE + width + CORR_LABEL_GAP + CORR_LABEL_W + CORR_PAD
-        } else {
-            0.0
-        };
-        let vector = Rectangle {
-            x: self.bounds.x + if left { margin } else { 0.0 },
-            width: (self.bounds.width - margin).max(0.0),
-            ..self.bounds
-        };
-        let meter = has_meter.then(|| {
-            let x = if left {
-                self.bounds.x + CORR_EDGE
-            } else {
-                (self.bounds.x + self.bounds.width - width - CORR_EDGE).max(self.bounds.x)
-            };
-            let vpad = (available_height * CORR_VPAD_RATIO)
-                .max(CORR_LABEL_H * 0.5)
-                .min(available_height * 0.5);
-            Rectangle {
-                x,
-                y: self.bounds.y + vpad,
-                width,
-                height: (available_height - 2.0 * vpad).max(0.0),
-            }
-        });
-        (vector, meter)
-    }
-
-    fn add_trace_vertices(
-        &self,
-        out: &mut Vec<SdfInstance>,
-        projection: Projection,
-        clip: ClipTransform,
-    ) {
+    fn add_trace_vertices(&self, out: &mut Vec<SdfInstance>, clip: ClipTransform) {
+        let projection = self.projection;
         let [cr, cg, cb, ca] = self.palette[slot::TRACE];
         let radial_scale = match projection.scale {
             StereometerScale::Linear => projection.fit,
@@ -321,17 +265,16 @@ impl StereometerParams {
                 out.extend(fading(points, ca).map(|(l, r, alpha)| dot(l, r, [cr, cg, cb, alpha])));
             }
             StereometerMode::Lissajous => {
-                if points.len() >= 2 {
-                    let last = (points.len() - 1) as f32;
-                    let color_at = |i: usize| [cr, cg, cb, ca * (i as f32 / last)];
-                    out.extend(points.array_windows().enumerate().map(
-                        |(i, &[(l0, r0), (l1, r1)])| {
-                            let p0 = projection.project(l0, r0);
-                            let p1 = projection.project(l1, r1);
-                            line_instance(p0, p1, color_at(i), color_at(i + 1), 1.5, clip)
-                        },
-                    ));
-                }
+                let Some((&(l, r), rest)) = points.split_first() else {
+                    return;
+                };
+                let mut previous = (projection.project(l, r), [cr, cg, cb, 0.0]);
+                out.extend(rest.iter().enumerate().map(|(i, &(l, r))| {
+                    let alpha = ca * ((i + 1) as f32 / rest.len() as f32);
+                    let next = (projection.project(l, r), [cr, cg, cb, alpha]);
+                    let (point, color) = std::mem::replace(&mut previous, next);
+                    line_instance(point, next.0, color, next.1, 1.5, clip)
+                }));
             }
             StereometerMode::DotCloudBands => {
                 let bands = &self.palette[slot::BANDS..];
@@ -351,16 +294,10 @@ impl StereometerParams {
         bounds: Rectangle,
         clip: ClipTransform,
     ) {
-        if bounds.width <= 0.0 || bounds.height <= 0.0 {
-            return;
-        }
-
         let val_y = |value| amplitude_y(bounds, value);
         let center = val_y(0.0);
         let marker_h = (self.bounds.height / 128.0).clamp(1.0, 3.0) * 0.5;
         let y_min = bounds.y as i32;
-        let height = (bounds.height as i32 + 1).max(0) as usize;
-        let y_max = y_min + height as i32 - 1;
 
         let (trails, palette) = (&self.trails, &self.palette);
 
@@ -376,38 +313,33 @@ impl StereometerParams {
         }
 
         let mut draw_trail =
-            |x: f32, width: f32, trail: &[f32], positive: [f32; 4], negative: [f32; 4]| {
+            |x: f32, width: f32, trail: &FixedTrail, positive: [f32; 4], negative: [f32; 4]| {
+                let Some(&current) = trail.first() else {
+                    return;
+                };
                 let inset = (width * 0.5).min(0.25);
                 let (x0, x1) = (x + inset, x + width - inset);
                 let color = |is_negative| if is_negative { negative } else { positive };
-                if trail.len() > 1 {
-                    alpha.clear();
-                    alpha.resize(height, 0.0);
-                    for (age, &[newer, older]) in trail.array_windows().enumerate() {
-                        let opacity = corr_opacity(age, trail.len());
-                        let (y0, y1) = (val_y(newer), val_y(older));
-                        let (top, bottom) = (y0.min(y1) as i32, (y0.max(y1) + 2.0) as i32);
-                        for y in top.max(y_min)..=bottom.min(y_max) {
-                            let index = (y - y_min) as usize;
-                            alpha[index] = alpha[index].max(opacity);
-                        }
-                    }
-                    for (index, &[top_alpha, bottom_alpha]) in alpha.array_windows().enumerate() {
-                        if top_alpha > 0.0 || bottom_alpha > 0.0 {
-                            let y0 = (y_min + index as i32) as f32;
-                            let y1 = y0 + 1.0;
-                            let top = rgba_scale_alpha(color(y0 > center), top_alpha);
-                            let bottom = rgba_scale_alpha(color(y1 > center), bottom_alpha);
-                            out.push(gradient_quad_instance(x0, y0, x1, y1, clip, top, bottom));
-                        }
+                trail.paint(alpha, bounds);
+                for (index, &[top_alpha, bottom_alpha]) in alpha.array_windows().enumerate() {
+                    if top_alpha > 0.0 || bottom_alpha > 0.0 {
+                        let y0 = (y_min + index as i32) as f32;
+                        let y1 = y0 + 1.0;
+                        let top = rgba_scale_alpha(color(y0 > center), top_alpha);
+                        let bottom = rgba_scale_alpha(color(y1 > center), bottom_alpha);
+                        out.push(gradient_quad_instance(x0, y0, x1, y1, clip, top, bottom));
                     }
                 }
-                if let Some(&current) = trail.first() {
-                    let y = val_y(current);
-                    let (top, bottom) = (y - marker_h, y + marker_h);
-                    let color = color(current < 0.0);
-                    out.push(quad_instance(x0, top, x1, bottom, clip, color));
-                }
+                let y = val_y(current);
+                let (top, bottom) = (y - marker_h, y + marker_h);
+                out.push(quad_instance(
+                    x0,
+                    top,
+                    x1,
+                    bottom,
+                    clip,
+                    color(current < 0.0),
+                ));
             };
 
         let full = &trails[FULL_BAND];
@@ -431,18 +363,12 @@ sdf_primitive!(
     "Stereometer",
     layers |self, scratch| {
         (self.grid.id, Some(bounds_fingerprint(self.grid.revision, self.bounds))) => {
-            self.add_grid_vertices(
-                &mut scratch.instances,
-                Projection::from_params(self, self.meter_layout().0),
-                ClipTransform::from_bounds(self.bounds),
-            );
+            self.add_grid_vertices(&mut scratch.instances);
         },
         (self.geometry.id, Some(bounds_fingerprint(self.geometry.revision, self.bounds))) => {
             let clip = ClipTransform::from_bounds(self.bounds);
-            let (vector, correlation) = self.meter_layout();
-            let projection = Projection::from_params(self, vector);
-            self.add_trace_vertices(&mut scratch.instances, projection, clip);
-            if let Some(meter) = correlation {
+            self.add_trace_vertices(&mut scratch.instances, clip);
+            if let Some(meter) = self.meter {
                 self.add_correlation_vertices(
                     &mut scratch.instances, &mut scratch.scalars, meter, clip,
                 );

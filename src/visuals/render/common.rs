@@ -645,8 +645,7 @@ impl SdfPipeline {
         build(&mut self.scratch);
 
         let instances = &self.scratch.instances;
-        let required = size_of::<SdfInstance>() as wgpu::BufferAddress
-            * instances.len() as wgpu::BufferAddress;
+        let required = size_of_val(instances.as_slice()) as wgpu::BufferAddress;
         let target = required.max(1).next_power_of_two();
         let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
         let allocate = || create_buffer(device, label, target, usage);
