@@ -213,7 +213,7 @@ struct FrameClock<'a> {
 }
 
 impl<Message> Widget<Message, Theme, iced::Renderer> for FrameClock<'_> {
-    crate::macros::widget_method!(layout Size::new(Length::Fill, Length::Fill), |limits| limits.max());
+    crate::macros::widget_method!(layout self => Size::new(Length::Fill, Length::Fill), |limits| limits.max());
 
     crate::macros::widget_method!(update Message; this; _, event, _, _, _, _, shell, _ => {
         if let Event::Window(window::Event::RedrawRequested(now)) = event {

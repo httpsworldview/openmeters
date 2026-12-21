@@ -11,7 +11,7 @@ use crate::persistence::settings::{
 use crate::ui::outputs::{BarMonitorOption, BarOutputs};
 use crate::ui::theme;
 use crate::ui::widgets::palette_editor::{PaletteChange, PaletteEditor, PaletteEvent};
-use crate::ui::widgets::scroll_glow::{ScrollEvent, ScrollGlow};
+use crate::ui::widgets::scroll_glow::{Axis, ScrollEvent, ScrollGlow};
 use crate::ui::widgets::{
     Disclosure, SliderRange, action_button, card, chip, dropdown, field, input, pick,
     selectable_button, toggle,
@@ -154,7 +154,7 @@ impl ConfigPage {
                 self.window_themes = theme::window_themes(color);
                 if change == PaletteChange::Save {
                     // Stored only while it differs from the default.
-                    let background = (!self.bg_palette.is_default()).then(|| color.into());
+                    let background = self.bg_palette.saved().map(|_| color.into());
                     settings.edit_theme(|theme| theme.background = background);
                 }
             }
@@ -189,7 +189,8 @@ impl ConfigPage {
             self.render_appearance_card(),
         ]
         .spacing(theme::SECTION_GAP);
-        self.scroll.vertical(content, ConfigMessage::Scrolled)
+        self.scroll
+            .view(Axis::Vertical, content, ConfigMessage::Scrolled)
     }
 
     fn render_capture_card(&self, mode: CaptureMode) -> Element<'_, ConfigMessage> {

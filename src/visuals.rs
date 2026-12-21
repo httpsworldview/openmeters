@@ -10,7 +10,7 @@ macro_rules! visualization_widget {
         impl<$message> iced::advanced::widget::Widget<$message, iced::Theme, iced::Renderer>
             for $widget<'_>
         {
-            $crate::macros::widget_method!(layout
+            $crate::macros::widget_method!(layout self =>
                 iced::Size::new(iced::Length::Fill, iced::Length::Fill)
             );
 

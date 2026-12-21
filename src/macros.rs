@@ -97,13 +97,13 @@ macro_rules! bounded {
 pub(super) use bounded;
 
 macro_rules! widget_method {
-    (layout $size:expr, |$limits:ident| $resolved:expr) => {
-        fn size(&self) -> iced::Size<iced::Length> {
+    (layout $this:ident => $size:expr, |$limits:ident| $resolved:expr) => {
+        fn size(&$this) -> iced::Size<iced::Length> {
             $size
         }
 
         fn layout(
-            &mut self,
+            &mut $this,
             _: &mut iced::advanced::widget::Tree,
             _: &iced::Renderer,
             $limits: &iced::advanced::layout::Limits,
@@ -111,8 +111,8 @@ macro_rules! widget_method {
             iced::advanced::layout::Node::new($resolved)
         }
     };
-    (layout $size:expr) => {
-        $crate::macros::widget_method!(layout $size, |limits| {
+    (layout $this:ident => $size:expr) => {
+        $crate::macros::widget_method!(layout $this => $size, |limits| {
             let size: iced::Size<iced::Length> = $size;
             limits.resolve(size.width, size.height, iced::Size::ZERO)
         });
@@ -216,18 +216,9 @@ macro_rules! delegate_widget {
                 .operate(tree, layout, renderer, operation);
         }
 
-        fn mouse_interaction(
-            &self,
-            tree: &iced::advanced::widget::Tree,
-            layout: iced::advanced::Layout<'_>,
-            cursor: iced::advanced::mouse::Cursor,
-            viewport: &iced::Rectangle,
-            renderer: &iced::Renderer,
-        ) -> iced::advanced::mouse::Interaction {
-            self.$field
-                .as_widget()
-                .mouse_interaction(tree, layout, cursor, viewport, renderer)
-        }
+        $crate::macros::widget_method!(mouse_interaction this; tree, layout, cursor, viewport, renderer => {
+            this.$field.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)
+        });
 
         fn overlay<'b>(
             &'b mut self,

@@ -24,6 +24,31 @@ use iced::{
 };
 use std::{borrow::Cow, collections::BTreeSet, fmt};
 
+pub(super) enum DragEvent {
+    Press,
+    Move(iced::Point),
+    Release,
+}
+
+impl DragEvent {
+    pub(super) fn from_event(event: &iced::Event) -> Option<Self> {
+        use iced::{Event, touch};
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerPressed { .. }) => Some(Self::Press),
+            Event::Mouse(mouse::Event::CursorMoved { position })
+            | Event::Touch(touch::Event::FingerMoved { position, .. }) => {
+                Some(Self::Move(*position))
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => {
+                Some(Self::Release)
+            }
+            _ => None,
+        }
+    }
+}
+
 const LABEL_WIDTH: f32 = 132.0;
 const MIN_CONTROL_WIDTH: f32 = 160.0;
 const MIN_LABEL_SHARE: f32 = 0.35;

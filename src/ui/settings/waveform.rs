@@ -13,12 +13,11 @@ settings_pane!(WaveformSettings, init_palette(palette, settings) {
 
 const FLOOR_RANGE: SliderRange = SliderRange::new(-96.0, -12.0, 1.0);
 
-fn configure_palette_for_mode(palette: &mut PaletteEditor, mode: WaveformColorMode) {
-    palette.set_only_first_visible(mode == WaveformColorMode::Static);
-    palette.set_label_overrides(match mode {
+pub(super) fn configure_palette_for_mode(palette: &mut PaletteEditor, mode: WaveformColorMode) {
+    palette.set_labels(match mode {
         WaveformColorMode::Static => &["Color"],
         WaveformColorMode::Loudness => &["Quiet", "->", "Loud"],
-        WaveformColorMode::Frequency => &[],
+        WaveformColorMode::Frequency => crate::visuals::palettes::waveform::LABELS,
     });
 }
 
@@ -28,11 +27,8 @@ settings_messages!(pane, settings, value {
     Channel1(Channel) => set(&mut settings.channel_1, value);
     Channel2(Channel) => set(&mut settings.channel_2, value);
     ColorMode(WaveformColorMode) => {
-        let changed = set(&mut settings.color_mode, value);
-        if changed {
-            configure_palette_for_mode(&mut pane.palette, value);
-        }
-        changed
+        configure_palette_for_mode(&mut pane.palette, value);
+        crate::util::set_if_changed(&mut settings.color_mode, value)
     };
     HistoryMode(WaveformHistoryMode) => set(&mut settings.history_mode, value);
     Looping(bool) => set(&mut settings.looping, value);

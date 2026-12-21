@@ -72,7 +72,7 @@ impl PaletteSettings {
     }
 
     // Whether the colors, stop positions and stop spreads each differ from the defaults.
-    fn differences(
+    pub(crate) fn differences(
         palette: &Palette,
         colors: &[Color],
         positions: &[f32],

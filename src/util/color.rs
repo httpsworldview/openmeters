@@ -56,29 +56,24 @@ pub fn from_hsv([h, s, v]: [f32; 3], alpha: f32) -> Color {
     Color::from_rgba(channel(5.0), channel(3.0), channel(1.0), alpha)
 }
 
+pub fn color_to_rgba(color: Color) -> [f32; 4] {
+    const _: () = assert!(!iced_wgpu::graphics::color::GAMMA_CORRECTION);
+    iced_wgpu::graphics::color::pack(color).components()
+}
+
 pub fn colors_equal(a: Color, b: Color) -> bool {
-    (a.r - b.r).abs() <= EPSILON
-        && (a.g - b.g).abs() <= EPSILON
-        && (a.b - b.b).abs() <= EPSILON
-        && (a.a - b.a).abs() <= EPSILON
+    color_to_rgba(a)
+        .into_iter()
+        .zip(color_to_rgba(b))
+        .all(|(x, y)| (x - y).abs() <= EPSILON)
 }
 
 pub fn palettes_equal(a: &[Color], b: &[Color]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| colors_equal(*x, *y))
 }
 
-pub fn color_to_rgba(color: Color) -> [f32; 4] {
-    iced_wgpu::graphics::color::pack(color).components()
-}
-
 pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
-    let t = t.clamp(0.0, 1.0);
-    Color::from_rgba(
-        lerp(a.r, b.r, t),
-        lerp(a.g, b.g, t),
-        lerp(a.b, b.b, t),
-        lerp(a.a, b.a, t),
-    )
+    lerp_rgba(color_to_rgba(a), color_to_rgba(b), t.clamp(0.0, 1.0)).into()
 }
 
 pub fn with_alpha(color: Color, alpha: f32) -> Color {

@@ -3,23 +3,23 @@
 
 use crate::persistence::settings::PaletteSettings;
 use crate::ui::theme::{self as ui_theme, Palette};
-use crate::ui::widgets::scroll_glow::{ScrollEvent, ScrollGlow};
-use crate::ui::widgets::{action_button, clipped_text, field, input, with_value};
+use crate::ui::widgets::scroll_glow::{Axis, ScrollEvent, ScrollGlow};
+use crate::ui::widgets::{DragEvent, action_button, clipped_text, field, input, with_value};
 use crate::util::color::{
     EPSILON, STOP_SPREAD_MAX, STOP_SPREAD_MIN, colors_equal, from_hsv, lerp_color, parse_hex_color,
     ramp_segment, to_hex, to_hsv, with_alpha,
 };
-use crate::util::lerp;
+use crate::util::{lerp, set_if_changed};
 use crate::visuals::render::common::scroll_delta_lines;
 use iced::advanced::graphics::color;
 use iced::advanced::graphics::mesh::{self, Mesh, Renderer as _, SolidVertex2D};
 use iced::advanced::widget::Tree;
-use iced::advanced::{Shell, Widget, layout, mouse, text};
+use iced::advanced::{Shell, Widget, mouse, text};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Button, Column, Row, Space, column, container, row, text_input};
 use iced::{
     Border, Color, Element, Event, Length, Point, Rectangle, Size, Transformation, Vector,
-    keyboard, touch, window,
+    keyboard, window,
 };
 
 const SWATCH_SIZE: (f32, f32) = (56.0, 28.0);
@@ -82,9 +82,6 @@ pub struct PaletteEditor {
     spreads: Vec<f32>,
     active: Option<Selection>,
     saved: Option<PaletteSettings>,
-    only_first_visible: bool,
-    // Labels shown in place of the palette's leading ones.
-    label_overrides: &'static [&'static str],
     scroll: ScrollGlow,
 }
 
@@ -97,28 +94,18 @@ impl PaletteEditor {
             palette,
             active: None,
             saved: None,
-            only_first_visible: false,
-            label_overrides: &[],
             scroll: ScrollGlow::default(),
         }
     }
 
-    pub fn set_only_first_visible(&mut self, only: bool) {
-        self.only_first_visible = only;
-        self.active.take_if(|active| only && active.index != 0);
+    pub fn set_labels(&mut self, labels: &'static [&'static str]) {
+        assert!(labels.len() <= self.colors.len());
+        self.palette.labels = labels;
+        self.active.take_if(|active| active.index >= labels.len());
     }
 
     fn active_index(&self) -> Option<usize> {
         self.active.as_ref().map(|active| active.index)
-    }
-
-    pub fn set_label_overrides(&mut self, overrides: &'static [&'static str]) {
-        self.label_overrides = overrides;
-    }
-
-    fn label_for(&self, index: usize) -> &'static str {
-        let overridden = self.label_overrides.get(index);
-        overridden.unwrap_or(&self.palette.labels[index])
     }
 
     pub fn load(&mut self, stored: &PaletteSettings) {
@@ -128,8 +115,13 @@ impl PaletteEditor {
         self.set_colors(stored.stops());
     }
 
-    pub fn is_default(&self) -> bool {
-        self.settings().is_none()
+    fn is_default(&self) -> bool {
+        PaletteSettings::differences(&self.palette, &self.colors, &self.positions, &self.spreads)
+            == [false; 3]
+    }
+
+    pub fn saved(&self) -> Option<&PaletteSettings> {
+        self.saved.as_ref()
     }
 
     /// The stored form, or `None` while everything is default.
@@ -154,52 +146,39 @@ impl PaletteEditor {
 
     pub fn update(&mut self, event: PaletteEvent) -> Option<PaletteChange> {
         // An event that ends a drag saves what the drag changed.
-        let ends_drag = match event {
-            PaletteEvent::Select(index) => {
-                self.active = index.map(|index| Selection {
-                    index,
-                    hex_draft: None,
-                    hsv: to_hsv(self.colors[index], [0.0; 3]),
-                });
-                false
+        use PaletteEvent::*;
+        match event {
+            Select(index) => {
+                self.active = index
+                    .filter(|&i| i < self.palette.labels.len())
+                    .map(|index| Selection {
+                        index,
+                        hex_draft: None,
+                        hsv: to_hsv(self.colors[index], [0.0; 3]),
+                    });
+                return None;
             }
-            PaletteEvent::EditHex(value) => {
-                if let Some(active) = &mut self.active {
-                    active.hex_draft = value;
-                }
-                false
+            EditHex(value) => {
+                self.active.as_mut()?.hex_draft = value;
+                return None;
             }
-            PaletteEvent::HorizontalScroll(event) => {
+            HorizontalScroll(event) => {
                 self.scroll.update(event);
-                false
+                return None;
             }
-            PaletteEvent::Commit | PaletteEvent::ApplyHex => {
-                let draft = self.draft_color();
-                if let Some(color) = draft {
+            Commit | ApplyHex => {
+                if let Some(color) = self.draft_color() {
                     self.set_color(color, None);
+                } else if event == ApplyHex {
+                    // Blurring the hex input by starting a drag must not end it.
+                    return None;
                 }
-                // Blurring the hex input by starting a drag must not end it.
-                draft.is_some() || matches!(event, PaletteEvent::Commit)
             }
-            PaletteEvent::Adjust(edit) => {
-                if let Some(active) = &self.active {
-                    // Controls can change before or without blurring the hex input.
-                    let (base, hsv) = match self.draft_color() {
-                        Some(draft) => (draft, to_hsv(draft, active.hsv)),
-                        None => (self.colors[active.index], active.hsv),
-                    };
-                    let [h, s, v] = hsv;
-                    let (color, hsv) = match edit {
-                        HsvEdit::SatVal(s, v) => (from_hsv([h, s, v], base.a), [h, s, v]),
-                        HsvEdit::Hue(h) => (from_hsv([h, s, v], base.a), [h, s, v]),
-                        // Opacity edits skip the lossy HSV round trip.
-                        HsvEdit::Alpha(a) => (with_alpha(base, a), hsv),
-                    };
-                    self.set_color(color, Some(hsv));
-                }
+            Adjust(edit) => {
+                self.adjust(edit);
                 return Some(PaletteChange::Preview);
             }
-            PaletteEvent::AdjustPosition { index, position } => {
+            AdjustPosition { index, position } => {
                 let lo = (self.positions[index - 1] + MIN_STOP_GAP).max(MIN_STOP_GAP);
                 let hi = (self.positions[index + 1] - MIN_STOP_GAP).min(1.0 - MIN_STOP_GAP);
                 if lo <= hi {
@@ -207,35 +186,43 @@ impl PaletteEditor {
                 }
                 return Some(PaletteChange::Preview);
             }
-            PaletteEvent::ResetColor => {
+            ResetColor => {
                 if let Some(index) = self.active_index() {
                     self.set_color(self.palette.defaults[index], None);
                 }
-                true
             }
-            PaletteEvent::AdjustSpread { index, spread } => {
-                self.spreads[index] = spread;
-                true
-            }
-            PaletteEvent::Reset => {
+            AdjustSpread { index, spread } => self.spreads[index] = spread,
+            Reset => {
                 self.active = None;
                 self.colors.copy_from_slice(self.palette.defaults);
                 self.positions
                     .copy_from_slice(self.palette.default_positions);
                 self.spreads.fill(1.0);
-                true
             }
-        };
-        ends_drag.then(|| self.save_changes()).flatten()
+        }
+        self.save_changes()
     }
 
     /// Saves changes since the last save, e.g. from a drag whose release was lost.
     pub fn save_changes(&mut self) -> Option<PaletteChange> {
         let settings = self.settings();
-        (settings != self.saved).then(|| {
-            self.saved = settings;
-            PaletteChange::Save
-        })
+        set_if_changed(&mut self.saved, settings).then_some(PaletteChange::Save)
+    }
+
+    fn adjust(&mut self, edit: HsvEdit) {
+        let Some(active) = &self.active else { return };
+        // Controls can change before or without blurring the hex input.
+        let (base, mut hsv) = match self.draft_color() {
+            Some(draft) => (draft, to_hsv(draft, active.hsv)),
+            None => (self.colors[active.index], active.hsv),
+        };
+        match edit {
+            HsvEdit::SatVal(s, v) => hsv = [hsv[0], s, v],
+            HsvEdit::Hue(h) => hsv[0] = h,
+            // Opacity edits skip the lossy HSV round trip.
+            HsvEdit::Alpha(a) => return self.set_color(with_alpha(base, a), Some(hsv)),
+        }
+        self.set_color(from_hsv(hsv, base.a), Some(hsv));
     }
 
     fn draft_color(&self) -> Option<Color> {
@@ -266,11 +253,7 @@ impl PaletteEditor {
     }
 
     fn visible_colors(&self) -> &[Color] {
-        if self.only_first_visible {
-            &self.colors[..1]
-        } else {
-            &self.colors
-        }
+        &self.colors[..self.palette.labels.len()]
     }
 
     pub fn preview<'a, M: 'a>(&self) -> Element<'a, M> {
@@ -292,7 +275,10 @@ impl PaletteEditor {
         Column::new()
             .spacing(ui_theme::SECTION_GAP)
             .extend((!self.positions.is_empty()).then(|| Element::new(self)))
-            .push(self.scroll.horizontal(row, PaletteEvent::HorizontalScroll))
+            .push(
+                self.scroll
+                    .view(Axis::Horizontal, row, PaletteEvent::HorizontalScroll),
+            )
             .extend(self.color_controls())
             .push(action_button(
                 "Reset to defaults",
@@ -305,7 +291,7 @@ impl PaletteEditor {
         let active = self.active_index() == Some(i);
         Button::new(
             column![
-                clipped_text(self.label_for(i), ui_theme::SMALL_TEXT_SIZE),
+                clipped_text(self.palette.labels[i], ui_theme::SMALL_TEXT_SIZE),
                 Element::new(Swatch { color: c, active }),
                 clipped_text(to_hex(c), ui_theme::SMALL_TEXT_SIZE),
             ]
@@ -343,7 +329,8 @@ impl PaletteEditor {
         let content = column![
             container(Space::new().width(Length::Fill).height(1)).style(ui_theme::divider),
             row![
-                clipped_text(self.label_for(index), ui_theme::BODY_TEXT_SIZE).width(Length::Fill),
+                clipped_text(self.palette.labels[index], ui_theme::BODY_TEXT_SIZE)
+                    .width(Length::Fill),
                 action_button("Reset", reset.then_some(PaletteEvent::ResetColor)),
                 action_button("Done", Some(PaletteEvent::Select(None))),
             ]
@@ -395,7 +382,7 @@ struct Swatch {
 }
 
 impl Widget<PaletteEvent, iced::Theme, iced::Renderer> for Swatch {
-    crate::macros::widget_method!(layout
+    crate::macros::widget_method!(layout self =>
         Size::new(Length::Fixed(SWATCH_SIZE.0), Length::Fixed(SWATCH_SIZE.1))
     );
 
@@ -448,18 +435,7 @@ impl HsvArea {
 impl Widget<PaletteEvent, iced::Theme, iced::Renderer> for HsvArea {
     crate::macros::widget_method!(state Option<()>);
 
-    fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fixed(self.height()))
-    }
-
-    fn layout(
-        &mut self,
-        _: &mut Tree,
-        _: &iced::Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        layout::Node::new(limits.resolve(Length::Fill, self.height(), Size::ZERO))
-    }
+    crate::macros::widget_method!(layout self => Size::new(Length::Fill, Length::Fixed(self.height())));
 
     crate::macros::widget_method!(update PaletteEvent; this; tree, event, layout, cursor, _, _, shell, _ => {
         let bounds = layout.bounds();
@@ -512,7 +488,10 @@ type Patch = ([f32; 4], [Color; 4]);
 /// Iced only snaps the clip origin, so edges round relative to it here to keep
 /// outlines one pixel wide.
 fn draw(renderer: &mut iced::Renderer, clip: Rectangle, patches: impl IntoIterator<Item = Patch>) {
-    let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+    let patches = patches.into_iter();
+    let count = patches.size_hint().0;
+    let mut vertices = Vec::with_capacity(4 * count);
+    let mut indices = Vec::with_capacity(6 * count);
     let snap = |value: f32, origin: f32| (value - origin).round() + origin;
     for ([left, top, right, bottom], colors) in patches {
         let [left, right] = [left, right].map(|x| snap(x, clip.x));
@@ -600,17 +579,10 @@ fn drag<T: Copy>(
     grab: impl FnOnce(Point) -> Option<T>,
     pick: impl Fn(T, Point) -> Option<PaletteEvent>,
 ) {
-    match event {
-        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-        | Event::Touch(touch::Event::FingerPressed { .. }) => {
-            *dragging = cursor.position_over(bounds).and_then(grab);
-        }
-        Event::Mouse(mouse::Event::CursorMoved { .. })
-        | Event::Touch(touch::Event::FingerMoved { .. }) => {}
-        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-        | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. })
-            if dragging.take().is_some() =>
-        {
+    match DragEvent::from_event(event) {
+        Some(DragEvent::Press) => *dragging = cursor.position_over(bounds).and_then(grab),
+        Some(DragEvent::Move(_)) => {}
+        Some(DragEvent::Release) if dragging.take().is_some() => {
             shell.publish(PaletteEvent::Commit);
             return shell.capture_event();
         }
@@ -649,7 +621,7 @@ fn nearest_handle(
 impl Widget<PaletteEvent, iced::Theme, iced::Renderer> for &PaletteEditor {
     crate::macros::widget_method!(state Option<(usize, f32)>);
 
-    crate::macros::widget_method!(layout Size::new(Length::Fill, Length::Fixed(TOTAL_HEIGHT)));
+    crate::macros::widget_method!(layout self => Size::new(Length::Fill, Length::Fixed(TOTAL_HEIGHT)));
 
     crate::macros::widget_method!(update PaletteEvent; this; tree, event, layout, cursor, _, _, shell, _ => {
         let editor = *this;
@@ -703,7 +675,7 @@ impl Widget<PaletteEvent, iced::Theme, iced::Renderer> for &PaletteEditor {
         };
         // Meshes interpolate premultiplied colors, unlike the visuals, so spans
         // are only drawn linearly when neither spread nor alpha varies.
-        let samples: Vec<_> = positions.array_windows().enumerate().flat_map(|(i, &[start, end])| {
+        let samples = positions.array_windows().enumerate().flat_map(|(i, &[start, end])| {
             let varies = (spreads[i] - spreads[i + 1]).abs() >= EPSILON
                 || (colors[i].a - colors[i + 1].a).abs() >= EPSILON;
             let count = if varies {
@@ -712,10 +684,12 @@ impl Widget<PaletteEvent, iced::Theme, iced::Renderer> for &PaletteEditor {
                 1
             };
             (0..count).map(move |k| sample(lerp(start, end, k as f32 / count as f32)))
-        }).chain([sample(1.0)]).collect();
-        let ramp = samples
-            .array_windows()
-            .map(|&[(start, from), (end, to)]| horizontal(span(bar, start, end), from, to));
+        }).chain([sample(1.0)]);
+        let mut previous = None;
+        let ramp = samples.filter_map(|(end, to)| {
+            let (start, from) = previous.replace((end, to))?;
+            Some(horizontal(span(bar, start, end), from, to))
+        });
         let handle_y = bar.y + bar.height + (MARKER_HEIGHT + 1.0) * 0.5;
         let handles = positions.iter().zip(colors).enumerate().flat_map(|(i, (&pos, &c))| {
             let x = bar.x + pos * bar.width;

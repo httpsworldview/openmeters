@@ -6,13 +6,6 @@ use iced::Color;
 
 pub const BG_BASE: Color = Color::BLACK;
 
-const HEAT_RAMP: [Color; 5] = [
-    Color::TRANSPARENT,
-    Color::from_rgb8(0x38, 0x00, 0xAD),
-    Color::from_rgb8(0xFF, 0x00, 0x00),
-    Color::from_rgb8(0xFF, 0xFF, 0x21),
-    Color::from_rgb8(0xFF, 0xFF, 0xFF),
-];
 const HEAT_POSITIONS: [f32; 5] = [0.0, 0.402_523_83, 0.679_189_3, 0.869_322_26, 1.0];
 
 #[derive(Clone, Copy)]
@@ -38,6 +31,16 @@ impl Palette {
 
 // `as SLOT` names a color's index as `slot::SLOT`.
 macro_rules! palette {
+    (heat $name:ident { $($extra:tt)* }) => {
+        palette!($name {
+            Color::TRANSPARENT => "Quietest",
+            Color::from_rgb8(0x38, 0x00, 0xAD) => "->",
+            Color::from_rgb8(0xFF, 0x00, 0x00) => "->",
+            Color::from_rgb8(0xFF, 0xFF, 0x21) => "->",
+            Color::WHITE => "Loud",
+            $($extra)*
+        } => super::HEAT_POSITIONS);
+    };
     (@positions) => { &[] };
     (@positions $positions:expr) => { &DEFAULT_POSITIONS };
     (@slots $index:expr;) => {};
@@ -69,22 +72,8 @@ macro_rules! palette {
     };
 }
 
-palette!(spectrogram {
-    super::HEAT_RAMP[0] => "Quietest",
-    super::HEAT_RAMP[1] => "->",
-    super::HEAT_RAMP[2] => "->",
-    super::HEAT_RAMP[3] => "->",
-    super::HEAT_RAMP[4] => "Loud",
-} => super::HEAT_POSITIONS);
-
-palette!(spectrum {
-    super::HEAT_RAMP[0] => "Quietest",
-    super::HEAT_RAMP[1] => "->",
-    super::HEAT_RAMP[2] => "->",
-    super::HEAT_RAMP[3] => "->",
-    super::HEAT_RAMP[4] => "Loud",
-    Color::WHITE => "Peak" as PEAK,
-} => super::HEAT_POSITIONS);
+palette!(heat spectrogram {});
+palette!(heat spectrum { Color::WHITE => "Peak" as PEAK });
 
 palette!(waveform {
     Color::from_rgb8(0xFF, 0x00, 0x00) => "Low",
@@ -93,12 +82,12 @@ palette!(waveform {
 });
 
 palette!(oscilloscope {
-    Color::from_rgb8(0xFF, 0xFF, 0xFF) => "Channel 1",
-    Color::from_rgb8(0xFF, 0xFF, 0xFF) => "Channel 2",
+    Color::WHITE => "Channel 1",
+    Color::WHITE => "Channel 2",
 });
 
 palette!(stereometer {
-    Color::from_rgb8(0xFF, 0xFF, 0xFF) => "Trace" as TRACE,
+    Color::WHITE => "Trace" as TRACE,
     Color::from_rgb8(0x1A, 0x1A, 0x1A) => "Corr BG" as CORR_BACKGROUND,
     Color::from_rgb8(0x80, 0x80, 0x80) => "Corr Center" as CORR_CENTER,
     Color::from_rgb8(0x73, 0xA6, 0x80) => "Corr +" as CORR_POSITIVE,

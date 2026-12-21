@@ -10,7 +10,7 @@ mod waveform;
 
 use crate::domain::visuals::VisualKind;
 use crate::dsp::SampleRate;
-use crate::persistence::settings::{PaletteSettings, SettingsHandle, VisualConfig};
+use crate::persistence::settings::{SettingsHandle, VisualConfig};
 use crate::ui::theme::Palette;
 use crate::ui::widgets::palette_editor::{PaletteChange, PaletteEditor, PaletteEvent};
 use crate::ui::widgets::{SliderRange, toggle};
@@ -91,7 +91,7 @@ struct ViewContext {
 enum Change {
     Config(bool),
     Link(Option<ScrollSpeed>),
-    Palette(Option<PaletteChange>),
+    Palette(PaletteEvent),
 }
 
 impl From<bool> for Change {
@@ -103,23 +103,43 @@ impl From<bool> for Change {
 impl Change {
     fn apply(
         self,
-        settings: &SettingsHandle,
         config: VisualConfig,
         editor: &mut PaletteEditor,
-    ) -> Option<PaletteChange> {
-        match self {
-            Self::Palette(change) => return change,
-            Self::Config(false) => return None,
-            Self::Config(true) => settings.edit(|s| s.visuals.set_config(config)),
+        manager: &VisualManagerHandle,
+        settings: &SettingsHandle,
+    ) {
+        let change = match self {
+            Self::Palette(event) => editor.update(event),
+            Self::Config(false) => return,
+            Self::Config(true) => {
+                settings.edit(|s| s.visuals.set_config(config));
+                // Saving settings also saves a drag whose release was lost.
+                editor.save_changes()
+            }
             Self::Link(speed) => {
                 if settings.borrow().data.visuals.speeds_linked() == speed.is_some() {
-                    return None;
+                    return;
                 }
                 settings.edit(|s| s.visuals.link_speeds(speed));
+                editor.save_changes()
+            }
+        };
+        let kind = config.kind();
+        let show = |palette| manager.borrow_mut().apply_palette(kind, palette);
+        match change {
+            None => {}
+            Some(PaletteChange::Preview) => show(editor.settings().as_ref()),
+            Some(PaletteChange::Save) => {
+                let saved = editor.saved();
+                show(saved);
+                settings.edit_theme(|theme| {
+                    match saved {
+                        Some(palette) => theme.palettes.insert(kind, palette.clone()),
+                        None => theme.palettes.remove(&kind),
+                    };
+                });
             }
         }
-        // Saving settings also saves a drag whose release was lost.
-        editor.save_changes()
     }
 }
 
@@ -169,12 +189,9 @@ macro_rules! settings_modules {
                 manager: &VisualManagerHandle,
                 settings: &SettingsHandle,
             ) {
-                let message = match self {
-                    $(Self::$variant(_) => {
-                        SettingsMessage::$variant($module::Message::Palette(PaletteEvent::Commit))
-                    })+
-                };
-                self.handle(message, manager, settings);
+                let config = self.config();
+                let editor = match self { $(Self::$variant(pane) => &mut pane.palette,)+ };
+                Change::Palette(PaletteEvent::Commit).apply(config, editor, manager, settings);
             }
 
             pub(in crate::ui) fn handle(
@@ -189,9 +206,7 @@ macro_rules! settings_modules {
                     })+
                     _ => return,
                 };
-                if let Some(change) = change.apply(settings, config, palette) {
-                    show_palette(config.kind(), palette.settings().as_ref(), change, manager, settings);
-                }
+                change.apply(config, palette, manager, settings);
             }
         }
     };
@@ -204,24 +219,6 @@ settings_modules! {
     spectrum => Spectrum,
     stereometer => Stereometer,
     waveform => Waveform,
-}
-
-fn show_palette(
-    kind: VisualKind,
-    palette: Option<&PaletteSettings>,
-    change: PaletteChange,
-    manager: &VisualManagerHandle,
-    settings: &SettingsHandle,
-) {
-    manager.borrow_mut().apply_palette(kind, palette);
-    if change == PaletteChange::Save {
-        settings.edit_theme(|theme| {
-            match palette {
-                Some(palette) => theme.palettes.insert(kind, palette.clone()),
-                None => theme.palettes.remove(&kind),
-            };
-        });
-    }
 }
 
 macro_rules! settings_pane {
@@ -278,7 +275,7 @@ macro_rules! settings_messages {
                 let $settings = &mut $pane.settings;
                 match message {
                     $(Message::$variant($value) => super::Change::from($handler),)+
-                    Message::Palette($value) => super::Change::Palette($pane.palette.update($value)),
+                    Message::Palette(event) => super::Change::Palette(event),
                     Message::Toggle(title) => {
                         $pane.disclosure.toggle(title);
                         super::Change::Config(false)

@@ -3,6 +3,7 @@
 
 use crate::util::color::with_alpha;
 use iced::Length::{Fill, Fixed, Shrink};
+pub(in crate::ui) use iced::advanced::layout::flex::Axis;
 use iced::gradient;
 use iced::widget::{
     Column, Row, Space, container, scrollable, scrollable::Scrollbar, sensor, stack,
@@ -45,28 +46,13 @@ impl ScrollGlow {
         [relative > 0.01, relative < 0.99]
     }
 
-    pub fn vertical<'a, M: 'a>(
+    pub fn view<'a, M: 'a>(
         &self,
+        axis: Axis,
         content: impl Into<Element<'a, M>>,
         on_scroll: impl Fn(ScrollEvent) -> M + Copy + 'a,
     ) -> Element<'a, M> {
-        self.view(true, content, on_scroll)
-    }
-
-    pub fn horizontal<'a, M: 'a>(
-        &self,
-        content: impl Into<Element<'a, M>>,
-        on_scroll: impl Fn(ScrollEvent) -> M + Copy + 'a,
-    ) -> Element<'a, M> {
-        self.view(false, content, on_scroll)
-    }
-
-    fn view<'a, M: 'a>(
-        &self,
-        vertical: bool,
-        content: impl Into<Element<'a, M>>,
-        on_scroll: impl Fn(ScrollEvent) -> M + Copy + 'a,
-    ) -> Element<'a, M> {
+        let vertical = matches!(axis, Axis::Vertical);
         let extent = move |size: Size| if vertical { size.height } else { size.width };
         let (direction, height, angles) = if vertical {
             let direction = scrollable::Direction::Vertical(Scrollbar::hidden());

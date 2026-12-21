@@ -6,11 +6,14 @@ use crate::ui::config::ConfigMessage;
 use crate::ui::outputs::BarOutputEvent;
 use crate::ui::settings::SettingsMessage;
 use crate::ui::visuals::{VisualsMessage, visual_area};
-use crate::ui::widgets::{fill, page, scroll_glow::ScrollEvent};
+use crate::ui::widgets::{
+    DragEvent, fill, page,
+    scroll_glow::{Axis, ScrollEvent},
+};
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key};
 use iced::widget::text;
-use iced::{Element, Size, Task, mouse, touch, window};
+use iced::{Element, Size, Task, window};
 use iced_exwlshell::actions::IcedXdgWindowSettings;
 use iced_exwlshell::reexport::NewLayerShellSettings;
 use iced_exwlshell::shell::ShellEvent;
@@ -77,16 +80,10 @@ pub(super) fn shell_event(event: ShellEvent) -> Option<Message> {
 }
 
 pub(super) fn bar_drag_events(evt: Event, _: event::Status, _: window::Id) -> Option<Message> {
-    match evt {
-        Event::Mouse(mouse::Event::CursorMoved { position })
-        | Event::Touch(touch::Event::FingerMoved { position, .. }) => {
-            Some(Message::BarResizeMove(position))
-        }
-        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-        | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => {
-            Some(Message::BarResizeEnd)
-        }
-        _ => None,
+    match DragEvent::from_event(&evt)? {
+        DragEvent::Press => None,
+        DragEvent::Move(position) => Some(Message::BarResizeMove(position)),
+        DragEvent::Release => Some(Message::BarResizeEnd),
     }
 }
 
@@ -239,7 +236,7 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
                 .map(move |message| Message::Settings(window_id, message));
             page(
                 app.settings_scroll
-                    .vertical(content, Message::SettingsScrolled),
+                    .view(Axis::Vertical, content, Message::SettingsScrolled),
             )
             .into()
         }
