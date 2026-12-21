@@ -2,7 +2,6 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::{Message, UiApp};
-use crate::domain::visuals::VisualKind;
 use crate::persistence::settings::Snapshot;
 use crate::ui::settings::ActiveSettings;
 use iced::{Task, window};
@@ -32,20 +31,25 @@ impl UiApp {
         if old.theme.background != new.theme.background {
             self.config_page.show_background();
         }
-        let mut manager = self.visual_manager.borrow_mut();
-        manager.apply_visual_settings(&now.visuals, Some(&was.visuals));
-        manager.apply_palettes(&new.theme, Some(&old.theme));
-        drop(manager);
-        let toggled =
-            |&kind: &VisualKind| was.visuals.is_enabled(kind) != now.visuals.is_enabled(kind);
-        if VisualKind::ALL.iter().any(toggled) {
-            self.frames.borrow_mut().set_active(self.visuals_active());
+        let visuals_changed = was.visuals != now.visuals;
+        if visuals_changed {
+            let mut manager = self.visual_manager.borrow_mut();
+            if manager.apply_visual_settings(&now.visuals, Some(&was.visuals)) {
+                self.frames.borrow_mut().set_active(manager.has_enabled());
+            }
         }
-        Task::batch([
-            self.sync_main_window(was, now),
-            self.sync_visual_windows(was, now),
-            self.sync_settings_panel(old, new),
-        ])
+        if old.theme.palettes != new.theme.palettes {
+            self.visual_manager
+                .borrow_mut()
+                .apply_palettes(&new.theme, Some(&old.theme));
+        }
+        let main = self.sync_main_window(was, now);
+        let windows = if visuals_changed || was.decorations != now.decorations {
+            self.sync_visual_windows(was, now)
+        } else {
+            Task::none()
+        };
+        Task::batch([main, windows, self.sync_settings_panel(old, new)])
     }
 
     fn sync_settings_panel(&mut self, old: &Snapshot, new: &Snapshot) -> Task<Message> {

@@ -218,16 +218,15 @@ impl Configurable for WaveformProcessor {
     }
 
     fn update_config(&mut self, config: WaveformConfig) {
-        let rebuild = self.config.sample_rate != config.sample_rate;
-        let reset_analysis = self.config.bands != config.bands;
-        let resize = color_window(self.config) != color_window(config);
-        self.config = config;
-        if rebuild {
+        let old = std::mem::replace(&mut self.config, config);
+        if old.sample_rate != config.sample_rate {
             self.reset_audio();
-        } else if reset_analysis {
+        } else if old.bands != config.bands {
             self.band_analysis = None;
-        } else if resize && let Some(tracker) = &mut self.band_analysis {
-            tracker.resize(self.config);
+        } else if let Some(tracker) = &mut self.band_analysis
+            && color_window(old) != color_window(config)
+        {
+            tracker.resize(config);
         }
     }
 }

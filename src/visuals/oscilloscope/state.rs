@@ -69,14 +69,19 @@ impl OscilloscopeState {
         self.snapshot = snapshot;
     }
 
+    fn channel_count(&self) -> usize {
+        [self.settings.channel_1, self.settings.channel_2]
+            .into_iter()
+            .filter(|&channel| channel != Channel::None)
+            .count()
+    }
+
     pub(in crate::visuals) fn ignores_audio(&self) -> bool {
-        [self.settings.channel_1, self.settings.channel_2] == [Channel::None; 2]
+        self.channel_count() == 0
     }
 
     pub(in crate::visuals) fn is_quiescent(&self) -> bool {
-        let channels = usize::from(self.settings.channel_1 != Channel::None)
-            + usize::from(self.settings.channel_2 != Channel::None);
-        self.snapshot.channels == channels
+        self.snapshot.channels == self.channel_count()
             && self.snapshot.samples.iter().all(|&sample| sample == 0.0)
     }
 

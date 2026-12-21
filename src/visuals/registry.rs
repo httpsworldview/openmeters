@@ -14,10 +14,6 @@ use std::{cell::RefCell, rc::Rc};
 type Shared<T> = Rc<RefCell<T>>;
 
 macro_rules! visuals {
-    (@apply $state:ident, $settings:ident) => {
-        $state.borrow_mut().update_view_settings($settings);
-    };
-    (@apply $state:ident, $settings:ident, $body:block) => { $body };
     ($($variant:ident($default_width_basis:expr, $min_w:expr) =>
        $module:ident :: $processor:ident, $state:ident;
        $(discard($discard:ident);)?
@@ -25,8 +21,7 @@ macro_rules! visuals {
        $(buffered_signal($buffered_signal:ident);)?
        $(presentation($offset:ident);)?
        $(pre_ingest($pip:ident, $pis:ident) $pre_ingest_body:block;)?
-       $(config($cfg:ident) $($configure:block)?;)?
-       apply($ap:ident, $as:ident, $aset:ident) $($apply_body:block)?;
+       config($($apply:ident $(, $derived:ident)*)?) $(=> $snapshot:ident)?;
     )*) => {
         #[derive(Clone)]
         pub(crate) enum VisualContent {
@@ -110,17 +105,16 @@ macro_rules! visuals {
             }
 
             fn apply(&mut self, config: &VisualConfig) {
-                let VisualConfig::$variant($aset) = config else {
+                let VisualConfig::$variant(settings) = config else {
                     unreachable!("config routed to the wrong visual");
                 };
-                let ($ap, $as) = (&mut self.processor, &self.state);
-                $({
-                    let mut $cfg = $ap.config();
-                    $aset.apply_to(&mut $cfg);
-                    $($configure)?
-                    $ap.update_config($cfg);
-                })?
-                visuals!(@apply $as, $aset $(, $apply_body)?);
+                $(
+                    let mut cfg = self.processor.config();
+                    settings.$apply(&mut cfg);
+                    $(cfg.$derived = settings.$derived();)*
+                    self.processor.update_config(cfg);
+                )?
+                self.state.borrow_mut().update_view_settings(settings $(, self.processor.$snapshot())?);
                 self.pending_audio = true;
             }
 
@@ -137,11 +131,9 @@ visuals! {
         buffered_signal(has_buffered_signal);
         presentation(offset_frames);
         pre_ingest(p, s) {
-            let width = s.borrow().view_width;
-            p.set_config_field(|cfg| &mut cfg.history_length, width);
+            p.set_config_field(|cfg| &mut cfg.history_length, s.borrow().view_width);
         };
-        config(cfg);
-        apply(p, s, set);
+        config(apply_to);
 
     Spectrum(400.0, 100.0) =>
         spectrum::SpectrumProcessor, SpectrumState;
@@ -150,31 +142,21 @@ visuals! {
         pre_ingest(p, s) {
             p.set_config_field(|cfg| &mut cfg.hold, s.borrow().inspected);
         };
-        config(cfg);
-        apply(p, s, set) {
-            s.borrow_mut().update_view_settings(set, p.snapshot());
-        };
+        config(apply_to) => snapshot;
 
     Waveform(220.0, 220.0) =>
         waveform::WaveformProcessor, WaveformState;
         presentation(offset_frames);
-        config(cfg) {
-            cfg.bands = set.bands();
-        };
-        apply(p, s, set);
+        config(apply_to, bands);
 
     Oscilloscope(150.0, 100.0) =>
         oscilloscope::OscilloscopeProcessor, OscilloscopeState;
         ignores_audio(ignores_audio);
-        config(cfg);
-        apply(p, s, set);
+        config(apply_to);
 
     Stereometer(150.0, 100.0) =>
         stereometer::StereometerProcessor, StereometerState;
-        config(cfg) {
-            cfg.bands = set.bands();
-        };
-        apply(p, s, set);
+        config(apply_to, bands);
 
     Loudness(140.0, 140.0) =>
         loudness::LoudnessProcessor, LoudnessState;
@@ -184,7 +166,7 @@ visuals! {
                 p.reset_measurement();
             }
         };
-        apply(_p, s, set);
+        config();
 }
 
 struct Visual<P, S> {
@@ -210,10 +192,12 @@ struct Entry {
 }
 impl Entry {
     // Disabled visuals hold no audio, nor the GPU history tied to it.
-    fn set_enabled(&mut self, enabled: bool) {
-        if set_if_changed(&mut self.slot.enabled, enabled) {
+    fn set_enabled(&mut self, enabled: bool) -> bool {
+        let changed = set_if_changed(&mut self.slot.enabled, enabled);
+        if changed {
             self.module.discard_audio();
         }
+        changed
     }
 }
 
@@ -238,36 +222,34 @@ crate::macros::default_struct! {
     }
 }
 impl VisualManager {
-    fn position(&self, kind: VisualKind) -> usize {
+    fn entry_mut(&mut self, kind: VisualKind) -> &mut Entry {
         self.entries
-            .iter()
-            .position(|entry| entry.slot.kind() == kind)
+            .iter_mut()
+            .find(|entry| entry.slot.kind() == kind)
             .expect("visual kind missing from registry")
     }
-    pub fn slots(&self) -> impl Iterator<Item = &VisualSlot> {
+    pub fn slots(&self) -> impl Iterator<Item = &VisualSlot> + Clone {
         self.entries.iter().map(|entry| &entry.slot)
     }
     pub fn order(&self) -> Vec<VisualKind> {
-        self.entries.iter().map(|entry| entry.slot.kind()).collect()
+        self.slots().map(VisualSlot::kind).collect()
     }
     // Outside tests, settings drive visuals through `apply_visual_settings`.
     #[cfg(test)]
     pub fn apply_config(&mut self, config: VisualConfig) {
-        let index = self.position(config.kind());
-        self.entries[index].module.apply(&config);
+        self.entry_mut(config.kind()).module.apply(&config);
     }
     #[cfg(test)]
     pub fn set_enabled(&mut self, kind: VisualKind, enabled: bool) -> VisualContent {
-        let index = self.position(kind);
-        self.entries[index].set_enabled(enabled);
-        self.entries[index].slot.content.clone()
+        let entry = self.entry_mut(kind);
+        entry.set_enabled(enabled);
+        entry.slot.content.clone()
     }
     pub fn apply_palette(&mut self, kind: VisualKind, palette: Option<&PaletteSettings>) {
-        let index = self.position(kind);
-        self.entries[index].module.apply_palette(palette);
+        self.entry_mut(kind).module.apply_palette(palette);
     }
     pub fn has_enabled(&self) -> bool {
-        self.entries.iter().any(|entry| entry.slot.enabled)
+        self.slots().any(|slot| slot.enabled)
     }
     pub fn is_quiescent(&self) -> bool {
         self.entries
@@ -293,30 +275,35 @@ impl VisualManager {
         &mut self,
         settings: &VisualSettings,
         previous: Option<&VisualSettings>,
-    ) {
+    ) -> bool {
+        let mut toggled = false;
         for entry in &mut self.entries {
             let kind = entry.slot.kind();
             let config = settings.config(kind);
             if previous.is_none_or(|previous| previous.config(kind) != config) {
                 entry.module.apply(&config);
             }
-            entry.set_enabled(settings.is_enabled(kind));
+            toggled |= entry.set_enabled(settings.is_enabled(kind));
             entry.slot.width_basis = settings
                 .width_basis
                 .get(&kind)
                 .copied()
                 .unwrap_or_else(|| default_width_basis(kind));
         }
-        self.reorder(&settings.order);
+        if previous.is_none_or(|old| old.order != settings.order) {
+            self.reorder(&settings.order);
+        }
+        toggled
     }
     fn reorder(&mut self, order: &[VisualKind]) {
-        let rank = |kind| {
-            let position = |list: &[VisualKind]| list.iter().position(|&listed| listed == kind);
-            position(order).unwrap_or_else(|| {
-                order.len() + position(DEFAULT_ORDER).expect("visual kind missing from registry")
-            })
-        };
-        self.entries.sort_by_key(|entry| rank(entry.slot.kind()));
+        self.entries.sort_by_key(|entry| {
+            let kind = entry.slot.kind();
+            order
+                .iter()
+                .chain(DEFAULT_ORDER)
+                .position(|&item| item == kind)
+                .expect("visual kind missing from registry")
+        });
     }
     /// Palettes equal in `previous` are kept, so a drag previewed elsewhere stays shown.
     pub fn apply_palettes(&mut self, theme: &ThemeFile, previous: Option<&ThemeFile>) {
@@ -331,7 +318,7 @@ impl VisualManager {
     pub fn ingest_samples(&mut self, samples: &[f32], format: AudioFormat) {
         if self
             .format_generation
-            .is_some_and(|generation| generation != format.generation)
+            .is_some_and(|old| old != format.generation)
         {
             self.reset_audio();
         }
