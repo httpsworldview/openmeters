@@ -17,6 +17,20 @@ macro_rules! slider {
     };
 }
 
+fn timer<T: Send + 'static>(
+    name: &'static str,
+    run: impl FnOnce(async_channel::Sender<T>) + Send + 'static,
+) -> async_channel::Receiver<T> {
+    let (sender, receiver) = async_channel::bounded(1);
+    if let Err(err) = std::thread::Builder::new()
+        .name(format!("openmeters-ui-{name}"))
+        .spawn(move || run(sender))
+    {
+        tracing::error!("[ui] failed to start {name} timer: {err}");
+    }
+    receiver
+}
+
 pub mod app;
 pub mod config;
 mod outputs;

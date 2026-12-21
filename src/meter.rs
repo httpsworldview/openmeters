@@ -104,18 +104,24 @@ pub(crate) struct MeterEngine {
 }
 
 impl MeterEngine {
-    pub fn new(audio: AudioReader, visuals: VisualManagerHandle) -> Self {
+    pub fn new(mut audio: AudioReader, visuals: VisualManagerHandle) -> Self {
+        let active = visuals.borrow().has_enabled();
+        audio.set_active(active);
         Self {
             audio,
             visuals,
             batcher: DspBatcher::default(),
-            active: true,
+            active,
             paused: false,
         }
     }
 
-    fn running(&self) -> bool {
+    pub fn running(&self) -> bool {
         self.active && !self.paused
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused
     }
 
     pub fn advance(&mut self, now: Instant, allow_quiescence: bool) -> bool {

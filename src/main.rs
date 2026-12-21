@@ -13,7 +13,7 @@ mod visuals;
 
 use infra::pipewire::AudioBackend;
 use persistence::settings::SettingsHandle;
-use std::{cell::RefCell, process::ExitCode, rc::Rc};
+use std::process::ExitCode;
 use tracing::{error, info};
 use tracing_subscriber::{EnvFilter, fmt};
 use ui::UiConfig;
@@ -42,7 +42,7 @@ fn main() -> ExitCode {
     };
     let ui_config = UiConfig {
         capture,
-        audio: Rc::new(RefCell::new(Some(audio))),
+        audio,
         settings_handle: settings_handle.clone(),
     };
     let exit_code = match ui::run(ui_config) {

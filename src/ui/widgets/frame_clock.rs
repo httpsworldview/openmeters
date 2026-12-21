@@ -67,31 +67,24 @@ impl Hash for FrameHeartbeat {
 }
 
 pub(in crate::ui) fn frame_watchdog(heartbeat: &FrameHeartbeat) -> async_channel::Receiver<u64> {
-    let (sender, receiver) = async_channel::bounded(1);
     let heartbeat = heartbeat.clone();
-    if let Err(err) = std::thread::Builder::new()
-        .name("openmeters-ui-watchdog".into())
-        .spawn(move || {
-            let mut generation = heartbeat.generation();
-            loop {
-                std::thread::sleep(WATCHDOG_INTERVAL);
-                if sender.is_closed() {
-                    break;
-                }
-                let current = heartbeat.generation();
-                if current == generation && current & 1 == 0 {
-                    match sender.try_send(current) {
-                        Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
-                        Err(async_channel::TrySendError::Closed(_)) => break,
-                    }
-                }
-                generation = current;
+    crate::ui::timer("watchdog", move |sender| {
+        let mut generation = heartbeat.generation();
+        loop {
+            std::thread::sleep(WATCHDOG_INTERVAL);
+            if sender.is_closed() {
+                break;
             }
-        })
-    {
-        tracing::error!("[ui] failed to start frame watchdog: {err}");
-    }
-    receiver
+            let current = heartbeat.generation();
+            if current == generation
+                && current & 1 == 0
+                && let Err(async_channel::TrySendError::Closed(_)) = sender.try_send(current)
+            {
+                break;
+            }
+            generation = current;
+        }
+    })
 }
 
 pub(in crate::ui) struct FrameCoordinator {
@@ -154,7 +147,7 @@ impl FrameCoordinator {
 
     pub(in crate::ui) fn wake(&mut self) {
         if self.heartbeat.suspended() && self.meter.wake() {
-            self.restart(false);
+            self.restart();
         }
     }
 
@@ -177,17 +170,25 @@ impl FrameCoordinator {
 
     pub(in crate::ui) fn set_active(&mut self, active: bool) {
         self.meter.set_active(active);
-        self.restart(!active);
+        self.restart();
     }
 
-    pub(in crate::ui) fn set_paused(&mut self, paused: bool) {
-        self.meter.set_paused(paused);
-        self.restart(paused);
+    pub(in crate::ui) fn running(&self) -> bool {
+        self.meter.running()
+    }
+
+    pub(in crate::ui) fn paused(&self) -> bool {
+        self.meter.paused()
+    }
+
+    pub(in crate::ui) fn toggle_pause(&mut self) {
+        self.meter.set_paused(!self.paused());
+        self.restart();
     }
 
     /// Restarts the clock after a meter state change, which the next advance must not quiesce.
-    fn restart(&mut self, suspended: bool) {
-        self.heartbeat.set_suspended(suspended);
+    fn restart(&mut self) {
+        self.heartbeat.set_suspended(!self.running());
         self.can_quiesce = false;
         self.reset_clock();
     }

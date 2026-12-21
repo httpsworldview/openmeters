@@ -169,7 +169,7 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             app.held_shortcut.take_if(|(held, _)| *held == key);
         }
         Message::ToggleConfig => return app.toggle_config_window(),
-        Message::TogglePause => app.set_rendering_paused(!app.rendering_paused),
+        Message::TogglePause => app.frames.borrow_mut().toggle_pause(),
         Message::PopOutOrDock(window_id) => app.pop_out_or_dock(window_id),
         Message::BarResizeStart => app.begin_bar_resize(),
         Message::BarResizeMove(pos) => app.handle_bar_resize(pos),
@@ -267,7 +267,7 @@ mod tests {
     };
     use iced_runtime::Action::{Exit, Output, Window};
     use iced_runtime::{Action, task};
-    use std::{assert_matches, cell::RefCell, rc::Rc};
+    use std::assert_matches;
 
     fn app(settings: &str) -> (tempfile::TempDir, UiApp, Task<Message>) {
         let dir = tempfile::tempdir().unwrap();
@@ -275,7 +275,7 @@ mod tests {
         let (app, task) = UiApp::new(
             UiConfig {
                 capture: CaptureControl::for_test(),
-                audio: Rc::new(RefCell::new(Some(test_audio_reader()))),
+                audio: test_audio_reader(),
                 settings_handle: SettingsHandle::load_from(dir.path()),
             },
             true,

@@ -28,7 +28,7 @@ use iced::{
 };
 use iced_exwlshell::settings::{ExWlSettings, LayerShellSettings, StartMode};
 use message::{Message, app_event, shell_event, update, view};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -44,56 +44,50 @@ fn notifications(notifier: Notifier) -> Subscription<()> {
     Subscription::run_with(notifier, Notifier::receiver)
 }
 
-fn toast_timer(deadline: &Instant) -> async_channel::Receiver<()> {
-    let (sender, receiver) = async_channel::bounded(1);
-    let deadline = *deadline;
-    if let Err(err) = std::thread::Builder::new()
-        .name("openmeters-ui-toast".into())
-        .spawn(move || {
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            let _ = sender.try_send(());
-        })
-    {
-        tracing::error!("[ui] failed to start toast timer: {err}");
-    }
-    receiver
+fn toast_timer(&deadline: &Instant) -> async_channel::Receiver<()> {
+    super::timer("toast", move |sender| {
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        let _ = sender.try_send(());
+    })
 }
 
-#[derive(Clone)]
 pub(crate) struct UiConfig {
     pub(crate) capture: CaptureControl,
-    pub(crate) audio: Rc<RefCell<Option<AudioReader>>>,
+    pub(crate) audio: AudioReader,
     pub(crate) settings_handle: SettingsHandle,
 }
 
 pub(crate) fn run(config: UiConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if layershell_available() {
-        let (shell_broadcast, shell_events) = iced_exwlshell::shell::channel();
-        iced_exwlshell::daemon(
-            move || UiApp::new(config.clone(), true),
-            || APP_ID.to_string(),
-            update,
-            view,
+    let use_layershell = layershell_available();
+    let config = Cell::new(Some(config));
+    let boot = move || {
+        UiApp::new(
+            config.take().expect("audio reader already taken"),
+            use_layershell,
         )
-        .wl_settings(ExWlSettings {
-            layer_settings: LayerShellSettings {
-                start_mode: StartMode::Background,
+    };
+    if use_layershell {
+        let (shell_broadcast, shell_events) = iced_exwlshell::shell::channel();
+        iced_exwlshell::daemon(boot, || APP_ID.to_string(), update, view)
+            .wl_settings(ExWlSettings {
+                layer_settings: LayerShellSettings {
+                    start_mode: StartMode::Background,
+                    ..Default::default()
+                },
+                shell_broadcast,
                 ..Default::default()
-            },
-            shell_broadcast,
-            ..Default::default()
-        })
-        .subscription(move |app| {
-            Subscription::batch([
-                app.subscription(),
-                shell_events.listen().filter_map(shell_event),
-            ])
-        })
-        .title(|app, window_id| Some(app.title(window_id)))
-        .theme(|app: &UiApp, window_id| Some(app.theme(window_id)))
-        .run()?;
+            })
+            .subscription(move |app| {
+                Subscription::batch([
+                    app.subscription(),
+                    shell_events.listen().filter_map(shell_event),
+                ])
+            })
+            .title(|app, window_id| Some(app.title(window_id)))
+            .theme(|app: &UiApp, window_id| Some(app.theme(window_id)))
+            .run()?;
     } else {
-        iced_daemon(move || UiApp::new(config.clone(), false), update, view)
+        iced_daemon(boot, update, view)
             .settings(IcedSettings {
                 id: Some(APP_ID.into()),
                 ..Default::default()
@@ -116,7 +110,6 @@ struct UiApp {
     settings_handle: SettingsHandle,
     config_window: Option<window::Id>,
     bar_resize_state: Option<BarResizeState>,
-    rendering_paused: bool,
     toast_until: Option<Instant>,
     main_window: MainWindow,
     bar_outputs: BarOutputs,
@@ -143,13 +136,8 @@ impl UiApp {
         manager.apply_palettes(&settings.theme, None);
         let visuals_page = VisualsPage::new(settings_handle.clone());
         let visual_manager = Rc::new(RefCell::new(manager));
-        let reader = audio
-            .borrow_mut()
-            .take()
-            .expect("audio reader already taken");
-        let audio_wake = reader.wake_handle();
-        let mut meter_engine = MeterEngine::new(reader, Rc::clone(&visual_manager));
-        meter_engine.set_active(visual_manager.borrow().has_enabled());
+        let audio_wake = audio.wake_handle();
+        let meter_engine = MeterEngine::new(audio, Rc::clone(&visual_manager));
 
         let capture_changes = capture.changes();
         let config_page = ConfigPage::new(capture, settings_handle.clone());
@@ -166,7 +154,6 @@ impl UiApp {
             settings_handle: settings_handle.clone(),
             config_window: None,
             bar_resize_state: None,
-            rendering_paused: false,
             toast_until: None,
             main_window,
             bar_outputs: BarOutputs::default(),
@@ -190,8 +177,9 @@ impl UiApp {
         if self.bar_resize_state.is_some() {
             subs.push(event::listen_with(message::bar_drag_events));
         }
-        if self.rendering() {
-            let heartbeat = self.frames.borrow().heartbeat_handle();
+        let frames = self.frames.borrow();
+        if frames.running() {
+            let heartbeat = frames.heartbeat_handle();
             subs.extend([
                 notifications(self.audio_wake.clone()).map(|()| Message::AudioWake),
                 Subscription::run_with(heartbeat, frame_watchdog).map(Message::Watchdog),
@@ -207,14 +195,6 @@ impl UiApp {
         Subscription::batch(subs)
     }
 
-    fn visuals_active(&self) -> bool {
-        self.visual_manager.borrow().has_enabled()
-    }
-
-    fn rendering(&self) -> bool {
-        self.visuals_active() && !self.rendering_paused
-    }
-
     fn refresh(&mut self) {
         let now = Instant::now();
         if self.config_window.is_some() {
@@ -222,11 +202,6 @@ impl UiApp {
         }
         self.toast_until.take_if(|deadline| now >= *deadline);
         self.exit_warning_until.take_if(|deadline| now >= *deadline);
-    }
-
-    fn set_rendering_paused(&mut self, paused: bool) {
-        self.rendering_paused = paused;
-        self.frames.borrow_mut().set_paused(paused);
     }
 
     fn toggle_config_window(&mut self) -> Task<Message> {
@@ -284,7 +259,9 @@ impl UiApp {
     ) -> Element<'a, Message> {
         let is_main = Some(window) == self.main_window.id();
         let clock = self
-            .rendering()
+            .frames
+            .borrow()
+            .running()
             .then(|| frame_clock(&self.frames, window, is_main));
         // The optional layer comes last, so pausing or a toast keeps the content's widget state.
         stack![content, clock].into()
@@ -299,7 +276,10 @@ impl UiApp {
         let toast_msgs = [
             (config_open && is_active(self.toast_until))
                 .then_some("drag visuals to rearrange | ctrl+shift+h to close config"),
-            self.rendering_paused.then_some("paused (p to resume)"),
+            self.frames
+                .borrow()
+                .paused()
+                .then_some("paused (p to resume)"),
             is_active(self.exit_warning_until).then_some("q again to exit"),
         ];
 
