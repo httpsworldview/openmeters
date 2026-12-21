@@ -54,20 +54,21 @@ struct PeakLabel {
 }
 
 type PeakUpdate = (readout::Lines, [f32; 2]);
+
+#[derive(Default, PartialEq)]
+struct AxisKey {
+    bins: usize,
+    tilt_span: [f32; 2],
+    scale: FrequencyScale,
+    reverse: bool,
+}
+
 type GridTick = (f32, bool, Option<Paragraph>);
 #[derive(Clone, Copy)]
 struct GridLabelLayout {
     tick_index: usize,
     // In the unturned frame.
     bounds: Rectangle,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct GridLayoutKey {
-    bounds: [u32; 4],
-    range: [u32; 2],
-    scale: FrequencyScale,
-    reverse: bool,
-    turn: QuarterTurn,
 }
 type SharedPoints = Arc<Vec<[f32; 2]>>;
 static EMPTY_POINTS: LazyLock<SharedPoints> = LazyLock::new(|| Arc::new(Vec::new()));
@@ -86,13 +87,12 @@ crate::macros::default_struct! {
         tooltip: Readout,
         pub(in crate::visuals) inspected: bool,
         effective_range: Option<(f32, f32)>,
-        x_cache_key: (usize, u32, FrequencyScale, bool) = (0, 0, FrequencyScale::default(), false),
-        x_cache: Vec<f32> = Vec::new(),
-        bin_octaves: Vec<f32> = Vec::new(),
-        tilt_span: [f32; 2] = [0.0; 2],
+        axis: AxisKey,
+        x_octaves: Vec<(f32, f32)>,
+        interior: Range<usize>,
         grid_ticks: Vec<GridTick>,
         grid_labels: Vec<GridLabelLayout>,
-        grid_layout_key: Option<GridLayoutKey> = None,
+        grid_layout_key: Option<(Rectangle, QuarterTurn)>,
     }
 }
 
@@ -114,7 +114,7 @@ impl SpectrumState {
     }
 
     fn tilt_at(&self, frequency: f32) -> f32 {
-        self.settings.tilt_db.get() * tilt_octaves(self.tilt_span, frequency)
+        self.settings.tilt_db.get() * tilt_octaves(self.axis.tilt_span, frequency)
     }
 
     pub fn reset_audio(&mut self) {
@@ -154,8 +154,8 @@ impl SpectrumState {
             if Arc::strong_count(points) != 1 {
                 std::mem::swap(points, spare);
             }
-            if Arc::strong_count(points) != 1 || points.capacity() != self.x_cache.len() {
-                *points = Arc::new(Vec::with_capacity(self.x_cache.len()));
+            if Arc::strong_count(points) != 1 || points.capacity() != self.x_octaves.len() {
+                *points = Arc::new(Vec::with_capacity(self.x_octaves.len()));
             }
             let points = Arc::get_mut(points).expect("unshared spectrum geometry");
             points.clear();
@@ -165,8 +165,8 @@ impl SpectrumState {
                 (min_f, max_f),
                 snap,
                 trace_db(&snap.traces[trace], weighting),
-                &self.x_cache,
-                &self.bin_octaves,
+                &self.x_octaves,
+                self.interior.clone(),
             );
         }
         let peak = slots[0]
@@ -179,29 +179,26 @@ impl SpectrumState {
 
     fn ensure_x_cache(&mut self, min_f: f32, max_f: f32, bins: &[f32]) {
         let settings = &self.settings;
-        let key = (
-            bins.len(),
-            max_f.to_bits(),
-            settings.frequency_scale,
-            settings.reverse_frequency,
-        );
-        if self.x_cache_key == key {
+        let key = AxisKey {
+            bins: bins.len(),
+            tilt_span: tilt_span(bins),
+            scale: settings.frequency_scale,
+            reverse: settings.reverse_frequency,
+        };
+        if !set_if_changed(&mut self.axis, key) {
             return;
         }
 
         let range = (min_f, max_f);
-        let interior = bins[interior_bins(bins, range)].iter().copied();
-        self.x_cache.clear();
-        self.x_cache.extend(
-            std::iter::once(min_f)
-                .chain(interior)
-                .chain([max_f])
-                .map(view_x(settings, range)),
-        );
-        self.tilt_span = tilt_span(bins);
-        self.bin_octaves.clear();
-        self.bin_octaves
-            .extend(bins.iter().map(|&bin| tilt_octaves(self.tilt_span, bin)));
+        let x_of = view_x(settings, range);
+        self.interior = interior_bins(bins, range);
+        let frequencies = std::iter::once(min_f)
+            .chain(bins[self.interior.clone()].iter().copied())
+            .chain([max_f]);
+        self.x_octaves.clear();
+        self.x_octaves
+            .extend(frequencies.map(|f| (x_of(f), tilt_octaves(self.axis.tilt_span, f))));
+        self.grid_layout_key = None;
         self.grid_ticks.clear();
         let exponents = MIN_GRID_HZ.log10().floor() as i32..=max_f.log10().ceil() as i32;
         self.grid_ticks.extend(
@@ -215,21 +212,14 @@ impl SpectrumState {
                     let label = matches!(multiplier, 1 | 2 | 5).then(|| {
                         paragraph(&fmt_freq(frequency, ""), GRID_LABEL_SIZE, Size::INFINITE)
                     });
-                    (frequency, multiplier == 1, label)
+                    (x_of(frequency), multiplier == 1, label)
                 }),
         );
-        self.x_cache_key = key;
     }
 
-    fn layout_grid_labels(&mut self, bounds: Rectangle, range: (f32, f32)) {
-        let key = GridLayoutKey {
-            bounds: [bounds.x, bounds.y, bounds.width, bounds.height].map(f32::to_bits),
-            range: [range.0.to_bits(), range.1.to_bits()],
-            scale: self.settings.frequency_scale,
-            reverse: self.settings.reverse_frequency,
-            turn: self.turn(),
-        };
-        if !set_if_changed(&mut self.grid_layout_key, Some(key)) {
+    fn layout_grid_labels(&mut self, bounds: Rectangle) {
+        let turn = self.turn();
+        if !set_if_changed(&mut self.grid_layout_key, Some((bounds, turn))) {
             return;
         }
         self.grid_labels.clear();
@@ -238,19 +228,16 @@ impl SpectrumState {
         }
 
         // Labels are laid out in the unturned frame and turned when drawn.
-        let turn = self.turn();
-        let settings = &self.settings;
         let frame = turn.frame(bounds);
         let label_y = frame.y + GRID_LABEL_GAP;
         let min_label_x = frame.x + GRID_LABEL_GAP;
         let ticks = &self.grid_ticks;
         let labels = &mut self.grid_labels;
-        let x_of = view_x(settings, range);
         let mut layout_tick = |(tick_index, tick): (usize, &GridTick)| {
-            let (frequency, major, Some(text)) = tick else {
+            let (x, major, Some(text)) = tick else {
                 return;
             };
-            let x = frame.x + frame.width * x_of(*frequency);
+            let x = frame.x + frame.width * x;
             let text_bounds = text.min_bounds();
             let label_size = turn.frame_size(Size::new(
                 text_bounds.width + GRID_LABEL_PADDING_X * 2.0,
@@ -276,7 +263,7 @@ impl SpectrumState {
                 bounds: Rectangle::new(Point::new(label_x, label_y), label_size),
             });
         };
-        if settings.reverse_frequency {
+        if self.axis.reverse {
             ticks.iter().enumerate().rev().for_each(&mut layout_tick);
         } else {
             ticks.iter().enumerate().for_each(layout_tick);
@@ -452,18 +439,15 @@ crate::visuals::visualization_widget!(Spectrum<Message>, SpectrumState, {
         let inspection = tree.state.downcast_ref::<Inspect>().position(cursor, b);
         let mut state = this.state.borrow_mut();
         state.inspected = inspection.is_some();
-        let grid_range = state.effective_range.filter(|_| state.settings.show_grid);
-        if let Some(range) = grid_range {
-            state.layout_grid_labels(b, range);
+        let grid = state.settings.show_grid && state.effective_range.is_some();
+        if grid {
+            state.layout_grid_labels(b);
         }
 
         if let Some(params) = state.visual_params(b, th) {
             let peak_layout = state.place_peak(b).filter(|_| inspection.is_none());
-            if let Some(range) = grid_range {
-                r.with_layer(b, |r| {
-                    draw_grid_lines(r, th, b, range, &state);
-                    draw_grid_labels(r, th, b, &state);
-                });
+            if grid {
+                r.with_layer(b, |r| draw_grid(r, th, b, &state));
             }
             r.with_layer(b, |r| r.draw_primitive(b, params));
             if let Some((peak, layout)) = state.peak.as_ref().zip(peak_layout) {
@@ -566,14 +550,14 @@ fn build_single_points_into(
     range: (f32, f32),
     snap: &SpectrumSnapshot,
     db: &[f32],
-    x_cache: &[f32],
-    bin_octaves: &[f32],
+    x_octaves: &[(f32, f32)],
+    interior: Range<usize>,
 ) {
     let bins = &snap.frequency_bins;
     let floor = settings.floor_db.get();
     let tilt = settings.tilt_db.get();
     // Levels at the captured floor are unknown, so tilt leaves them at rest.
-    let mut push = |x, m: f32, octaves: f32| {
+    let mut push = |(x, octaves): (f32, f32), m: f32| {
         let y = if m <= snap.floor_db {
             0.0
         } else {
@@ -584,17 +568,12 @@ fn build_single_points_into(
         }
     };
 
-    let (interior, span) = (interior_bins(bins, range), tilt_span(bins));
-    let end = |frequency| (value_at(bins, db, frequency), tilt_octaves(span, frequency));
-    let (m, octaves) = end(range.0);
-    push(x_cache[0], m, octaves);
-    let inner = x_cache[1..x_cache.len() - 1].iter();
-    let levels = db[interior.clone()].iter().zip(&bin_octaves[interior]);
-    for (&x, (&m, &octaves)) in inner.zip(levels) {
-        push(x, m, octaves);
+    let last = x_octaves.len() - 1;
+    push(x_octaves[0], value_at(bins, db, range.0));
+    for (&coord, &m) in x_octaves[1..last].iter().zip(&db[interior]) {
+        push(coord, m);
     }
-    let (m, octaves) = end(range.1);
-    push(x_cache[x_cache.len() - 1], m, octaves);
+    push(x_octaves[last], value_at(bins, db, range.1));
     if settings.reverse_frequency {
         out.reverse();
     }
@@ -622,25 +601,17 @@ fn orient(settings: &SpectrumSettings, t: f32) -> f32 {
     }
 }
 
-fn draw_grid_lines(
-    r: &mut iced::Renderer,
-    th: &iced::Theme,
-    bounds: Rectangle,
-    range: (f32, f32),
-    state: &SpectrumState,
-) {
+fn draw_grid(r: &mut iced::Renderer, th: &iced::Theme, bounds: Rectangle, state: &SpectrumState) {
     if bounds.width <= 0.0 || bounds.height <= 0.0 {
         return;
     }
     let text_color = th.extended_palette().background.base.text;
-    let major_color = with_alpha(text_color, 0.25);
-    let minor_color = with_alpha(text_color, 0.10);
+    let line_color = |major| with_alpha(text_color, if major { 0.25 } else { 0.10 });
     let turn = state.turn();
     let frame = turn.frame(bounds);
-    let x_of = view_x(&state.settings, range);
 
-    for (frequency, major, _) in &state.grid_ticks {
-        let x = frame.x + frame.width * x_of(*frequency);
+    for (x, major, _) in &state.grid_ticks {
+        let x = frame.x + frame.width * x;
         let x = (x - 0.5).clamp(frame.x, (frame.x + frame.width - 1.0).max(frame.x));
         let bottom = frame.y + frame.height;
         // A line stops at a label rather than run under it.
@@ -653,34 +624,23 @@ fn draw_grid_lines(
         for (top, end) in [(frame.y, label.start), (label.end, bottom)] {
             if top < end {
                 let line = Rectangle::new(Point::new(x, top), Size::new(1.0, end - top));
-                let color = if *major { major_color } else { minor_color };
-                fill_rect(r, turn.to_screen(bounds, line), color);
+                fill_rect(r, turn.to_screen(bounds, line), line_color(*major));
             }
         }
     }
-}
 
-fn draw_grid_labels(
-    r: &mut iced::Renderer,
-    th: &iced::Theme,
-    bounds: Rectangle,
-    state: &SpectrumState,
-) {
-    let text_color = th.extended_palette().background.base.text;
-    let major_color = with_alpha(text_color, 0.75);
-    let minor_color = with_alpha(text_color, 0.20);
     for layout in &state.grid_labels {
         let (_, major, Some(text)) = &state.grid_ticks[layout.tick_index] else {
             continue;
         };
-        let label = state.turn().to_screen(bounds, layout.bounds);
+        let label = turn.to_screen(bounds, layout.bounds);
         r.fill_paragraph(
             text,
             Point::new(
                 label.x + GRID_LABEL_PADDING_X,
                 label.y + GRID_LABEL_PADDING_Y,
             ),
-            if *major { major_color } else { minor_color },
+            with_alpha(text_color, if *major { 0.75 } else { 0.20 }),
             label,
         );
     }
@@ -1037,11 +997,12 @@ mod tests {
                 for tick in majors_only.grid_ticks.iter_mut().filter(|tick| !tick.1) {
                     tick.2 = None;
                 }
-                assert_eq!(state.grid_ticks.first().map(|tick| tick.0), Some(10.0));
+                let first = view_x(&state.settings, range)(10.0);
+                assert_eq!(state.grid_ticks.first().map(|tick| tick.0), Some(first));
                 for width in [150.0, 600.0] {
                     let bounds = Rectangle::new(Point::ORIGIN, Size::new(width, 100.0));
-                    state.layout_grid_labels(bounds, range);
-                    majors_only.layout_grid_labels(bounds, range);
+                    state.layout_grid_labels(bounds);
+                    majors_only.layout_grid_labels(bounds);
                     let context = format!("scale={scale:?}, reverse={reverse}, width={width}");
                     assert!(state.grid_labels.len() >= if width > 300.0 { 3 } else { 1 });
                     assert!(
@@ -1056,7 +1017,7 @@ mod tests {
                     // Turned labels stay upright, inside the pane, and in order.
                     let pane = Rectangle::new(Point::ORIGIN, Size::new(100.0, width));
                     state.settings.rotation = 1;
-                    state.layout_grid_labels(pane, range);
+                    state.layout_grid_labels(pane);
                     let turned: Vec<_> = state
                         .grid_labels
                         .iter()
@@ -1084,21 +1045,20 @@ mod tests {
         let mut state = SpectrumState::default();
         state.ensure_x_cache(DISPLAY_MIN_HZ, 24_000.0, &[0.0, 24_000.0]);
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 100.0));
-        let range = (DISPLAY_MIN_HZ, 24_000.0);
-        state.layout_grid_labels(bounds, range);
+        state.layout_grid_labels(bounds);
         assert!(!state.grid_labels.is_empty());
 
         // Emptied labels show which calls lay them out again.
         state.grid_labels.clear();
-        state.layout_grid_labels(bounds, range);
+        state.layout_grid_labels(bounds);
         assert!(state.grid_labels.is_empty());
 
-        state.layout_grid_labels(bounds.expand(1.0), range);
+        state.layout_grid_labels(bounds.expand(1.0));
         assert!(!state.grid_labels.is_empty());
 
         state.grid_labels.clear();
         state.settings.rotation = 1;
-        state.layout_grid_labels(bounds.expand(1.0), range);
+        state.layout_grid_labels(bounds.expand(1.0));
         assert!(!state.grid_labels.is_empty());
     }
 
@@ -1128,7 +1088,7 @@ mod tests {
                 let mut state = with_peak(follows);
                 state.settings.rotation = rotation;
                 state.ensure_x_cache(range.0, range.1, &[0.0, range.1]);
-                state.layout_grid_labels(bounds, range);
+                state.layout_grid_labels(bounds);
                 let pane = state.place_peak(bounds).unwrap().pane;
                 let context = format!("follows={follows}, rotation={rotation}");
                 assert!(pane.is_within(&bounds), "{context}");
@@ -1161,7 +1121,7 @@ mod tests {
         let range = (DISPLAY_MIN_HZ, 24_000.0);
         let mut state = with_peak(false);
         state.ensure_x_cache(range.0, range.1, &[0.0, range.1]);
-        state.layout_grid_labels(bounds, range);
+        state.layout_grid_labels(bounds);
         let mut dock = |marker_pos| {
             state.peak.as_mut().unwrap().marker_pos = marker_pos;
             state.place_peak(bounds).unwrap().pane
@@ -1206,8 +1166,8 @@ mod tests {
                 ..Default::default()
             },
             &[0.0, f32::NAN, -10.0, f32::INFINITY],
-            &[0.0, 0.5, 1.0],
-            &[0.0; 4],
+            &[(0.0, 0.0), (0.5, 0.0), (1.0, 0.0)],
+            2..3,
         );
 
         assert_eq!(points.len(), 2);

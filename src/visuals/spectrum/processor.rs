@@ -83,7 +83,7 @@ pub struct SpectrumProcessor {
     fft: Option<WindowedFft>,
     queues: [HopQueue; TRACE_COUNT],
     levels: [SpectrumLevelBuffers; TRACE_COUNT],
-    a_weighting_db: Vec<f32>,
+    weighting: Weighting,
 }
 
 impl SpectrumProcessor {
@@ -118,7 +118,7 @@ impl SpectrumProcessor {
     fn rebuild_fft(&mut self) {
         let fft_size = self.config.fft_size.get();
         self.fft = Some(WindowedFft::new(self.config.window, fft_size));
-        self.queues = std::array::from_fn(|_| HopQueue::new(fft_size));
+        self.queues = std::array::repeat(HopQueue::new(fft_size));
         self.reset_buffers();
     }
 
@@ -126,12 +126,14 @@ impl SpectrumProcessor {
         let fft_size = self.config.fft_size.get();
         let bins = fft_size / 2 + 1;
         let bin_hz = self.config.sample_rate.hz() / fft_size as f32;
-        (self.snapshot.frequency_bins, self.a_weighting_db) = (0..bins)
+        let (frequencies, weights) = (0..bins)
             .map(|bin| {
                 let frequency = bin as f32 * bin_hz;
                 (frequency, a_weight(frequency))
             })
             .unzip();
+        self.snapshot.frequency_bins = frequencies;
+        self.weighting = Weighting::new(weights);
         self.reset_audio();
     }
 
@@ -147,7 +149,7 @@ impl SpectrumProcessor {
     }
 
     fn reset_level_buffers(&mut self) {
-        let bins = self.config.fft_size.get() / 2 + 1;
+        let bins = self.snapshot.frequency_bins.len();
         let floor = self.capture_floor();
         self.snapshot.floor_db = floor;
         for db in self.snapshot.traces.iter_mut().flatten() {
@@ -167,79 +169,54 @@ impl SpectrumProcessor {
         }
     }
 
-    fn sources(&self) -> [Channel; TRACE_COUNT] {
-        [self.config.source, self.config.secondary_source]
-    }
-
-    fn active_traces(&self) -> [bool; TRACE_COUNT] {
-        let [primary, secondary] = self.sources();
-        let slots = trace_slots(primary, secondary);
-        std::array::from_fn(|trace| slots.contains(&Some(trace)))
-    }
-
-    fn process_ready_windows(&mut self) -> bool {
-        let fft_size = self.config.fft_size.get();
-        let hop = self.config.hop_size.get();
-        let bins = fft_size / 2 + 1;
-        let floor = self.capture_floor();
-        let dt_seconds = hop as f32 / self.config.sample_rate.hz();
-        let active = self.active_traces();
-        debug_assert_eq!(self.a_weighting_db.len(), bins);
-
-        let traces = || (0..TRACE_COUNT).filter(|&trace| active[trace]);
-        let windows = traces()
-            .map(|trace| self.queues[trace].ready_windows(fft_size, self.config.hop_size))
-            .min()
-            .unwrap_or(0);
-        let mut skipped = 0;
-        // Without averaging only the newest window shows.
-        if self.averaging() == AveragingMode::None {
-            skipped = windows.saturating_sub(1);
-            traces().for_each(|trace| self.queues[trace].advance(skipped * hop));
-        }
-        for remaining in (0..windows - skipped).rev() {
-            traces().for_each(|trace| {
-                self.process_trace_window(trace, dt_seconds, floor, remaining == 0);
-            });
-        }
-
-        if windows > 0 {
-            self.snapshot.floor_db = floor;
-            self.snapshot.elapsed = windows as f32 * dt_seconds;
-        }
-        windows > 0
-    }
-
-    fn process_trace_window(&mut self, trace: usize, dt_seconds: f32, floor: f32, publish: bool) {
-        let mode = self.averaging();
-        let fft = self.fft.as_mut().expect("spectrum FFT prepared");
-        self.levels[trace].update_outputs(
-            mode,
-            fft.powers(&mut self.queues[trace]),
-            publish.then_some(&mut self.snapshot.traces[trace]),
-            &self.a_weighting_db,
-            dt_seconds,
-            floor,
-        );
-        self.queues[trace].advance(self.config.hop_size.get());
-    }
-
     pub fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<&SpectrumSnapshot> {
         self.set_config_field(|config| &mut config.sample_rate, block.sample_rate);
-
         self.prepare();
-        self.push_sources(block);
 
-        self.process_ready_windows().then_some(&self.snapshot)
-    }
+        let config = self.config;
+        let slots = trace_slots(config.source, config.secondary_source);
+        let sources = [config.source, config.secondary_source];
+        let traces = (0..TRACE_COUNT).filter(|&i| slots.contains(&Some(i)));
+        for i in traces.clone() {
+            self.queues[i].push(block.projected_frames(sources[i]));
+        }
+        let windows = traces
+            .clone()
+            .map(|i| self.queues[i].ready_windows(config.fft_size.get(), config.hop_size))
+            .min()?;
+        if windows == 0 {
+            return None;
+        }
 
-    fn push_sources(&mut self, block: &AudioBlock<'_>) {
-        let (sources, active) = (self.sources(), self.active_traces());
-        for ((queue, source), active) in self.queues.iter_mut().zip(sources).zip(active) {
-            if active {
-                queue.push(block.projected_frames(source));
+        let mode = self.averaging();
+        let hop = config.hop_size.get();
+        let dt = hop as f32 / block.sample_rate.hz();
+        let floor = self.capture_floor();
+        let fft = self.fft.as_mut().expect("spectrum FFT prepared");
+        // Without averaging only the newest window shows.
+        let skip = if mode == AveragingMode::None {
+            windows - 1
+        } else {
+            0
+        };
+        for i in traces {
+            let queue = &mut self.queues[i];
+            queue.advance(skip * hop);
+            for window in skip..windows {
+                self.levels[i].update_outputs(
+                    mode,
+                    fft.powers(queue),
+                    (window + 1 == windows).then_some(&mut self.snapshot.traces[i]),
+                    &self.weighting,
+                    dt,
+                    floor,
+                );
+                queue.advance(hop);
             }
         }
+        self.snapshot.floor_db = floor;
+        self.snapshot.elapsed = windows as f32 * dt;
+        Some(&self.snapshot)
     }
 }
 
@@ -251,19 +228,19 @@ impl Configurable for SpectrumProcessor {
     }
 
     fn update_config(&mut self, config: SpectrumConfig) {
-        let old = self.config;
-        self.config = config;
+        let old = std::mem::replace(&mut self.config, config);
         if self.fft.is_none() {
             return;
         }
         if old.fft_size != config.fft_size || old.window != config.window {
             self.rebuild_fft();
-        } else if old.sample_rate != config.sample_rate
-            || old.hop_size != config.hop_size
+        } else if old.sample_rate != config.sample_rate {
+            self.reset_buffers();
+        } else if old.hop_size != config.hop_size
             || old.source != config.source
             || old.secondary_source != config.secondary_source
         {
-            self.reset_buffers();
+            self.reset_audio();
         } else if std::mem::discriminant(&old.averaging)
             != std::mem::discriminant(&config.averaging)
         {
@@ -278,10 +255,18 @@ struct SpectrumLevelBuffers {
     smoothed_power: Vec<f64>,
 }
 
-fn smoothing_state_floor(weighting_db: &[f32], floor: f32) -> f32 {
-    // Positive weighting can lift raw power from below the floor into view.
-    let headroom_db = weighting_db.iter().copied().fold(0.0_f32, f32::max);
-    db_to_power(floor - headroom_db).max(f32::MIN_POSITIVE)
+#[derive(Default)]
+struct Weighting {
+    db: Vec<f32>,
+    headroom_db: f32,
+}
+
+impl Weighting {
+    fn new(db: Vec<f32>) -> Self {
+        // Positive weighting can lift raw power from below the floor into view.
+        let headroom_db = db.iter().copied().fold(0.0_f32, f32::max);
+        Self { db, headroom_db }
+    }
 }
 
 impl SpectrumLevelBuffers {
@@ -290,17 +275,18 @@ impl SpectrumLevelBuffers {
         mode: AveragingMode,
         powers: &mut [f32],
         outputs: Option<&mut [Vec<f32>; WEIGHTING_COUNT]>,
-        weighting_db: &[f32],
+        weighting: &Weighting,
         dt_seconds: f32,
         floor: f32,
     ) {
-        debug_assert_eq!(weighting_db.len(), powers.len());
+        debug_assert_eq!(weighting.db.len(), powers.len());
         // The first hop after a reset seeds the state.
         if self.smoothed_power.is_empty() && mode != AveragingMode::None {
             self.smoothed_power
                 .extend(powers.iter().map(|&power| f64::from(power)));
         }
-        let state_floor = f64::from(smoothing_state_floor(weighting_db, floor));
+        let state_floor =
+            f64::from(db_to_power(floor - weighting.headroom_db).max(f32::MIN_POSITIVE));
         match mode {
             // A released hold leaves peaks that the next one must not start from.
             AveragingMode::None => self.smoothed_power.clear(),
@@ -332,7 +318,7 @@ impl SpectrumLevelBuffers {
         debug_assert!(weighted_out.len() == powers.len() && raw_out.len() == powers.len());
         let bins = powers
             .iter()
-            .zip(weighting_db)
+            .zip(&weighting.db)
             .zip(raw_out)
             .zip(weighted_out);
         for (((&power, &weight), raw), weighted) in bins {
@@ -709,12 +695,13 @@ mod tests {
                 smoothed_power: vec![f64::from(db_to_power(-101.0)), 0.0],
             };
             let mut outputs = [vec![-100.0; 2], vec![-100.0; 2]];
+            let weighting = Weighting::new(vec![0.0, 1.2]);
             for _ in 0..20 {
                 buffers.update_outputs(
                     mode,
                     &mut [0.0, db_to_power(-100.5)],
                     Some(&mut outputs),
-                    &[0.0, 1.2],
+                    &weighting,
                     1.0,
                     -100.0,
                 );

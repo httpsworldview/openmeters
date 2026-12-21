@@ -111,28 +111,29 @@ fn weighted_mean(weights: &[f32], samples: &[f32]) -> f32 {
     center + sums.into_iter().chain(tail).sum::<f32>()
 }
 
-fn normalized_blackman_harris(len: usize) -> Vec<f32> {
+fn normalized_blackman_harris(len: usize) -> Arc<Vec<f32>> {
     let mut weights = WindowKind::BlackmanHarris.coefficients(len);
     let sum: f64 = weights.iter().map(|&weight| f64::from(weight)).sum();
     for weight in &mut weights {
         *weight = (f64::from(*weight) / sum) as f32;
     }
-    weights
+    Arc::new(weights)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct HopQueue {
     samples: VecDeque<f32>,
     head: usize,
     signal_end: usize,
-    dc_weights: Vec<f32>,
+    dc_weights: Arc<Vec<f32>>,
 }
 
 impl HopQueue {
     pub fn new(window_len: usize) -> Self {
-        let mut queue = Self::default();
-        queue.retune(0, 4 * window_len);
-        queue
+        Self {
+            dc_weights: normalized_blackman_harris(4 * window_len),
+            ..Self::default()
+        }
     }
 
     pub fn clear(&mut self) {
@@ -143,7 +144,9 @@ impl HopQueue {
 
     pub fn retune(&mut self, pending: usize, dc_len: usize) {
         self.keep_last(pending);
-        self.dc_weights = normalized_blackman_harris(dc_len);
+        if self.dc_weights.len() != dc_len {
+            self.dc_weights = normalized_blackman_harris(dc_len);
+        }
     }
 
     pub fn len(&self) -> usize {
