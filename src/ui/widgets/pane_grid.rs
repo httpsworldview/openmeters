@@ -8,18 +8,17 @@
 use iced::advanced::widget::{self, tree::Tree};
 use iced::advanced::{Layout, Renderer as _, Shell, Widget, layout, mouse};
 use iced::{Element, Event, Length, Point, Rectangle, Size, keyboard};
+use std::cell::Cell;
 
 use crate::domain::visuals::VisualKind;
 use crate::util::color::with_alpha;
-use crate::util::set_if_changed;
 use crate::visuals::render::common::{fill_bordered_rect, fill_rect};
-
-pub type Pane = VisualKind;
 
 const DIVIDER_HIT_WIDTH: f32 = 8.0;
 const EPS: f32 = 0.001;
 
 struct ResizeState {
+    panes: Vec<VisualKind>,
     divider: usize,
     origin_x: f32,
     start: Vec<f32>,
@@ -33,7 +32,7 @@ enum Gesture {
     Idle,
     // A pane picked up at `origin`; `last_x` tells which way it is moving.
     Dragging {
-        pane: Pane,
+        pane: VisualKind,
         origin: Point,
         last_x: f32,
     },
@@ -43,68 +42,35 @@ enum Gesture {
 #[derive(Default)]
 struct Interaction {
     gesture: Gesture,
-    cursor_over: Option<Pane>,
     modifiers: keyboard::Modifiers,
-    // Panes can change under a still cursor, so the next move reports the hover again.
-    panes: Vec<Pane>,
 }
 
-impl Interaction {
-    fn resizing(&self) -> Option<&ResizeState> {
-        match &self.gesture {
-            Gesture::Resizing(resizing) => Some(resizing),
-            _ => None,
-        }
-    }
-}
+pub type ResizeWidths = Vec<(VisualKind, f32)>;
 
-pub type ResizeWidths = Vec<(Pane, f32)>;
-
-pub struct Content<'a, Message> {
-    body: Element<'a, Message>,
-    min_width: f32,
-    basis_width: f32,
-}
-
-impl<'a, Message> Content<'a, Message> {
-    pub fn new(body: impl Into<Element<'a, Message>>, min_width: f32, basis_width: f32) -> Self {
-        Self {
-            body: body.into(),
-            min_width,
-            basis_width,
-        }
-    }
+pub struct Pane<'a, Message> {
+    pub kind: VisualKind,
+    pub min_width: f32,
+    pub width_basis: f32,
+    pub body: Element<'a, Message>,
 }
 
 pub struct PaneGrid<'a, Message> {
-    entries: Vec<(Pane, Content<'a, Message>)>,
+    pub panes: Vec<Pane<'a, Message>>,
     // Moves a pane to an index; repeats of one crossing in an event batch are then no-ops.
-    on_drag: Option<fn(Pane, usize) -> Message>,
-    on_resize: fn(ResizeWidths) -> Message,
-    on_hover: fn(Option<Pane>) -> Message,
+    pub on_drag: Option<fn(VisualKind, usize) -> Message>,
+    pub on_resize: fn(ResizeWidths) -> Message,
+    pub hovered: &'a Cell<Option<VisualKind>>,
 }
 
-impl<'a, Message: 'a> PaneGrid<'a, Message> {
-    pub fn new<T>(
-        state: &'a [T],
-        view: impl Fn(&'a T) -> (Pane, Content<'a, Message>),
-        on_drag: Option<fn(Pane, usize) -> Message>,
-        on_resize: fn(ResizeWidths) -> Message,
-        on_hover: fn(Option<Pane>) -> Message,
-    ) -> Self {
-        Self {
-            entries: state.iter().map(view).collect(),
-            on_drag,
-            on_resize,
-            on_hover,
-        }
+impl<Message> PaneGrid<'_, Message> {
+    fn pane_kinds(&self) -> impl Iterator<Item = VisualKind> + '_ {
+        self.panes.iter().map(|pane| pane.kind)
     }
 
-    fn pane_at(&self, layout: Layout<'_>, cursor: Point) -> Option<Pane> {
-        self.entries
-            .iter()
+    fn pane_at(&self, layout: Layout<'_>, cursor: Point) -> Option<VisualKind> {
+        self.pane_kinds()
             .zip(layout.children())
-            .find_map(|((pane, _), child)| child.bounds().contains(cursor).then_some(*pane))
+            .find_map(|(pane, child)| child.bounds().contains(cursor).then_some(pane))
     }
 
     fn divider_at(&self, layout: Layout<'_>, cursor: Point) -> Option<usize> {
@@ -114,7 +80,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         let half = DIVIDER_HIT_WIDTH / 2.0;
         layout
             .children()
-            .take(self.entries.len() - 1)
+            .take(self.panes.len().saturating_sub(1))
             .enumerate()
             .find_map(|(i, child)| {
                 let x = child.bounds().x + child.bounds().width;
@@ -123,16 +89,21 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
     }
 
     /// The pane a press at `position` drags, unless Ctrl makes it a spectrogram pan.
-    fn draggable_at(&self, layout: Layout<'_>, position: Point, control: bool) -> Option<Pane> {
+    fn draggable_at(
+        &self,
+        layout: Layout<'_>,
+        position: Point,
+        control: bool,
+    ) -> Option<VisualKind> {
         self.on_drag?;
         let pane = self.pane_at(layout, position)?;
-        (pane != Pane::Spectrogram || !control).then_some(pane)
+        (pane != VisualKind::Spectrogram || !control).then_some(pane)
     }
 
     fn width_specs(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
-        self.entries
+        self.panes
             .iter()
-            .map(|(_, content)| (content.min_width, content.basis_width))
+            .map(|pane| (pane.min_width, pane.width_basis))
     }
 }
 
@@ -140,23 +111,23 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
     crate::macros::widget_method!(state Interaction);
 
     fn children(&self) -> Vec<Tree> {
-        self.entries
+        self.panes
             .iter()
-            .map(|(_, content)| Tree::new(&content.body))
+            .map(|pane| Tree::new(&pane.body))
             .collect()
     }
 
     fn diff(&self, tree: &mut Tree) {
         let interaction = tree.state.downcast_mut::<Interaction>();
-        let panes = self.entries.iter().map(|&(pane, _)| pane);
-        if !interaction.panes.iter().copied().eq(panes.clone()) {
-            interaction.panes = panes.collect();
-            interaction.cursor_over = None;
+        if let Gesture::Resizing(resize) = &interaction.gesture
+            && !resize.panes.iter().copied().eq(self.pane_kinds())
+        {
+            interaction.gesture = Gesture::Idle;
         }
         tree.diff_children_custom(
-            &self.entries,
-            |state, entry| state.diff(&entry.1.body),
-            |entry| Tree::new(&entry.1.body),
+            &self.panes,
+            |tree, pane| tree.diff(&pane.body),
+            |pane| Tree::new(&pane.body),
         );
     }
 
@@ -170,31 +141,29 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
         renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let count = self.entries.len();
         let size = limits.resolve(Length::Fill, Length::Fill, Size::ZERO);
-        let available_width = size.width.max(0.0);
-        let resizing = tree.state.downcast_ref::<Interaction>().resizing();
-        let widths = resizing
-            .filter(|r| {
-                r.current.len() == count
-                    && (r.current.iter().sum::<f32>() - available_width).abs() < 0.5
-            })
-            .map_or_else(
-                || solve_widths(self.width_specs(), available_width),
-                |r| fit_sum(r.current.clone(), available_width),
-            );
+        let available = size.width.max(0.0);
+        let widths = match &tree.state.downcast_ref::<Interaction>().gesture {
+            Gesture::Resizing(r)
+                if r.current.len() == self.panes.len()
+                    && (r.current.iter().sum::<f32>() - available).abs() < 0.5 =>
+            {
+                fit_sum(r.current.clone(), available)
+            }
+            _ => solve_widths(self.width_specs(), available),
+        };
 
         let mut x = 0.0;
         let children = self
-            .entries
+            .panes
             .iter_mut()
-            .zip(tree.children.iter_mut())
+            .zip(&mut tree.children)
             .zip(widths)
-            .map(|(((_, content), child), width)| {
+            .map(|((pane, child), width)| {
                 let width = width.max(0.0);
                 let child_size = Size::new(width, size.height);
                 let limits = layout::Limits::new(child_size, child_size);
-                let node = content
+                let node = pane
                     .body
                     .as_widget_mut()
                     .layout(child, renderer, &limits)
@@ -213,16 +182,11 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
         renderer: &iced::Renderer,
         operation: &mut dyn widget::Operation,
     ) {
-        for (((_, content), child), child_layout) in self
-            .entries
-            .iter_mut()
-            .zip(&mut tree.children)
-            .zip(layout.children())
-        {
-            content
-                .body
+        let panes = self.panes.iter_mut().zip(&mut tree.children);
+        for ((pane, child), layout) in panes.zip(layout.children()) {
+            pane.body
                 .as_widget_mut()
-                .operate(child, child_layout, renderer, operation);
+                .operate(child, layout, renderer, operation);
         }
     }
 
@@ -232,36 +196,13 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
             interaction.modifiers = *modifiers;
             shell.request_redraw();
         }
-        if let Event::Mouse(event) = event
-            && (this.update_resize(interaction, event, shell)
-                || this.update_interaction(interaction, event, layout, cursor, shell))
-        {
+        if this.update_interaction(interaction, event, layout, cursor, shell) {
             return;
         }
 
-        for (((_, content), child), child_layout) in this
-            .entries
-            .iter_mut()
-            .zip(tree.children.iter_mut())
-            .zip(layout.children())
-        {
-            content.body.as_widget_mut().update(
-                child,
-                event,
-                child_layout,
-                cursor,
-                renderer,
-                clipboard,
-                shell,
-                viewport,
-            );
-        }
-        if shell.is_event_captured() {
-            return;
-        }
-        if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
-            let pane = this.pane_at(layout, *position);
-            this.hover(interaction, pane, shell);
+        let panes = this.panes.iter_mut().zip(&mut tree.children);
+        for ((pane, child), layout) in panes.zip(layout.children()) {
+            pane.body.as_widget_mut().update(child, event, layout, cursor, renderer, clipboard, shell, viewport);
         }
     });
 
@@ -272,19 +213,9 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
             Gesture::Resizing(_) => return mouse::Interaction::ResizingHorizontally,
             Gesture::Idle => {}
         }
-        let child_interaction = this
-            .entries
-            .iter()
-            .zip(&tree.children)
-            .zip(layout.children())
-            .map(|(((_, content), child), child_layout)| {
-                content.body.as_widget().mouse_interaction(
-                    child,
-                    child_layout,
-                    cursor,
-                    viewport,
-                    renderer,
-                )
+        let child_interaction = this.panes.iter().zip(&tree.children).zip(layout.children())
+            .map(|((pane, child), layout)| {
+                pane.body.as_widget().mouse_interaction(child, layout, cursor, viewport, renderer)
             })
             .max()
             .unwrap_or_default();
@@ -307,31 +238,18 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
     crate::macros::widget_method!(draw this; tree, renderer, theme, defaults, layout, cursor, viewport => {
         let interaction = tree.state.downcast_ref::<Interaction>();
         let accent = || theme.extended_palette().primary.base.color;
-        for (((pane, content), child), child_layout) in this
-            .entries
-            .iter()
-            .zip(&tree.children)
-            .zip(layout.children())
-        {
-            renderer.with_layer(child_layout.bounds(), |renderer| {
-                content.body.as_widget().draw(
-                    child,
-                    renderer,
-                    theme,
-                    defaults,
-                    child_layout,
-                    cursor,
-                    viewport,
-                );
+        let panes = this.panes.iter().zip(&tree.children);
+        for ((pane, child), layout) in panes.zip(layout.children()) {
+            renderer.with_layer(layout.bounds(), |renderer| {
+                pane.body.as_widget().draw(child, renderer, theme, defaults, layout, cursor, viewport);
             });
-            if matches!(interaction.gesture, Gesture::Dragging { pane: dragged, .. } if dragged == *pane)
-            {
+            if matches!(interaction.gesture, Gesture::Dragging { pane: dragged, .. } if dragged == pane.kind) {
                 let border = iced::border::color(with_alpha(accent(), 0.9)).width(2);
                 let fill = with_alpha(accent(), 0.4);
-                fill_bordered_rect(renderer, child_layout.bounds(), fill, border, true);
+                fill_bordered_rect(renderer, layout.bounds(), fill, border, true);
             }
         }
-        if let Some(r) = interaction.resizing()
+        if let Gesture::Resizing(r) = &interaction.gesture
             && let Some(child) = layout.children().nth(r.divider)
         {
             let b = layout.bounds();
@@ -342,155 +260,113 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
     });
 }
 
-impl<'a, Message: 'a> PaneGrid<'a, Message> {
-    fn hover(&self, state: &mut Interaction, pane: Option<Pane>, shell: &mut Shell<'_, Message>) {
-        if set_if_changed(&mut state.cursor_over, pane) {
-            shell.publish((self.on_hover)(pane));
+impl<Message> PaneGrid<'_, Message> {
+    fn begin_gesture(&self, layout: Layout<'_>, origin: Point, control: bool) -> Option<Gesture> {
+        if let Some(divider) = self.divider_at(layout, origin) {
+            let start: Vec<_> = layout
+                .children()
+                .map(|c| c.bounds().width.max(0.0))
+                .collect();
+            return Some(Gesture::Resizing(ResizeState {
+                panes: self.pane_kinds().collect(),
+                divider,
+                origin_x: origin.x,
+                min: fit_mins(self.width_specs(), start.iter().sum()),
+                current: start.clone(),
+                start,
+            }));
         }
+        Some(Gesture::Dragging {
+            pane: self.draggable_at(layout, origin, control)?,
+            origin,
+            last_x: origin.x,
+        })
+    }
+
+    fn crossed_neighbor(
+        &self,
+        layout: Layout<'_>,
+        pane: VisualKind,
+        last_x: f32,
+        x: f32,
+    ) -> Option<usize> {
+        use std::cmp::Ordering;
+        let direction = x.partial_cmp(&last_x)?;
+        let index = self.pane_kinds().position(|kind| kind == pane)?;
+        let neighbor = match direction {
+            Ordering::Less => index.checked_sub(1)?,
+            Ordering::Greater => index + 1,
+            Ordering::Equal => return None,
+        };
+        let middle = layout.children().nth(neighbor)?.bounds().center_x();
+        (x.partial_cmp(&middle) == Some(direction)).then_some(neighbor)
     }
 
     fn update_interaction(
         &self,
         interaction: &mut Interaction,
-        event: &mouse::Event,
+        event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         shell: &mut Shell<'_, Message>,
     ) -> bool {
-        if matches!(event, mouse::Event::CursorLeft) {
-            let dragging = matches!(interaction.gesture, Gesture::Dragging { .. });
-            interaction.gesture = Gesture::Idle;
-            self.hover(interaction, None, shell);
-            if dragging {
-                shell.request_redraw();
-                shell.capture_event();
-            }
-            return dragging;
+        use mouse::{Button::Left, Event::*};
+        if matches!(event, Event::Mouse(CursorLeft)) {
+            self.hovered.set(None);
+        } else if matches!(interaction.gesture, Gesture::Idle) {
+            self.hovered
+                .set(cursor.position().and_then(|p| self.pane_at(layout, p)));
         }
-
-        if let Gesture::Dragging {
-            pane,
-            origin,
-            last_x,
-        } = interaction.gesture
-        {
-            match event {
-                mouse::Event::CursorMoved { position } => {
-                    if position.distance(origin) > 5.0
-                        && let Some(idx) = self.entries.iter().position(|(p, _)| *p == pane)
-                    {
-                        let neighbor = if position.x > last_x {
-                            Some(idx + 1)
-                        } else if position.x < last_x {
-                            idx.checked_sub(1)
-                        } else {
-                            None
-                        };
-                        if let Some(n) = neighbor
-                            && let Some(child) = layout.children().nth(n)
-                        {
-                            let middle = child.bounds().center_x();
-                            let crossed = (n > idx && position.x > middle)
-                                || (n < idx && position.x < middle);
-                            if crossed && let Some(on_drag) = self.on_drag {
-                                shell.publish(on_drag(pane, n));
-                            }
-                        }
-                    }
-                    interaction.gesture = Gesture::Dragging {
-                        pane,
-                        origin,
-                        last_x: position.x,
-                    };
-                }
-                mouse::Event::ButtonReleased(mouse::Button::Left) => {
-                    interaction.gesture = Gesture::Idle;
-                    shell.request_redraw();
-                }
-                _ => {}
-            }
-            shell.capture_event();
-            return true;
-        }
-
-        if let mouse::Event::ButtonPressed(mouse::Button::Left) = event
-            && let Some(position) = cursor.position()
-        {
-            if let Some(divider) = self.divider_at(layout, position) {
-                let start: Vec<_> = layout
-                    .children()
-                    .map(|c| c.bounds().width.max(0.0))
-                    .collect();
-                interaction.gesture = Gesture::Resizing(ResizeState {
-                    divider,
-                    origin_x: position.x,
-                    min: fit_mins(self.width_specs(), start.iter().sum()),
-                    current: start.clone(),
-                    start,
-                });
-                shell.capture_event();
-                shell.request_redraw();
-                return true;
-            }
-            if let Some(pane) = self.draggable_at(layout, position, interaction.modifiers.control())
-            {
-                interaction.gesture = Gesture::Dragging {
-                    pane,
-                    origin: position,
-                    last_x: position.x,
-                };
-                shell.capture_event();
-                shell.request_redraw();
-                return true;
-            }
-        }
-        false
-    }
-
-    fn update_resize(
-        &self,
-        interaction: &mut Interaction,
-        event: &mouse::Event,
-        shell: &mut Shell<'_, Message>,
-    ) -> bool {
-        let Gesture::Resizing(resizing) = &mut interaction.gesture else {
+        let Event::Mouse(event) = event else {
             return false;
         };
-
-        match event {
-            mouse::Event::CursorMoved { position } => {
-                let next = resize_widths(
-                    &resizing.start,
-                    &resizing.min,
-                    resizing.divider,
-                    position.x - resizing.origin_x,
-                );
-                if !widths_equal(&next, &resizing.current) {
-                    resizing.current = next;
+        match (&mut interaction.gesture, event) {
+            (Gesture::Idle, ButtonPressed(Left)) => {
+                let control = interaction.modifiers.control();
+                let Some(gesture) = cursor
+                    .position()
+                    .and_then(|p| self.begin_gesture(layout, p, control))
+                else {
+                    return false;
+                };
+                interaction.gesture = gesture;
+                shell.request_redraw();
+            }
+            (Gesture::Idle, _) => return false,
+            (
+                Gesture::Dragging {
+                    pane,
+                    origin,
+                    last_x,
+                },
+                CursorMoved { position },
+            ) => {
+                if position.distance(*origin) > 5.0
+                    && let Some(on_drag) = self.on_drag
+                    && let Some(to) = self.crossed_neighbor(layout, *pane, *last_x, position.x)
+                {
+                    shell.publish(on_drag(*pane, to));
+                }
+                *last_x = position.x;
+            }
+            (Gesture::Resizing(r), CursorMoved { position }) => {
+                let next = resize_widths(&r.start, &r.min, r.divider, position.x - r.origin_x);
+                if !widths_equal(&next, &r.current) {
+                    r.current = next;
                     shell.invalidate_layout();
                     shell.request_redraw();
                 }
             }
-            mouse::Event::ButtonReleased(mouse::Button::Left) => {
-                if !widths_equal(&resizing.current, &resizing.start) {
-                    let widths = self
-                        .entries
-                        .iter()
-                        .map(|(pane, _)| *pane)
-                        .zip(resizing.current.iter().copied())
-                        .collect();
-                    shell.publish((self.on_resize)(widths));
+            (gesture, ButtonReleased(Left) | CursorLeft) => {
+                if let Gesture::Resizing(r) = std::mem::take(gesture)
+                    && !widths_equal(&r.current, &r.start)
+                {
+                    if matches!(event, ButtonReleased(Left)) {
+                        let widths = r.panes.into_iter().zip(r.current).collect();
+                        shell.publish((self.on_resize)(widths));
+                    }
                     shell.invalidate_layout();
                 }
-                interaction.gesture = Gesture::Idle;
-                shell.request_redraw();
-            }
-            mouse::Event::CursorLeft => {
-                if !widths_equal(&resizing.current, &resizing.start) {
-                    shell.invalidate_layout();
-                }
-                interaction.gesture = Gesture::Idle;
-                self.hover(interaction, None, shell);
                 shell.request_redraw();
             }
             _ => {}
@@ -603,6 +479,8 @@ fn transfer_width(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::visuals::visual_grid;
+    use crate::visuals::registry::VisualManager;
 
     #[test]
     fn solve_widths_uses_basis_and_minimums() {
@@ -618,23 +496,76 @@ mod tests {
 
     #[test]
     fn default_window_has_room_for_loudness_labels() {
-        let mut manager = crate::visuals::registry::VisualManager::default();
+        let mut manager = VisualManager::default();
         manager.apply_visual_settings(&Default::default(), None);
-        let panes: Vec<_> = manager.slots().filter(|slot| slot.enabled).collect();
-        let widths = solve_widths(
-            panes
-                .iter()
-                .map(|slot| (slot.min_width, slot.width_basis.get())),
-            crate::persistence::settings::MainWindowSettings::default().width as f32,
-        );
-        let loudness = panes
-            .iter()
-            .position(|slot| slot.kind() == Pane::Loudness)
+        let slots = manager.slots().filter(|slot| slot.enabled);
+        let hovered = Cell::new(None);
+        let grid = visual_grid(slots, &hovered, false);
+        let width = crate::persistence::settings::MainWindowSettings::default().width;
+        let widths = solve_widths(grid.width_specs(), width as f32);
+        let loudness = grid
+            .pane_kinds()
+            .position(|k| k == VisualKind::Loudness)
             .unwrap();
         assert!(
             widths[loudness] >= crate::visuals::loudness::render::MIN_LABELED_WIDTH,
             "room for meters and their value label"
         );
+    }
+
+    #[test]
+    fn hover_and_resize_follow_the_current_pane_layout() {
+        let manager = VisualManager::default();
+        let panes: Vec<_> = manager.slots().take(3).cloned().collect();
+        let hovered = Cell::new(None);
+        let grid = |slots| visual_grid(slots, &hovered, false);
+        let mut tree = Tree::new(Element::new(grid(&panes[..])));
+        let layout = |width| {
+            let pane = |x| layout::Node::new(Size::new(width, 200.0)).move_to(Point::new(x, 0.0));
+            layout::Node::with_children(
+                Size::new(3.0 * width, 200.0),
+                vec![pane(0.0), pane(width), pane(2.0 * width)],
+            )
+        };
+        let mut hover = |width, cursor, event: &Event| {
+            let grid = grid(&panes);
+            grid.diff(&mut tree);
+            let mut messages = Vec::new();
+            grid.update_interaction(
+                tree.state.downcast_mut(),
+                event,
+                Layout::new(&layout(width)),
+                cursor,
+                &mut Shell::new(&mut messages),
+            );
+            assert!(messages.is_empty());
+            hovered.get()
+        };
+        let cursor = mouse::Cursor::Available(Point::new(350.0, 100.0));
+        let enter = Event::Mouse(mouse::Event::CursorEntered);
+        let redraw = Event::Window(iced::window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        ));
+        assert_eq!(hover(300.0, cursor, &enter), Some(panes[1].kind()));
+        hovered.set(None);
+        assert_eq!(hover(300.0, cursor, &redraw), Some(panes[1].kind()));
+        assert_eq!(hover(400.0, cursor, &redraw), Some(panes[0].kind()));
+        assert_eq!(hover(400.0, mouse::Cursor::Unavailable, &redraw), None);
+
+        let mut resize_survives = |next| {
+            let origin = Point::new(300.0, 100.0);
+            tree.state.downcast_mut::<Interaction>().gesture = grid(&panes)
+                .begin_gesture(Layout::new(&layout(300.0)), origin, false)
+                .unwrap();
+            tree.diff(Element::new(grid(next)));
+            let interaction = tree.state.downcast_ref::<Interaction>();
+            matches!(interaction.gesture, Gesture::Resizing(_))
+        };
+        assert!(resize_survives(&panes));
+        let mut reordered = panes.clone();
+        reordered.swap(1, 2);
+        assert!(!resize_survives(&reordered));
+        assert!(!resize_survives(&panes[..2]));
     }
 
     #[test]

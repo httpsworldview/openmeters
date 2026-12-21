@@ -184,8 +184,8 @@ fn handle_input(app: &mut UiApp, msg: Message) -> Task<Message> {
             return app.open_settings_window(kind);
         }
         Message::Visuals(visuals_msg) => {
-            let manager = app.visual_manager.borrow();
-            app.visuals_page.update(visuals_msg, &manager);
+            app.visuals_page
+                .update(visuals_msg, &app.visual_manager, &app.settings_handle)
         }
         Message::Shortcut(_, _, action) => return action.run(app),
         Message::BarResizeStart => app.begin_bar_resize(),
@@ -455,9 +455,11 @@ mod tests {
         // The mode setting has changed, but the previous normal window still exists.
         let old = window::Id::unique();
         app.main_window = MainWindow::Window(old);
+        app.visuals_page.hovered.set(Some(VisualKind::Spectrum));
         let settings = app.settings_handle.borrow().data.clone();
         let rebuilt = app.sync_main_window(&settings, &settings);
         assert_actions!(rebuilt, [Window(Close(id))] if *id == old);
+        assert_actions!(press(&mut app, PopOutOrDock(old)), []);
         assert_actions!(update(&mut app, WindowClosed(old)), []);
         assert_actions!(app.sync_main_window(&settings, &settings), []);
         assert_actions!(app.sync_visual_windows(&settings, &settings), []);
@@ -646,6 +648,10 @@ mod tests {
             "visuals": {"popouts": {"spectrum": {}}},
         });
         let (dir, mut app, _) = app(&settings.to_string());
+        app.visuals_page.hovered.set(Some(Spectrogram));
+        let unchanged = app.settings_handle.borrow().data.clone();
+        assert_actions!(app.sync_visual_windows(&unchanged, &unchanged), []);
+        assert_eq!(app.visuals_page.hovered.get(), Some(Spectrogram));
         let [&popout] = Vec::from_iter(app.popout_windows.keys())[..] else {
             panic!("expected one popout");
         };
@@ -660,6 +666,7 @@ mod tests {
         settings["visuals"]["order"] = serde_json::to_value(order).unwrap();
         std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
         assert_actions!(update(&mut app, SettingsFilesChanged), []);
+        assert_eq!(app.visuals_page.hovered.get(), None);
         let move_pane = Visuals(VisualsMessage::PaneMoved(Loudness, 0));
         assert_actions!(update(&mut app, move_pane), []);
         assert_actions!(press(&mut app, PopOutOrDock(popout)), [Window(Close(id))] if *id == popout);

@@ -284,7 +284,7 @@ impl UiApp {
     pub(super) fn pop_out_or_dock(&self, source_window: window::Id) {
         let (kind, popped_out) = match self.popout_windows.get(&source_window) {
             Some(popout) => (popout.kind(), false),
-            None => match self.visuals_page.hovered_visual() {
+            None => match self.visuals_page.hovered.get() {
                 Some(kind) => (kind, true),
                 None => return,
             },
@@ -322,6 +322,7 @@ impl UiApp {
 
     fn replace_main_window(&mut self, main_window: MainWindow) -> Option<window::Id> {
         self.bar_resize_state = None;
+        self.visuals_page.hovered.set(None);
         self.bar_outputs.set_current(None, None);
         std::mem::replace(&mut self.main_window, main_window).id()
     }

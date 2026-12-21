@@ -134,7 +134,6 @@ impl UiApp {
         let mut manager = VisualManager::default();
         manager.apply_visual_settings(&data.visuals, None);
         manager.apply_palettes(&settings.theme, None);
-        let visuals_page = VisualsPage::new(settings_handle.clone());
         let visual_manager = Rc::new(RefCell::new(manager));
         let audio_wake = audio.wake_handle();
         let meter_engine = MeterEngine::new(audio, Rc::clone(&visual_manager));
@@ -146,7 +145,7 @@ impl UiApp {
         let frames = RefCell::new(FrameCoordinator::new(meter_engine, data.visual_frame_rate));
         let mut app = Self {
             config_page,
-            visuals_page,
+            visuals_page: VisualsPage::default(),
             visual_manager,
             frames,
             audio_wake,
