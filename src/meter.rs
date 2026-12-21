@@ -35,13 +35,22 @@ impl DspBatcher {
             self.format = Some(format);
         }
         let batch = format.sample_rate().batch_frames() * format.channels();
-        self.samples.extend_from_slice(samples);
-        let ready = self.samples.len() / batch * batch;
-        self.lag_frames += (ready / format.channels()) as f64;
-        for chunk in self.samples[..ready].chunks(batch * 4) {
-            manager.ingest_samples(chunk, format);
+        let mut ingest = |input: &[f32]| {
+            let ready = input.len() / batch * batch;
+            self.lag_frames += (ready / format.channels()) as f64;
+            for chunk in input[..ready].chunks(batch * 4) {
+                manager.ingest_samples(chunk, format);
+            }
+            ready
+        };
+        if self.samples.is_empty() {
+            let ready = ingest(samples);
+            self.samples.extend_from_slice(&samples[ready..]);
+        } else {
+            self.samples.extend_from_slice(samples);
+            let ready = ingest(&self.samples);
+            self.samples.drain(..ready);
         }
-        self.samples.drain(..ready);
     }
 
     // Ingest immediately, but display within the last complete batch. A speed
