@@ -7,13 +7,12 @@ use crate::ui::settings::ActiveSettings;
 use iced::{Task, window};
 
 impl UiApp {
-    pub(super) fn apply_settings_changes(&mut self) -> Option<Task<Message>> {
-        let mut tasks = Vec::new();
+    pub(super) fn apply_settings_changes(&mut self, mut task: Task<Message>) -> Task<Message> {
         // Committing a closing panel's palette can start a theme: a change applied in turn.
         while let Some((old, new)) = self.settings_handle.take_change() {
-            tasks.push(self.apply_settings(&old, &new));
+            task = Task::batch([task, self.apply_settings(&old, &new)]);
         }
-        (!tasks.is_empty()).then(|| Task::batch(tasks))
+        task
     }
 
     fn apply_settings(&mut self, old: &Snapshot, new: &Snapshot) -> Task<Message> {

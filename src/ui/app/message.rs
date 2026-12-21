@@ -24,6 +24,35 @@ use std::time::{Duration, Instant};
 // release before it.
 const KEY_REPEAT_GAP: Duration = Duration::from_secs(1);
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ShortcutAction {
+    ToggleConfig,
+    TogglePause,
+    PopOutOrDock(window::Id),
+    Quit,
+}
+
+impl ShortcutAction {
+    fn run(self, app: &mut UiApp) -> Task<Message> {
+        match self {
+            Self::ToggleConfig => return app.toggle_config_window(),
+            Self::TogglePause => app.frames.borrow_mut().toggle_pause(),
+            Self::PopOutOrDock(window) => app.pop_out_or_dock(window),
+            Self::Quit => {
+                let now = Instant::now();
+                if app
+                    .exit_warning_until
+                    .is_some_and(|deadline| now < deadline)
+                {
+                    return app.quit();
+                }
+                app.exit_warning_until = Some(now + TOAST_DISPLAY_DURATION);
+            }
+        }
+        Task::none()
+    }
+}
+
 #[to_exwlshell_message]
 #[derive(Debug, Clone)]
 pub(super) enum Message {
@@ -37,15 +66,12 @@ pub(super) enum Message {
     BarWindowOutput(window::Id, Option<u32>),
     // Key repeats can arrive as fresh presses (layer shell; X11 after a focus change), so a
     // shortcut acts on its key's first press and ignores more until that key is released.
-    Shortcut(keyboard::key::Physical, Instant, Box<Message>),
+    Shortcut(keyboard::key::Physical, Instant, ShortcutAction),
+    ShortcutRepeated(keyboard::key::Physical, Instant),
     ShortcutReleased(keyboard::key::Physical),
-    ToggleConfig,
-    TogglePause,
-    PopOutOrDock(window::Id),
     BarResizeStart,
     BarResizeMove(iced::Point),
     BarResizeEnd,
-    Quit,
     WindowClosed(window::Id),
     WindowResized(window::Id, Size),
     Settings(window::Id, SettingsMessage),
@@ -88,58 +114,70 @@ pub(super) fn app_event(
     status: event::Status,
     window_id: window::Id,
 ) -> Option<Message> {
-    let Event::Keyboard(keyboard::Event::KeyPressed {
-        key,
-        modifiers,
-        physical_key,
-        ..
-    }) = event
-    else {
-        return match event {
-            Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
-                Some(Message::ShortcutReleased(physical_key))
+    use Message::*;
+    use ShortcutAction::*;
+    use keyboard::Event::{KeyPressed, KeyReleased};
+    Some(match event {
+        Event::Window(window::Event::Closed) => WindowClosed(window_id),
+        Event::Window(window::Event::Resized(size)) => WindowResized(window_id, size),
+        Event::Keyboard(KeyReleased { physical_key, .. }) => ShortcutReleased(physical_key),
+        Event::Keyboard(KeyPressed {
+            key,
+            modifiers,
+            physical_key,
+            repeat,
+            ..
+        }) => {
+            let ctrl = modifiers.control();
+            let plain = modifiers.is_empty() && status != event::Status::Captured;
+            let action = match key.as_ref() {
+                Key::Character("h" | "H") if ctrl && modifiers.shift() => ToggleConfig,
+                Key::Named(keyboard::key::Named::Space) if ctrl => PopOutOrDock(window_id),
+                Key::Character("p" | "P") if plain => TogglePause,
+                Key::Character("q" | "Q") if plain => Quit,
+                _ => return None,
+            };
+            let now = Instant::now();
+            if repeat {
+                ShortcutRepeated(physical_key, now)
+            } else {
+                Shortcut(physical_key, now, action)
             }
-            Event::Window(window::Event::Closed) => Some(Message::WindowClosed(window_id)),
-            Event::Window(window::Event::Resized(size)) => {
-                Some(Message::WindowResized(window_id, size))
-            }
-            _ => None,
-        };
-    };
-    let ctrl = modifiers.control();
-    let plain = modifiers.is_empty() && status != event::Status::Captured;
-    let action = match key {
-        Key::Character(ch) if ctrl && modifiers.shift() && ch.eq_ignore_ascii_case("h") => {
-            Some(Message::ToggleConfig)
         }
-        Key::Named(keyboard::key::Named::Space) if ctrl => Some(Message::PopOutOrDock(window_id)),
-        Key::Character(ch) if plain && ch.eq_ignore_ascii_case("p") => Some(Message::TogglePause),
-        Key::Character(ch) if plain && ch.eq_ignore_ascii_case("q") => Some(Message::Quit),
-        _ => None,
-    };
-    action.map(|action| Message::Shortcut(physical_key, Instant::now(), Box::new(action)))
+        _ => return None,
+    })
 }
 
 pub(super) fn update(app: &mut UiApp, msg: Message) -> Task<Message> {
-    // A shortcut wakes through the action it runs.
-    let quiet = matches!(
-        &msg,
-        Message::Refresh
-            | Message::Watchdog(_)
-            | Message::Shortcut(..)
-            | Message::ShortcutReleased(_)
-    );
-    if !quiet {
-        app.frames.borrow_mut().wake();
+    let mut task = Task::none();
+    match msg {
+        Message::Refresh => app.refresh(),
+        Message::Watchdog(generation) => {
+            app.frames.borrow_mut().watchdog(generation, Instant::now())
+        }
+        Message::ShortcutRepeated(key, at) => {
+            if app.held_shortcut.is_some_and(|(held, _)| held == key) {
+                app.held_shortcut = Some((key, at));
+            }
+        }
+        Message::ShortcutReleased(key) => {
+            app.held_shortcut.take_if(|(held, _)| *held == key);
+        }
+        _ => task = handle_input(app, msg),
     }
-    let task = handle(app, msg);
-    match app.apply_settings_changes() {
-        Some(applied) => Task::batch([task, applied]),
-        None => task,
-    }
+    app.apply_settings_changes(task)
 }
 
-fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
+fn handle_input(app: &mut UiApp, msg: Message) -> Task<Message> {
+    if let Message::Shortcut(key, at, _) = msg {
+        let previous = app.held_shortcut.replace((key, at));
+        if previous.is_some_and(|(held, last)| {
+            held == key && at.saturating_duration_since(last) < KEY_REPEAT_GAP
+        }) {
+            return Task::none();
+        }
+    }
+    app.frames.borrow_mut().wake();
     match msg {
         Message::Config(config_msg) => app.config_page.update(config_msg),
         Message::Visuals(VisualsMessage::SettingsRequested(kind)) => {
@@ -149,37 +187,13 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             let manager = app.visual_manager.borrow();
             app.visuals_page.update(visuals_msg, &manager);
         }
-        Message::Shortcut(key, at, action) => {
-            let previous = app.held_shortcut.replace((key, at));
-            let repeat = previous.is_some_and(|(held, last)| {
-                held == key && at.saturating_duration_since(last) < KEY_REPEAT_GAP
-            });
-            if !repeat {
-                return update(app, *action);
-            }
-        }
-        Message::ShortcutReleased(key) => {
-            app.held_shortcut.take_if(|(held, _)| *held == key);
-        }
-        Message::ToggleConfig => return app.toggle_config_window(),
-        Message::TogglePause => app.frames.borrow_mut().toggle_pause(),
-        Message::PopOutOrDock(window_id) => app.pop_out_or_dock(window_id),
+        Message::Shortcut(_, _, action) => return action.run(app),
         Message::BarResizeStart => app.begin_bar_resize(),
         Message::BarResizeMove(pos) => app.handle_bar_resize(pos),
         Message::BarResizeEnd => app.finish_bar_resize(),
-        Message::Quit => {
-            if app.exit_warning_until.is_some_and(|d| Instant::now() < d) {
-                return app.quit();
-            }
-            app.exit_warning_until = Some(Instant::now() + TOAST_DISPLAY_DURATION);
-        }
-        Message::Refresh => app.refresh(),
         Message::SettingsFilesChanged => {
             app.settings_handle.reload();
             app.config_page.refresh_theme_choices();
-        }
-        Message::Watchdog(generation) => {
-            app.frames.borrow_mut().watchdog(generation, Instant::now())
         }
         Message::BarOutput(id, name, event) => {
             let has_surface = app.main_window.id().is_some();
@@ -245,7 +259,7 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Message::*, *};
+    use super::{Message::*, ShortcutAction::*, *};
     use crate::domain::visuals::VisualKind;
     use crate::infra::pipewire::{CaptureControl, test_audio_reader};
     use crate::persistence::settings::{BarAlignment, SettingsHandle};
@@ -284,6 +298,13 @@ mod tests {
             let actions = actions($task);
             assert_matches!(actions.as_slice(), $pattern $(if $guard)?);
         }};
+    }
+
+    fn press(app: &mut UiApp, action: ShortcutAction) -> Task<Message> {
+        let key = keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+        let task = update(app, Shortcut(key, Instant::now(), action));
+        assert_actions!(update(app, ShortcutReleased(key)), []);
+        task
     }
 
     fn base(task: Task<Message>) -> window::Id {
@@ -381,39 +402,48 @@ mod tests {
         assert_actions!(update(&mut app, WindowClosed(restored)), []);
         assert_actions!(update(&mut app, BarWindowOutput(restored, Some(3))), []);
         assert_actions!(update(&mut app, Refresh), []);
-        let key_event = |code, pressed| {
-            let event = Event::Keyboard(if pressed {
-                keyboard::Event::KeyPressed {
-                    key: Key::Character("q".into()),
-                    modified_key: Key::Character("q".into()),
-                    physical_key: keyboard::key::Physical::Code(code),
-                    location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::empty(),
-                    text: None,
-                    repeat: false,
-                }
-            } else {
-                keyboard::Event::KeyReleased {
-                    key: Key::Character("q".into()),
-                    modified_key: Key::Character("q".into()),
-                    physical_key: keyboard::key::Physical::Code(code),
-                    location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::empty(),
-                }
-            });
-            app_event(event, event::Status::Ignored, window::Id::unique()).unwrap()
-        };
         let q = keyboard::key::Code::KeyQ;
-        assert_actions!(update(&mut app, key_event(q, true)), []);
+        let key_event = |key| {
+            app_event(
+                Event::Keyboard(key),
+                event::Status::Ignored,
+                window::Id::unique(),
+            )
+        };
+        let press_key = |key: &str, code, repeat| {
+            key_event(keyboard::Event::KeyPressed {
+                key: Key::Character(key.into()),
+                modified_key: Key::Character(key.into()),
+                physical_key: keyboard::key::Physical::Code(code),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat,
+            })
+        };
+        let release = |code| {
+            key_event(keyboard::Event::KeyReleased {
+                key: Key::Character("q".into()),
+                modified_key: Key::Character("q".into()),
+                physical_key: keyboard::key::Physical::Code(code),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+            })
+            .unwrap()
+        };
+        assert!(press_key("a", keyboard::key::Code::KeyA, true).is_none());
+        let press_q = |repeat| press_key("q", q, repeat).unwrap();
+        let quit = |at| Shortcut(keyboard::key::Physical::Code(q), at, Quit);
+        assert_actions!(update(&mut app, quit(Instant::now() - KEY_REPEAT_GAP)), []);
         // Repeats of the held key, and other keys' releases, are not the confirming keystroke.
-        assert_actions!(update(&mut app, key_event(q, true)), []);
-        let ctrl = key_event(keyboard::key::Code::ControlLeft, false);
+        assert_actions!(update(&mut app, press_q(true)), []);
+        assert_actions!(update(&mut app, press_q(false)), []);
+        let ctrl = release(keyboard::key::Code::ControlLeft);
         assert_actions!(update(&mut app, ctrl), []);
-        assert_actions!(update(&mut app, key_event(q, false)), []);
-        assert_actions!(update(&mut app, key_event(q, true)), [Exit]);
+        assert_actions!(update(&mut app, release(q)), []);
+        assert_actions!(update(&mut app, press_q(false)), [Exit]);
         // Focus can take a release elsewhere; a press after the repeat gap is still fresh.
         let later = Instant::now() + KEY_REPEAT_GAP;
-        let quit = |at| Shortcut(keyboard::key::Physical::Code(q), at, Box::new(Quit));
         assert_actions!(update(&mut app, quit(later)), [Exit]);
         assert_actions!(update(&mut app, quit(later + KEY_REPEAT_GAP / 2)), []);
     }
@@ -433,7 +463,7 @@ mod tests {
         assert_actions!(app.sync_visual_windows(&settings, &settings), []);
         assert_actions!(update(&mut app, BarResizeStart), []);
         assert!(app.bar_resize_state.is_none());
-        let id = base(update(&mut app, ToggleConfig));
+        let id = base(press(&mut app, ToggleConfig));
         assert_actions!(update(&mut app, WindowClosed(id)), []);
         assert!(app.config_window.is_none());
         let bar = layer(output(&mut app, 1, None, Added), None, OutputOption::Active);
@@ -467,7 +497,7 @@ mod tests {
             edit(&mut theme);
             std::fs::write(path, theme.to_string()).unwrap();
         };
-        let id = base(update(&mut app, ToggleConfig));
+        let id = base(press(&mut app, ToggleConfig));
         assert_actions!(bg(&mut app, Select(Some(0))), []);
         for value in [0.5, 0.25] {
             assert_actions!(bg(&mut app, Adjust(SatVal(0.0, value))), []);
@@ -494,8 +524,8 @@ mod tests {
         assert_ne!(saved(&app), closed);
         let closed = saved(&app);
         assert_actions!(bg(&mut app, Adjust(SatVal(0.0, 0.5))), []);
-        assert_actions!(update(&mut app, Quit), []);
-        assert_actions!(update(&mut app, Quit), [Exit]);
+        assert_actions!(press(&mut app, Quit), []);
+        assert_actions!(press(&mut app, Quit), [Exit]);
         assert_ne!(saved(&app), closed);
     }
 
@@ -632,7 +662,7 @@ mod tests {
         assert_actions!(update(&mut app, SettingsFilesChanged), []);
         let move_pane = Visuals(VisualsMessage::PaneMoved(Loudness, 0));
         assert_actions!(update(&mut app, move_pane), []);
-        assert_actions!(update(&mut app, PopOutOrDock(popout)), [Window(Close(id))] if *id == popout);
+        assert_actions!(press(&mut app, PopOutOrDock(popout)), [Window(Close(id))] if *id == popout);
         let order = [
             Loudness,
             Spectrum,
