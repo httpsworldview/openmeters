@@ -462,14 +462,14 @@ mod tests {
         let (dir, mut app, initial) = app(r#"{"bar":{"enabled":false}}"#);
         let main = base(initial);
         let saved = |app: &UiApp| {
-            let background = app.settings_handle.borrow().theme().background;
+            let background = app.settings_handle.borrow().theme.background;
             background.map(iced::Color::from)
         };
         let bg = |app: &mut UiApp, event| update(app, Config(ConfigMessage::BgPalette(event)));
         let edit_theme = |app: &UiApp, edit: &dyn Fn(&mut serde_json::Value)| {
             app.settings_handle.flush();
             let settings = app.settings_handle.borrow();
-            let name = settings.active_theme().unwrap();
+            let name = settings.data.theme.as_ref().unwrap();
             let path = dir.path().join(format!("themes/{name}.json"));
             let mut theme = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             edit(&mut theme);

@@ -18,7 +18,7 @@ impl UiApp {
     }
 
     fn apply_settings(&mut self, old: &Snapshot, new: &Snapshot) -> Task<Message> {
-        let (was, now) = (&old.settings, &new.settings);
+        let (was, now) = (&old.data, &new.data);
         if was.capture != now.capture {
             self.config_page
                 .dispatch_capture_config(now.capture.clone());
@@ -49,7 +49,7 @@ impl UiApp {
     }
 
     fn sync_settings_panel(&mut self, old: &Snapshot, new: &Snapshot) -> Task<Message> {
-        let visuals = &new.settings.visuals;
+        let visuals = &new.data.visuals;
         let closed = self.take_settings_if(|(_, panel)| !visuals.is_enabled(panel.kind()));
         if let Some((id, _)) = closed {
             return window::close(id);

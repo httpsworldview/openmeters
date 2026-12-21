@@ -136,10 +136,11 @@ impl UiApp {
             audio,
             settings_handle,
         } = config;
-        let data = settings_handle.borrow().data.clone();
+        let settings = settings_handle.borrow();
+        let data = &settings.data;
         let mut manager = VisualManager::default();
         manager.apply_visual_settings(&data.visuals, None);
-        manager.apply_palettes(settings_handle.borrow().theme(), None);
+        manager.apply_palettes(&settings.theme, None);
         let visuals_page = VisualsPage::new(settings_handle.clone());
         let visual_manager = Rc::new(RefCell::new(manager));
         let reader = audio
@@ -153,7 +154,7 @@ impl UiApp {
         let capture_changes = capture.changes();
         let config_page = ConfigPage::new(capture, settings_handle.clone());
         // Outputs are announced after startup, and a bar waits for the first.
-        let (main_window, open_task) = open_main_window(&data, use_layershell, false);
+        let (main_window, open_task) = open_main_window(data, use_layershell, false);
         let frames = RefCell::new(FrameCoordinator::new(meter_engine, data.visual_frame_rate));
         let mut app = Self {
             config_page,
@@ -162,7 +163,7 @@ impl UiApp {
             frames,
             audio_wake,
             capture_changes,
-            settings_handle,
+            settings_handle: settings_handle.clone(),
             config_window: None,
             bar_resize_state: None,
             rendering_paused: false,
@@ -176,7 +177,7 @@ impl UiApp {
             exit_warning_until: None,
             held_shortcut: None,
         };
-        let restore_popouts = app.sync_visual_windows(&data, &data);
+        let restore_popouts = app.sync_visual_windows(data, data);
         (app, Task::batch([open_task, restore_popouts]))
     }
 

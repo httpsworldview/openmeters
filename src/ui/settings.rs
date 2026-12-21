@@ -134,7 +134,7 @@ macro_rules! settings_modules {
             pub(in crate::ui) fn open(kind: VisualKind, settings: &SettingsHandle) -> Self {
                 let settings = settings.borrow();
                 let mut palette = PaletteEditor::new(Palette::for_kind(kind));
-                if let Some(stored) = settings.theme().palettes.get(&kind) {
+                if let Some(stored) = settings.theme.palettes.get(&kind) {
                     palette.load(stored);
                 }
                 match settings.data.visuals.config(kind) {
@@ -373,7 +373,7 @@ mod tests {
             |message| pane.handle(SettingsMessage::Waveform(message), &manager, &settings);
         let theme = || {
             let settings = settings.borrow();
-            let palette = settings.theme().palettes.get(&VisualKind::Waveform);
+            let palette = settings.theme.palettes.get(&VisualKind::Waveform);
             palette.cloned()
         };
         send(Palette(Select(Some(0))));
@@ -381,7 +381,7 @@ mod tests {
             send(Palette(Adjust(Alpha(alpha))));
         }
         send(Palette(Commit));
-        assert_eq!(settings.borrow().active_theme(), None);
+        assert_eq!(settings.borrow().data.theme, None);
         send(Palette(Adjust(Alpha(0.5))));
         send(Palette(EditHex(Some("#123".into()))));
         assert!(theme().is_none());
@@ -403,7 +403,7 @@ mod tests {
         let config = || {
             let settings = settings.borrow();
             let kind = VisualKind::Spectrum;
-            let palette = settings.theme().palettes.get(&kind).cloned();
+            let palette = settings.theme.palettes.get(&kind).cloned();
             (settings.data.visuals.config(kind), palette)
         };
         let before = config();

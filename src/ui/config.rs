@@ -81,22 +81,32 @@ pub struct ConfigPage {
     pub(super) window_themes: [iced::Theme; 3],
 }
 
+fn load_background(settings: &SettingsHandle, palette: &mut PaletteEditor) -> [iced::Theme; 3] {
+    let background = settings
+        .borrow()
+        .theme
+        .background
+        .map_or(theme::BG_BASE, Color::from);
+    palette.set_colors([background]);
+    theme::window_themes(background)
+}
+
 impl ConfigPage {
     pub fn new(capture: CaptureControl, settings: SettingsHandle) -> Self {
-        let theme_choices = settings.borrow().themes();
-        let mut page = Self {
+        let theme_choices = settings.themes();
+        let mut bg_palette = PaletteEditor::new(theme::background::PALETTE);
+        let window_themes = load_background(&settings, &mut bg_palette);
+        Self {
             capture,
             capture_view: None,
             settings,
             disclosure: Disclosure::default(),
-            bg_palette: PaletteEditor::new(theme::background::PALETTE),
+            bg_palette,
             scroll: ScrollGlow::default(),
             theme_choices,
             save_theme_name: String::new(),
-            window_themes: theme::window_themes(theme::BG_BASE),
-        };
-        page.show_background();
-        page
+            window_themes,
+        }
     }
 
     /// The page outlives its window, so closing it commits unfinished edits.
@@ -268,7 +278,7 @@ impl ConfigPage {
     }
 
     fn render_appearance_card(&self) -> Element<'_, ConfigMessage> {
-        let active = self.settings.borrow().active_theme().cloned();
+        let active = self.settings.borrow().data.theme.clone();
         let summary = || {
             let name = active.as_ref().map_or(BUILTIN_THEME, ThemeName::as_str);
             [chip(name.to_owned()), self.bg_palette.preview()]
@@ -310,14 +320,11 @@ impl ConfigPage {
     }
 
     pub(in crate::ui) fn show_background(&mut self) {
-        let background = self.settings.borrow().theme().background;
-        let background = background.map_or(theme::BG_BASE, Color::from);
-        self.bg_palette.set_colors([background]);
-        self.window_themes = theme::window_themes(background);
+        self.window_themes = load_background(&self.settings, &mut self.bg_palette);
     }
 
     pub(in crate::ui) fn refresh_theme_choices(&mut self) {
-        self.theme_choices = self.settings.borrow().themes();
+        self.theme_choices = self.settings.themes();
     }
 
     fn render_bar_card(&self, outputs: &BarOutputs) -> Element<'_, ConfigMessage> {
