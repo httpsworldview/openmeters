@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Maika Namuo
 
 use crate::dsp::{AudioFormat, ChannelLayout, MAX_AUDIO_CHANNELS, SampleRate};
-use crate::util::{Notifier, audio::flush_denormal_f32, unpoison};
+use crate::util::{Notifier, audio::flush_denormal_f32, set_if_changed, unpoison};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use std::io::Read;
 use std::ops::Range;
@@ -78,35 +78,22 @@ enum IngestState {
     Active,
 }
 
-struct Shared {
-    epoch: Instant,
-    streaming: AtomicBool,
-    format: RwLock<AudioFormat>,
-    fault_epoch: AtomicU64,
-    activity_epoch: AtomicU64,
-    ingest: AtomicU8,
-    pending_signal: AtomicBool,
-    waker: Notifier,
-    reconnects: AtomicU64,
-    callback_ns: AtomicU64,
+crate::macros::default_struct! {
+    struct Shared {
+        epoch: Instant = Instant::now(),
+        streaming: AtomicBool,
+        format: RwLock<AudioFormat> = RwLock::new(AudioFormat::fallback(2, SampleRate::DEFAULT)),
+        fault_epoch: AtomicU64,
+        activity_epoch: AtomicU64,
+        ingest: AtomicU8 = AtomicU8::new(IngestState::Active as u8),
+        pending_signal: AtomicBool,
+        waker: Notifier,
+        reconnects: AtomicU64,
+        callback_ns: AtomicU64,
+    }
 }
 
 impl Shared {
-    fn new() -> Self {
-        Self {
-            epoch: Instant::now(),
-            streaming: AtomicBool::new(false),
-            format: RwLock::new(AudioFormat::fallback(2, SampleRate::DEFAULT)),
-            fault_epoch: AtomicU64::new(0),
-            activity_epoch: AtomicU64::new(0),
-            ingest: AtomicU8::new(IngestState::Active as u8),
-            pending_signal: AtomicBool::new(false),
-            waker: Notifier::default(),
-            reconnects: AtomicU64::new(0),
-            callback_ns: AtomicU64::new(0),
-        }
-    }
-
     fn ns_at(&self, at: Instant) -> u64 {
         nanos(at.saturating_duration_since(self.epoch))
     }
@@ -205,14 +192,14 @@ fn sanitize_pcm(mut sample: f32) -> f32 {
     sample
 }
 
-fn pcm_has_signal(bytes: &[u8], chunk: &PcmChunk) -> bool {
-    let mut source = Read::chain(&bytes[chunk.head.clone()], &bytes[chunk.tail.clone()]);
-    let mut raw = [0; 4];
-    std::iter::from_fn(|| {
-        source.read_exact(&mut raw).ok()?;
-        Some(f32::from_ne_bytes(raw))
-    })
-    .any(|sample| sanitize_pcm(sample) != 0.0)
+fn pcm_has_signal(mut source: impl Read) -> bool {
+    let mut raw = [0; size_of::<f32>()];
+    while source.read_exact(&mut raw).is_ok() {
+        if sanitize_pcm(f32::from_ne_bytes(raw)) != 0.0 {
+            return true;
+        }
+    }
+    false
 }
 
 struct Packet {
@@ -288,8 +275,7 @@ impl CaptureWriter {
     pub(super) fn set_status(&mut self, status: StreamStatus) {
         let streaming = status == StreamStatus::Streaming;
         if !streaming {
-            self.drop_stale_pending();
-            self.flush_pending();
+            self.finish_packet();
         }
         self.status = status;
         self.shared.streaming.store(streaming, Ordering::Release);
@@ -299,9 +285,13 @@ impl CaptureWriter {
         self.status
     }
 
-    pub(super) fn clear_format(&mut self) {
+    fn finish_packet(&mut self) {
         self.drop_stale_pending();
         self.flush_pending();
+    }
+
+    pub(super) fn clear_format(&mut self) {
+        self.finish_packet();
         self.format = None;
         self.pool.clear();
     }
@@ -317,8 +307,7 @@ impl CaptureWriter {
     }
 
     pub(super) fn set_format(&mut self, format: AudioFormat) -> AudioFormat {
-        self.drop_stale_pending();
-        self.flush_pending();
+        self.finish_packet();
         let format = self.publish_format(format);
         if self.format.replace(format) != Some(format) {
             self.pool
@@ -352,10 +341,11 @@ impl CaptureWriter {
 
     pub(super) fn push_pcm(&mut self, bytes: &[u8], chunk: &PcmChunk) {
         let Some(format) = self.format else { return };
+        let source = || Read::chain(&bytes[chunk.head.clone()], &bytes[chunk.tail.clone()]);
         let mut wake = false;
         loop {
             let dormant = self.shared.ingest() == IngestState::Dormant;
-            let mut signal = dormant && pcm_has_signal(bytes, chunk);
+            let mut signal = dormant && pcm_has_signal(source());
             if dormant && !signal {
                 self.push_frames(format, chunk.frames, true, |samples| samples.fill(0.0));
                 return;
@@ -364,10 +354,9 @@ impl CaptureWriter {
             wake |= signal && self.shared.wake_ingestion();
 
             let previous_timing = self.previous_timing.clone();
-            let mut source = Read::chain(&bytes[chunk.head.clone()], &bytes[chunk.tail.clone()]);
+            let mut pcm = source();
             let accepted = self.push_frames(format, chunk.frames, true, |samples| {
-                source
-                    .read_exact(bytemuck::cast_slice_mut(samples))
+                pcm.read_exact(bytemuck::cast_slice_mut(samples))
                     .expect("valid PCM bounds");
                 for sample in samples {
                     *sample = sanitize_pcm(*sample);
@@ -386,8 +375,7 @@ impl CaptureWriter {
                 return;
             }
 
-            signal |= pcm_has_signal(bytes, chunk);
-            wake |= signal && self.shared.wake_ingestion();
+            wake |= (signal || pcm_has_signal(source())) && self.shared.wake_ingestion();
             if self.shared.ingest() != IngestState::Active {
                 return;
             }
@@ -416,8 +404,8 @@ impl CaptureWriter {
         }
         let packet_frames = packet_frame_limit(format.rate()) as u64;
         let mut offset = 0;
+        let mut block_start = start;
         while offset < frames {
-            let block_start = start + scale(end - start, offset, frames);
             let Some(packet) = self.start_packet(pcm, format, block_start) else {
                 self.overflow();
                 return true;
@@ -430,7 +418,8 @@ impl CaptureWriter {
             }
             offset += count;
             packet.frames += count;
-            packet.timeline.end = start + scale(end - start, offset, frames);
+            block_start = start + scale(end - start, offset, frames);
+            packet.timeline.end = block_start;
             if packet.frames == packet_frames && !self.flush_pending() {
                 return true;
             }
@@ -452,8 +441,7 @@ impl CaptureWriter {
 
     fn accepting(&mut self) -> bool {
         let epoch = self.shared.activity_epoch.load(Ordering::Acquire);
-        let changed = self.activity_epoch != epoch;
-        self.activity_epoch = epoch;
+        let changed = set_if_changed(&mut self.activity_epoch, epoch);
         if changed {
             self.discard_pending();
         }
@@ -633,29 +621,26 @@ impl AudioReader {
             return;
         }
 
+        self.fill_idle(now_ns, &mut consume);
+    }
+
+    fn fill_idle(&mut self, now_ns: u64, consume: &mut impl FnMut(CapturedSpan<'_>)) {
         let format = self.shared.format();
-        let streaming = self.shared.streaming.load(Ordering::Acquire);
-        if !streaming {
-            self.align_next_packet = true;
-        }
-        let target = now_ns.saturating_sub(if streaming {
+        let target = if self.shared.streaming.load(Ordering::Acquire) {
             let callback = self.shared.callback_ns.load(Ordering::Relaxed);
-            idle_watchdog_ns(format.rate(), callback)
+            now_ns.saturating_sub(idle_watchdog_ns(format.rate(), callback))
         } else {
-            0
-        });
+            self.align_next_packet = true;
+            now_ns
+        };
         if format.generation == 0 {
             self.cursor = target;
-            return;
-        }
-        if target > self.cursor {
-            self.switch(format, &mut consume);
+        } else if target > self.cursor {
+            self.switch(format, consume);
             let frames = ns_frames(target - self.cursor, format.rate());
-            if frames > 0 {
-                self.cursor = self.cursor.saturating_add(frames_ns(frames, format.rate()));
-                self.align_next_packet = true;
-                consume(CapturedSpan::Silence { frames, format });
-            }
+            self.cursor = self.cursor.saturating_add(frames_ns(frames, format.rate()));
+            self.align_next_packet |= frames > 0;
+            self.silence(frames, consume);
         }
     }
 
@@ -687,7 +672,6 @@ impl AudioReader {
         ) {
             return state == dormant;
         }
-        self.dormant = true;
         // With the writer's fence after each push: it sees the sleep, or this sees its packet.
         fence(Ordering::SeqCst);
         if self.shared.pending_signal.load(Ordering::SeqCst)
@@ -752,25 +736,23 @@ impl AudioReader {
         .min(frames);
         self.cursor = self.cursor.max(timeline.end);
 
-        if gap > 0 {
-            self.flush(consume);
-            consume(CapturedSpan::Silence {
-                frames: gap,
-                format,
-            });
-        }
+        self.silence(gap, consume);
         if let Some(samples) = samples {
-            if skip < frames {
-                let from = skip as usize * format.channels();
-                self.scratch
-                    .extend_from_slice(&samples[from..frames as usize * format.channels()]);
-            }
+            let channels = format.channels();
+            self.scratch
+                .extend_from_slice(&samples[skip as usize * channels..frames as usize * channels]);
             self.recycle(Some(samples));
-        } else if skip < frames {
+        } else {
+            self.silence(frames - skip, consume);
+        }
+    }
+
+    fn silence(&mut self, frames: u64, consume: &mut impl FnMut(CapturedSpan<'_>)) {
+        if frames > 0 {
             self.flush(consume);
             consume(CapturedSpan::Silence {
-                frames: frames - skip,
-                format,
+                frames,
+                format: self.format,
             });
         }
     }
@@ -824,7 +806,7 @@ pub(super) fn channel() -> (CaptureWriter, AudioReader) {
 }
 
 fn channel_with_capacity(capacity: usize) -> (CaptureWriter, AudioReader) {
-    let shared = Arc::new(Shared::new());
+    let shared = Arc::<Shared>::default();
     let (producer, consumer) = RingBuffer::new(capacity);
     let (recycler, recycled) = RingBuffer::new(capacity + 1);
     let format = shared.format();

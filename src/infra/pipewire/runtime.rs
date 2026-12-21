@@ -181,27 +181,11 @@ fn run_session(
     } else {
         context.connect_rc(None)?
     };
-    let registry = core.get_registry_rc()?;
-    let graph = Rc::new(RefCell::new(Graph::default()));
-    let dirty = Rc::new(Cell::new(true));
-
-    let registry_context = RegistryContext {
-        registry: registry.clone(),
-        updates: GraphUpdates {
-            graph: Rc::clone(&graph),
-            dirty: Rc::clone(&dirty),
-        },
-        bound: Rc::default(),
+    let updates = GraphUpdates {
+        graph: Rc::default(),
+        dirty: Rc::new(Cell::new(true)),
     };
-    let _registry_listener = {
-        let added = registry_context.clone();
-        let removed = registry_context;
-        registry
-            .add_listener_local()
-            .global(move |global| added.add(global))
-            .global_remove(move |id| removed.remove(id))
-            .register()
-    };
+    let _registry_listener = RegistryContext::listen(core.get_registry_rc()?, updates.clone());
 
     let synced = Rc::new(Cell::new(false));
     let fatal: Rc<RefCell<Option<String>>> = Rc::default();
@@ -231,7 +215,7 @@ fn run_session(
             .register()
     };
 
-    let mut capture = CaptureState::new(core, Rc::clone(writer), dirty);
+    let mut capture = CaptureState::new(core, Rc::clone(writer), updates.dirty);
     let mut errors = 0u32;
 
     info!("[pipewire] backend session starting");
@@ -256,11 +240,11 @@ fn run_session(
 
         for command in queued(commands) {
             match command {
-                Command::Configure(next) if *config != next => {
-                    *config = next;
-                    capture.configuration_changed();
+                Command::Configure(next) => {
+                    if set_if_changed(config, next) {
+                        capture.configuration_changed();
+                    }
                 }
-                Command::Configure(_) => {}
                 Command::Shutdown => return Ok(()),
             }
         }
@@ -269,7 +253,7 @@ fn run_session(
         }
         public.set_alive(true);
 
-        capture.reconcile(&graph, config, public, Instant::now());
+        capture.reconcile(&updates.graph, config, public, Instant::now());
     }
 }
 
@@ -346,13 +330,12 @@ impl CaptureState {
         }
         self.dirty.set(false);
         let plan = policy::plan(&graph.borrow(), config, self.tap.node_id());
-        if plan.truncated > 0 && plan.truncated != self.reported_truncation {
+        if set_if_changed(&mut self.reported_truncation, plan.truncated) && plan.truncated > 0 {
             warn!(
                 "[capture] source layout truncated {} channel(s)",
                 plan.truncated
             );
         }
-        self.reported_truncation = plan.truncated;
 
         if self.tap.config() != Some(&plan.stream) {
             self.owned_links.clear();
@@ -366,17 +349,12 @@ impl CaptureState {
         }
 
         let graph = graph.borrow();
-        let desired = self
-            .tap
-            .node_id()
+        let tap_id = self.tap.node_id();
+        let desired = tap_id
             .and_then(|id| graph.node(id))
             .map_or_default(|tap| policy::desired_links(&graph, &plan, tap));
         self.owned_links.apply(desired, now);
-        let view = graph.view(
-            self.tap.node_id(),
-            config.device.as_deref(),
-            self.tap.sample_rate(),
-        );
+        let view = graph.view(tap_id, config.device.as_deref(), self.tap.sample_rate());
         if let Some(selected) = &view.selected_device
             && config.device.as_deref() != Some(selected)
         {
@@ -478,7 +456,7 @@ impl OwnedLinks {
         let fail = {
             let (state, dirty) = (Rc::clone(&state), Rc::clone(&self.dirty));
             let backoff = Rc::clone(&self.backoff);
-            Rc::new(move |reason: Option<&str>| {
+            move |reason: Option<&str>| {
                 state.set(OwnedLinkState::Failed);
                 dirty.set(true);
                 let now = Instant::now();
@@ -497,10 +475,10 @@ impl OwnedLinks {
                     None => debug!("[pipewire] link removed {spec:?}"),
                     Some(_) => {}
                 }
-            })
+            }
         };
         let (listener_state, dirty) = (Rc::clone(&state), Rc::clone(&self.dirty));
-        let on_error = Rc::clone(&fail);
+        let on_error = fail.clone();
         let listener = link
             .add_listener_local()
             .info(move |info| match info.state() {
@@ -540,16 +518,29 @@ impl GraphUpdates {
     }
 }
 
-#[derive(Clone)]
 struct RegistryContext {
-    registry: RegistryRc,
-    updates: GraphUpdates,
     // Each bound global's (listener, proxy). Dropping a removed global's proxy frees it, so
     // the listener goes first to prevent UAF.
-    bound: Rc<RefCell<HashMap<u32, Box<dyn Any>>>>,
+    bound: RefCell<HashMap<u32, Box<dyn Any>>>,
+    updates: GraphUpdates,
+    registry: RegistryRc,
 }
 
 impl RegistryContext {
+    fn listen(registry: RegistryRc, updates: GraphUpdates) -> pw::registry::Listener {
+        let added = Rc::new(Self {
+            bound: RefCell::default(),
+            updates,
+            registry: registry.clone(),
+        });
+        let removed = Rc::clone(&added);
+        registry
+            .add_listener_local()
+            .global(move |global| added.add(global))
+            .global_remove(move |id| removed.remove(id))
+            .register()
+    }
+
     fn add(&self, global: &GlobalObject<&DictRef>) {
         let updates = &self.updates;
         match global.type_ {
@@ -584,8 +575,9 @@ impl RegistryContext {
         match self.registry.bind::<P, _>(global) {
             Ok(proxy) => {
                 let listener = listen(&proxy, self.updates.clone());
-                let bound: Box<dyn Any> = Box::new((listener, proxy));
-                self.bound.borrow_mut().insert(global.id, bound);
+                self.bound
+                    .borrow_mut()
+                    .insert(global.id, Box::new((listener, proxy)));
             }
             Err(err) => warn!(
                 "[pipewire] failed to bind {} {}: {err}",

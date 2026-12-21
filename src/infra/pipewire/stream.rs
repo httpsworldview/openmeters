@@ -37,7 +37,7 @@ pub(super) struct TapStream {
     core: pw::core::CoreRc,
     writer: Rc<RefCell<CaptureWriter>>,
     dirty: Rc<Cell<bool>>,
-    active: Option<(Session, StreamConfig)>,
+    active: Option<Session>,
 }
 
 impl TapStream {
@@ -61,19 +61,18 @@ impl TapStream {
         writer.publish_layout(config.layout);
         writer.set_status(StreamStatus::Starting);
         drop(writer);
-        let session = Session::new(self, &config)?;
+        self.active = Some(Session::new(self, config)?);
         self.writer.borrow().mark_reconnect();
-        self.active = Some((session, config));
         Ok(())
     }
 
     pub(super) fn node_id(&self) -> Option<u32> {
-        let id = self.active.as_ref()?.0.stream.node_id();
+        let id = self.active.as_ref()?.stream.node_id();
         (id != pw::constants::ID_ANY).then_some(id)
     }
 
     pub(super) fn config(&self) -> Option<&StreamConfig> {
-        self.active.as_ref().map(|(_, config)| config)
+        Some(&self.active.as_ref()?.config)
     }
 
     pub(super) fn status(&self) -> Option<StreamStatus> {
@@ -93,10 +92,11 @@ impl TapStream {
 struct Session {
     _listener: pw::stream::StreamListener<Rc<RefCell<CaptureWriter>>>,
     stream: pw::stream::StreamRc,
+    config: StreamConfig,
 }
 
 impl Session {
-    fn new(tap: &TapStream, config: &StreamConfig) -> Result<Self, DynError> {
+    fn new(tap: &TapStream, config: StreamConfig) -> Result<Self, DynError> {
         let boolean = |value| if value { "true" } else { "false" };
         let mut props = properties! {
             *pw::keys::MEDIA_CLASS => "Stream/Input/Audio",
@@ -146,7 +146,7 @@ impl Session {
                     return;
                 }
                 format_dirty.set(true);
-                handle_format_change(writer, param);
+                handle_format_change(&mut writer.borrow_mut(), param);
             })
             .process(|stream, writer| process(stream, &mut writer.borrow_mut()))
             .register()?;
@@ -159,24 +159,26 @@ impl Session {
         Ok(Self {
             _listener: listener,
             stream,
+            config,
         })
     }
 }
 
-fn handle_format_change(writer: &RefCell<CaptureWriter>, param: Option<&Pod>) {
-    let mut writer = writer.borrow_mut();
+fn handle_format_change(writer: &mut CaptureWriter, param: Option<&Pod>) {
     let Some(param) = param else {
         writer.clear_format();
         return;
     };
     let mut info = spa::param::audio::AudioInfoRaw::new();
-    let parsed = info.parse(param).is_ok() && info.format() == NATIVE_F32;
-    let negotiated = info.position();
-    let positions = std::array::from_fn(|index| ChannelPosition::from_spa_id(negotiated[index]));
-    let format = parsed
-        .then(|| SampleRate::new(info.rate()))
-        .flatten()
-        .and_then(|rate| AudioFormat::new(info.channels() as usize, rate, positions));
+    let format = info.parse(param).ok().and_then(|_| {
+        if info.format() != NATIVE_F32 {
+            return None;
+        }
+        let rate = SampleRate::new(info.rate())?;
+        let negotiated = info.position();
+        let positions = std::array::from_fn(|i| ChannelPosition::from_spa_id(negotiated[i]));
+        AudioFormat::new(info.channels() as usize, rate, positions)
+    });
     let Some(format) = format else {
         writer.clear_format();
         writer.set_status(StreamStatus::Failed);
