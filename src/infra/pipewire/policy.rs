@@ -5,7 +5,7 @@ use super::graph::{Graph, Node, NodeKind, Port};
 use super::stream::StreamConfig;
 use crate::domain::routing::{CaptureConfig, CaptureMode};
 use crate::dsp::{ChannelLayout, ChannelPosition, MAX_AUDIO_CHANNELS};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct LinkSpec {
@@ -22,62 +22,59 @@ pub(super) struct Plan {
 }
 
 pub(super) fn plan(graph: &Graph, config: &CaptureConfig, tap_id: Option<u32>) -> Plan {
-    let (layout, target, passive, sources, truncated) = match config.mode {
+    let mut plan = Plan {
+        stream: StreamConfig {
+            layout: initial_layout(config.mode),
+            target: None,
+            passive: true,
+        },
+        sources: Vec::new(),
+        truncated: 0,
+    };
+    match config.mode {
         CaptureMode::Applications => {
-            let sources: Vec<_> = graph
-                .nodes()
-                .filter(|node| node.kind == NodeKind::Playback)
-                .filter(|node| graph.external_routes(node.id, tap_id).next().is_some())
-                .filter(|node| {
-                    node.identity
-                        .as_ref()
-                        .is_some_and(|identity| !config.disabled_streams.contains(identity))
-                })
-                .collect();
-            let truncated = sources
-                .iter()
-                .map(|source| graph.output_ports(source).len())
-                .map(|ports| ports.saturating_sub(MAX_AUDIO_CHANNELS))
-                .sum();
-            (
-                ChannelLayout::SURROUND,
-                None,
-                true,
-                sources.into_iter().map(|node| node.id).collect(),
-                truncated,
-            )
-        }
-        CaptureMode::Device => {
-            let device = config
-                .device
-                .as_deref()
-                .map_or_else(|| graph.default_sink(), |token| graph.find_device(token));
-            if let Some(device) = device {
-                let ports = graph.output_ports(device);
-                let truncated = ports.len().saturating_sub(MAX_AUDIO_CHANNELS);
-                let layout = port_layout(&ports).unwrap_or(ChannelLayout::STEREO);
-                let target = device
-                    .serial
-                    .filter(|_| matches!(device.kind, NodeKind::Sink | NodeKind::Source));
-                let (passive, sources) = if target.is_some() {
-                    (device.kind == NodeKind::Sink, Vec::new())
-                } else {
-                    (ports.iter().all(|port| port.monitor), vec![device.id])
-                };
-                (layout, target, passive, sources, truncated)
-            } else {
-                (ChannelLayout::STEREO, None, true, Vec::new(), 0)
+            for node in graph.nodes() {
+                if let Some(identity) = node.playback_identity()
+                    && config.stream_enabled(identity)
+                    && graph.external_routes(node.id, tap_id).next().is_some()
+                {
+                    plan.sources.push(node.id);
+                    plan.truncated += graph
+                        .output_ports(node)
+                        .len()
+                        .saturating_sub(MAX_AUDIO_CHANNELS);
+                }
             }
         }
-    };
-    Plan {
-        stream: StreamConfig {
-            layout,
-            target,
-            passive,
-        },
-        sources,
-        truncated,
+        CaptureMode::Device => {
+            let Some(device) = config
+                .device
+                .as_deref()
+                .map_or_else(|| graph.default_sink(), |token| graph.find_device(token))
+            else {
+                return plan;
+            };
+            let ports = graph.output_ports(device);
+            plan.truncated = ports.len().saturating_sub(MAX_AUDIO_CHANNELS);
+            plan.stream.layout = port_layout(&ports).unwrap_or(plan.stream.layout);
+            plan.stream.target = device
+                .serial
+                .filter(|_| matches!(device.kind, NodeKind::Sink | NodeKind::Source));
+            if plan.stream.target.is_some() {
+                plan.stream.passive = device.kind == NodeKind::Sink;
+            } else {
+                plan.sources.push(device.id);
+                plan.stream.passive = ports.iter().all(|port| port.monitor);
+            }
+        }
+    }
+    plan
+}
+
+pub(super) fn initial_layout(mode: CaptureMode) -> ChannelLayout {
+    match mode {
+        CaptureMode::Applications => ChannelLayout::SURROUND,
+        CaptureMode::Device => ChannelLayout::STEREO,
     }
 }
 
@@ -90,44 +87,52 @@ fn port_layout(ports: &[&Port]) -> Option<ChannelLayout> {
     ChannelLayout::new(ports.len().min(MAX_AUDIO_CHANNELS), positions)
 }
 
+fn tap_inputs(ports: &[&Port], layout: &[ChannelPosition]) -> Option<Vec<u32>> {
+    let mut targets = Vec::with_capacity(layout.len());
+    for (ordinal, &channel) in layout.iter().enumerate() {
+        let matching = ports.iter().filter(|port| port.channel == channel);
+        let input = matching
+            .chain(ports.get(ordinal))
+            .chain(ports)
+            .map(|port| port.global_id)
+            .find(|id| !targets.contains(id))?;
+        targets.push(input);
+    }
+    Some(targets)
+}
+
+fn speaker_roles(layout: ChannelLayout) -> [ChannelPosition; MAX_AUDIO_CHANNELS] {
+    use ChannelPosition::*;
+    let mut positions = [Unknown; MAX_AUDIO_CHANNELS];
+    let mut aux_count = 0;
+    for (position, &channel) in positions.iter_mut().zip(layout.positions()) {
+        *position = channel;
+        if let Aux(index) = channel {
+            aux_count = aux_count.max(usize::from(index) + 1);
+        }
+    }
+    let aux = ChannelPosition::fallback(aux_count);
+    for position in &mut positions {
+        if let Aux(index) = *position {
+            *position = match aux.get(usize::from(index)) {
+                Some(Mono) => FrontLeft,
+                Some(&role) => role,
+                None => Unknown,
+            };
+        }
+    }
+    ChannelPosition::resolve_surrounds(&mut positions);
+    positions
+}
+
 pub(super) fn desired_links(graph: &Graph, plan: &Plan, tap: &Node) -> BTreeSet<LinkSpec> {
+    use ChannelPosition::*;
     if plan.sources.is_empty() {
         return BTreeSet::new();
     }
-    let tap_ports = graph.input_ports(tap);
-    let mut claimed = HashSet::new();
     let tap_layout = plan.stream.layout.positions();
-    let Some(targets) = tap_layout
-        .iter()
-        .enumerate()
-        .map(|(ordinal, channel)| {
-            tap_ports
-                .iter()
-                .copied()
-                .find(|port| port.channel == *channel && claimed.insert(port.global_id))
-                .or_else(|| {
-                    tap_ports
-                        .get(ordinal)
-                        .copied()
-                        .filter(|port| claimed.insert(port.global_id))
-                })
-                .or_else(|| {
-                    tap_ports
-                        .iter()
-                        .copied()
-                        .find(|port| claimed.insert(port.global_id))
-                })
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
+    let Some(targets) = tap_inputs(&graph.input_ports(tap), tap_layout) else {
         return BTreeSet::new();
-    };
-
-    let target_for = |channel: ChannelPosition| {
-        tap_layout
-            .iter()
-            .position(|candidate| *candidate == channel)
-            .map(|index| targets[index])
     };
 
     let mut links = BTreeSet::new();
@@ -136,65 +141,36 @@ pub(super) fn desired_links(graph: &Graph, plan: &Plan, tap: &Node) -> BTreeSet<
         let Some(layout) = port_layout(&ports) else {
             continue;
         };
+        let link = |output: &Port, input_port| LinkSpec {
+            output_node: source.id,
+            output_port: output.global_id,
+            input_node: tap.id,
+            input_port,
+        };
         // Preserve exact port identities before inferring AUX speaker roles.
         if layout == plan.stream.layout {
-            links.extend(
-                ports
-                    .into_iter()
-                    .zip(&targets)
-                    .map(|(output, input)| link(source, output, tap, input)),
-            );
+            for (output, &input) in ports.into_iter().zip(&targets) {
+                links.insert(link(output, input));
+            }
             continue;
         }
-        let mut positions = layout.positions().to_vec();
-        let aux_channels = positions
-            .iter()
-            .filter_map(|channel| match channel {
-                ChannelPosition::Aux(index) => Some(*index as usize + 1),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
-        let aux_layout = ChannelPosition::fallback(aux_channels);
-        for channel in &mut positions {
-            if let ChannelPosition::Aux(index) = *channel {
-                *channel = match aux_layout.get(index as usize).copied() {
-                    Some(ChannelPosition::Mono) => ChannelPosition::FrontLeft,
-                    channel => channel.unwrap_or_default(),
-                };
-            }
-        }
-        ChannelPosition::resolve_surrounds(&mut positions);
-        for (output, &channel) in ports.into_iter().zip(&positions) {
+        for (output, channel) in ports.into_iter().zip(speaker_roles(layout)) {
             // The tap's 7.1 layout lacks these, so fold them into its nearest speakers.
-            let remixed = match channel {
-                ChannelPosition::Mono => [
-                    Some(ChannelPosition::FrontLeft),
-                    Some(ChannelPosition::FrontRight),
-                ],
-                ChannelPosition::RearCenter => [
-                    Some(ChannelPosition::RearLeft),
-                    Some(ChannelPosition::RearRight),
-                ],
-                ChannelPosition::FrontLeftCenter => [Some(ChannelPosition::FrontLeft), None],
-                ChannelPosition::FrontRightCenter => [Some(ChannelPosition::FrontRight), None],
-                channel => [Some(channel), None],
+            let remixed: &[_] = match channel {
+                Mono => &[FrontLeft, FrontRight],
+                RearCenter => &[RearLeft, RearRight],
+                FrontLeftCenter => &[FrontLeft],
+                FrontRightCenter => &[FrontRight],
+                _ => std::slice::from_ref(&channel),
             };
-            for target in remixed.into_iter().flatten().filter_map(target_for) {
-                links.insert(link(source, output, tap, target));
+            for role in remixed {
+                if let Some(index) = tap_layout.iter().position(|p| p == role) {
+                    links.insert(link(output, targets[index]));
+                }
             }
         }
     }
     links
-}
-
-fn link(source: &Node, output: &Port, tap: &Node, input: &Port) -> LinkSpec {
-    LinkSpec {
-        output_node: source.id,
-        output_port: output.global_id,
-        input_node: tap.id,
-        input_port: input.global_id,
-    }
 }
 
 #[cfg(test)]

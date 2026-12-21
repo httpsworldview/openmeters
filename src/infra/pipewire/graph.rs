@@ -160,16 +160,18 @@ impl Node {
             .unwrap_or_else(|| Arc::from(format!("{NODE_TOKEN_PREFIX}{}", self.id)))
     }
 
-    pub(super) fn application(&self) -> Option<ApplicationView> {
-        let identity = self.identity.as_ref()?;
-        (self.kind == NodeKind::Playback).then(|| ApplicationView {
+    pub(super) fn playback_identity(&self) -> Option<&StreamIdentity> {
+        self.identity
+            .as_ref()
+            .filter(|_| self.kind == NodeKind::Playback)
+    }
+
+    fn application(&self) -> Option<ApplicationView> {
+        let identity = self.playback_identity()?;
+        let label = self.application_name.as_ref().or(self.description.as_ref());
+        Some(ApplicationView {
             identity: identity.clone(),
-            label: self
-                .application_name
-                .as_ref()
-                .or(self.description.as_ref())
-                .unwrap_or(&identity.0)
-                .clone(),
+            label: Arc::clone(label.unwrap_or(&identity.0)),
             active: false,
         })
     }
@@ -263,6 +265,10 @@ impl Graph {
         self.nodes.values()
     }
 
+    fn devices(&self) -> impl Iterator<Item = &Node> {
+        self.nodes().filter(|node| node.device)
+    }
+
     pub(super) fn output_ports(&self, node: &Node) -> Vec<&Port> {
         self.ports_in(node.id, Direction::Output, node.kind == NodeKind::Sink)
     }
@@ -285,7 +291,11 @@ impl Graph {
     }
 
     pub(super) fn upsert_node(&mut self, node: Node) {
-        self.remember_application(&node);
+        if let Some(client) = node.client_id
+            && let Some(application) = node.application()
+        {
+            merge_application(self.remembered_apps.entry(client).or_default(), application);
+        }
         self.nodes.insert(node.id, node);
         self.reconcile_targets();
     }
@@ -359,14 +369,14 @@ impl Graph {
     }
 
     pub(super) fn find_device(&self, token: &str) -> Option<&Node> {
-        let candidates = || self.nodes.values().filter(|node| node.device);
-        let named = |name: Option<&str>| name.is_some_and(|name| name.eq_ignore_ascii_case(token));
-        let token_id = parse_after(token, NODE_TOKEN_PREFIX);
-        candidates()
-            .find(|node| named(node.name.as_deref()))
+        let named = |name: &str| name.eq_ignore_ascii_case(token);
+        self.devices()
+            .find(|node| node.name.as_deref().is_some_and(named))
             .or_else(|| {
-                candidates()
-                    .find(|node| named(node.description.as_deref()) || token_id == Some(node.id))
+                let id = parse_after(token, NODE_TOKEN_PREFIX);
+                self.devices().find(|node| {
+                    node.description.as_deref().is_some_and(named) || id == Some(node.id)
+                })
             })
     }
 
@@ -386,21 +396,19 @@ impl Graph {
         selected_device: Option<&str>,
         sample_rate: Option<SampleRate>,
     ) -> CaptureView {
-        let mut applications: HashMap<StreamIdentity, ApplicationView> = HashMap::new();
+        let mut applications = HashMap::new();
         let remembered = self
             .clients
             .iter()
             .filter_map(|client| self.remembered_apps.get(client))
             .flat_map(HashMap::values)
             .cloned();
-        let live = self.nodes.values().filter_map(|node| {
-            let application = node.application()?;
-            Some(ApplicationView {
-                active: self
-                    .external_routes(node.id, tap_id)
-                    .any(|link| link.active),
-                ..application
-            })
+        let live = self.nodes().filter_map(|node| {
+            let mut application = node.application()?;
+            application.active = self
+                .external_routes(node.id, tap_id)
+                .any(|link| link.active);
+            Some(application)
         });
         for application in remembered.chain(live) {
             merge_application(&mut applications, application);
@@ -410,12 +418,7 @@ impl Graph {
             caseless_cmp(&a.label, &b.label).then_with(|| a.identity.cmp(&b.identity))
         });
 
-        let mut devices: Vec<_> = self
-            .nodes
-            .values()
-            .filter(|node| node.device)
-            .map(Node::token)
-            .collect();
+        let mut devices: Vec<_> = self.devices().map(Node::token).collect();
         devices.sort_by(|a, b| caseless_cmp(a, b));
         devices.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
 
@@ -434,12 +437,6 @@ impl Graph {
         }
     }
 
-    fn remember_application(&mut self, node: &Node) {
-        if let Some((client, application)) = node.client_id.zip(node.application()) {
-            merge_application(self.remembered_apps.entry(client).or_default(), application);
-        }
-    }
-
     fn reconcile_targets(&mut self) {
         let Some(target) = &mut self.default_sink else {
             return;
@@ -450,9 +447,9 @@ impl Graph {
         {
             target.node_id = target.name.as_deref().and_then(|name| {
                 self.nodes
-                    .iter()
-                    .find(|(_, node)| node.name.as_deref() == Some(name))
-                    .map(|(&id, _)| id)
+                    .values()
+                    .find(|node| node.name.as_deref() == Some(name))
+                    .map(|node| node.id)
             });
         }
     }
