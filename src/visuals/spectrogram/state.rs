@@ -4,14 +4,14 @@
 use super::processor::{
     ColumnKind, SpectrogramColumn, SpectrogramConfig, SpectrogramUpdate, history_columns,
 };
-use super::render::{PendingColumns, SPECTROGRAM_PALETTE_SIZE, SpectrogramParams};
+use super::render::{PendingColumns, SPECTROGRAM_PALETTE_SIZE, SpectrogramParams, recent_runs};
 use super::time::TimeAxis;
 use crate::persistence::settings::SpectrogramSettings;
 use crate::util::{
     audio::musical::MusicalNote,
     audio::{DISPLAY_MIN_HZ, FrequencyScale, fmt_duration},
     color::{color_to_rgba, lerp_color, rgba_scale_alpha, with_alpha},
-    lerp, unpoison,
+    lerp, set_if_changed, unpoison,
 };
 use crate::visuals::options::PianoRollOverlay;
 use crate::visuals::palettes;
@@ -115,10 +115,10 @@ impl SpectrogramHistory {
     fn resize(&mut self, capacity: u32) {
         let keep = self.col_count.min(capacity);
         if self.col_kind == ColumnKind::Reassigned {
-            let old = self.ring_capacity;
-            let first = (self.write_slot + old - keep) % old.max(1);
-            let mut counts = self.slot_counts.to_vec();
-            counts.rotate_left(first as usize);
+            let mut counts = Vec::with_capacity(capacity as usize);
+            for run in recent_runs(self.ring_capacity, self.write_slot, keep) {
+                counts.extend_from_slice(&self.slot_counts[run.start as usize..run.end as usize]);
+            }
             counts.resize(capacity as usize, 0);
             self.slot_counts = counts.into();
         }
@@ -386,53 +386,35 @@ struct PianoKeys {
 
 impl PianoKeys {
     fn layout(&mut self, axis: PianoAxis) -> &[Vec<(MusicalNote, [f32; 2])>; 2] {
-        if self.axis != Some(axis) {
-            for (spans, keys) in self.spans.iter_mut().zip(piano_key_spans(axis)) {
-                spans.clear();
-                spans.extend(keys);
+        if !set_if_changed(&mut self.axis, Some(axis)) {
+            return &self.spans;
+        }
+        let (min_f, nyq) = display_axis(axis.sample_rate);
+        let [low, high] = axis.uv_range;
+        let note_at = |uv| MusicalNote::from_frequency(axis.scale.freq_at(min_f, nyq, uv));
+        let first = note_at(low).map_or(PIANO_MIDI_LO, |n| (n.midi_number - 1).max(PIANO_MIDI_LO));
+        let last = note_at(high).map_or(PIANO_MIDI_HI, |n| (n.midi_number + 1).min(PIANO_MIDI_HI));
+        let pos_of = axis.scale.positioner(min_f, nyq);
+        let position = |freq| {
+            let t = (pos_of(freq) - low) / (high - low);
+            axis.origin + axis.extent * if axis.ascending { t } else { 1.0 - t }
+        };
+        // White and black key spans, in paint order.
+        self.spans.iter_mut().for_each(Vec::clear);
+        let end = axis.origin + axis.extent;
+        for midi in first..=last {
+            let note = MusicalNote::from_midi(midi);
+            let freq = note.to_frequency();
+            let (lower, upper) = key_edges(note);
+            let [a, b] = [upper, lower].map(|edge| position(freq * edge));
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            if hi > axis.origin && lo < end {
+                let span = [lo.max(axis.origin), hi.min(end)];
+                self.spans[usize::from(note.is_black())].push((note, span));
             }
-            self.axis = Some(axis);
         }
         &self.spans
     }
-}
-
-fn piano_key_spans(
-    PianoAxis {
-        sample_rate,
-        scale,
-        uv_range,
-        origin,
-        extent,
-        ascending,
-    }: PianoAxis,
-) -> [impl Iterator<Item = (MusicalNote, [f32; 2])>; 2] {
-    let (min_f, nyq) = display_axis(sample_rate);
-    let midi_lo = MusicalNote::from_frequency(scale.freq_at(min_f, nyq, uv_range[0]))
-        .map_or(PIANO_MIDI_LO, |n| (n.midi_number - 1).max(PIANO_MIDI_LO));
-    let midi_hi = MusicalNote::from_frequency(scale.freq_at(min_f, nyq, uv_range[1]))
-        .map_or(PIANO_MIDI_HI, |n| (n.midi_number + 1).min(PIANO_MIDI_HI));
-    let pos_of = scale.positioner(min_f, nyq);
-    let position = move |freq| {
-        let t = (pos_of(freq) - uv_range[0]) / (uv_range[1] - uv_range[0]);
-        origin + extent * if ascending { t } else { 1.0 - t }
-    };
-    // White and black key spans, in paint order.
-    [false, true].map(move |black| {
-        (midi_lo..=midi_hi).filter_map(move |midi| {
-            let note = MusicalNote::from_midi(midi);
-            if note.is_black() != black {
-                return None;
-            }
-            let (lower, upper) = key_edges(note);
-            let [a, b] = [upper, lower].map(|edge| position(note.to_frequency() * edge));
-            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-            if hi <= origin || lo >= origin + extent {
-                return None;
-            }
-            Some((note, [lo.max(origin), hi.min(origin + extent)]))
-        })
-    })
 }
 
 fn draw_piano_roll(
@@ -447,28 +429,28 @@ fn draw_piano_roll(
     if bounds.width <= 0.0 || bounds.height <= 0.0 {
         return bounds;
     }
-    let horizontal = state.turn().swaps_axes();
-    let (freq_org, freq_ext, time_org, time_ext) = if horizontal {
-        (bounds.x, bounds.width, bounds.y, bounds.height)
-    } else {
-        (bounds.y, bounds.height, bounds.x, bounds.width)
-    };
+    let turn = state.turn();
+    let (time_org, freq_org) = turn.axes(bounds.x, bounds.y);
+    let (time_ext, freq_ext) = turn.axes(bounds.width, bounds.height);
     let screen_rect = |pos, len, cross, width| {
-        if horizontal {
-            Rectangle::new(Point::new(pos, cross), Size::new(len, width))
-        } else {
-            Rectangle::new(Point::new(cross, pos), Size::new(width, len))
-        }
+        let (x, y) = turn.axes(cross, pos);
+        Rectangle::new(Point::new(x, y), turn.axes(width, len).into())
     };
     let roll_width = PIANO_ROLL_WIDTH.min(time_ext);
     let black_width = roll_width * PIANO_BLACK_KEY_RATIO;
     let strip_width = PIANO_STRIP_WIDTH.min(time_ext);
     let right = overlay == PianoRollOverlay::Right;
-    let (strip, backing, tooltip) = if right {
-        let end = time_org + time_ext;
-        (end - roll_width, end - strip_width, time_org)
+    let anchor = |width| {
+        if right {
+            time_org + time_ext - width
+        } else {
+            time_org
+        }
+    };
+    let tooltip = if right {
+        time_org
     } else {
-        (time_org, time_org, time_org + strip_width)
+        time_org + strip_width
     };
     let selected = cursor
         .map(|c| state.frequency_at_cursor(c, bounds, uv_range))
@@ -480,7 +462,7 @@ fn draw_piano_roll(
     let white_border = iced::border::color(with_alpha(black, 0.4)).width(0.5);
     fill_rect(
         renderer,
-        screen_rect(freq_org, freq_ext, backing, strip_width),
+        screen_rect(freq_org, freq_ext, anchor(strip_width), strip_width),
         with_alpha(pal.background.base.color, PIANO_STRIP_ALPHA),
     );
 
@@ -490,18 +472,14 @@ fn draw_piano_roll(
         uv_range,
         origin: freq_org,
         extent: freq_ext,
-        ascending: state.turn().flips_y(),
+        ascending: turn.flips_y(),
     });
-    let black_anchor = if right {
-        strip + roll_width - black_width
-    } else {
-        strip
-    };
     let mut compact_highlight = None;
-    for (keys, color, width, anchor, border) in [
-        (white_keys, white, roll_width, strip, white_border),
-        (black_keys, black, black_width, black_anchor, borderless),
+    for (keys, color, width, border) in [
+        (white_keys, white, roll_width, white_border),
+        (black_keys, black, black_width, borderless),
     ] {
+        let anchor = anchor(width);
         for &(note, [lo, hi]) in keys {
             let is_selected = selected == Some(note);
             let key_len = hi - lo;

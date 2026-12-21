@@ -76,12 +76,25 @@ pub struct SpectrogramParams {
     pub looping: Option<LoopCursor>,
 }
 
+// Ring slots of the newest `count` columns, oldest first.
+pub(super) fn recent_runs(capacity: u32, write: u32, count: u32) -> [Range<u32>; 2] {
+    let wrapped = count.saturating_sub(write);
+    [
+        capacity - wrapped..capacity,
+        write.saturating_sub(count)..write,
+    ]
+}
+
+fn recent_slots(capacity: u32, write: u32, count: u32) -> impl Iterator<Item = usize> {
+    recent_runs(capacity, write, count)
+        .into_iter()
+        .flatten()
+        .map(|slot| slot as usize)
+}
+
 impl SpectrogramParams {
-    // Ring slots of the newest `count` columns, oldest first.
     pub(super) fn newest_slots(&self, count: usize) -> impl Iterator<Item = usize> + use<> {
-        let capacity = self.ring_capacity;
-        let first = (self.write_slot + capacity - count as u32) % capacity;
-        (0..count as u32).map(move |offset| ((first + offset) % capacity) as usize)
+        recent_slots(self.ring_capacity, self.write_slot, count as u32)
     }
 
     // After any number of resizes the surviving GPU columns are a suffix of
@@ -93,9 +106,7 @@ impl SpectrogramParams {
         uploads: usize,
     ) -> impl Iterator<Item = (usize, usize)> + use<> {
         let kept = self.col_count - uploads as u32;
-        let first = old_write + old_capacity - kept;
-        let sources = (0..kept).map(move |i| ((first + i) % old_capacity) as usize);
-        sources.zip(self.newest_slots(self.col_count as usize))
+        recent_slots(old_capacity, old_write, kept).zip(self.newest_slots(self.col_count as usize))
     }
 }
 
@@ -789,12 +800,7 @@ impl Resources {
         let label = "Spectrogram accumulation pass";
         let Some(scroll) = scroll else {
             let u = &self.uniform_cache;
-            let (hl, live) = (u.history_length, u.col_count);
-            let oldest = (u.newest_col + 1 + hl - live) % hl;
-            let all = [
-                oldest..hl.min(oldest + live),
-                0..(oldest + live).saturating_sub(hl),
-            ];
+            let all = recent_runs(u.history_length, u.newest_col + 1, u.col_count);
             let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
             let mut pass = begin_pass(encoder, &accum.view, None, label, clear);
             return self.draw_slots(pipeline, &mut pass, &all, counts, false);
@@ -1116,8 +1122,8 @@ fn plan_scroll(
         .collect();
     // Only new columns: the ring margin keeps the right strip past older splats.
     let new = (columns - last.columns).min(u64::from(live)) as u32;
-    for age in (0..new).rev() {
-        let slot = (u.newest_col + hl - age) % hl;
+    let runs = recent_runs(hl, u.newest_col + 1, new);
+    for (age, slot) in (0..new).rev().zip(runs.into_iter().flatten()) {
         let [lo, hi] = spans[slot as usize].map(|edge| ext_x - (age as f32 - edge) * sf);
         for piece in &mut pieces {
             if lo <= piece.px.end as f32 && hi >= piece.px.start as f32 {

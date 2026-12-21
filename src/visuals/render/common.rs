@@ -63,12 +63,12 @@ impl QuarterTurn {
         matches!(self.0, 1 | 2)
     }
 
+    pub(in crate::visuals) fn axes(self, x: f32, y: f32) -> (f32, f32) {
+        if self.swaps_axes() { (y, x) } else { (x, y) }
+    }
+
     pub fn frame_size(self, size: Size) -> Size {
-        if self.swaps_axes() {
-            Size::new(size.height, size.width)
-        } else {
-            size
-        }
+        self.axes(size.width, size.height).into()
     }
 
     pub fn frame(self, bounds: Rectangle) -> Rectangle {
