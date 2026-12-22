@@ -53,10 +53,10 @@ open an issue or pull request.
   - Selectable window type and length, with an overlap or gap readout.
   - Classic STFT rendering.
   - Time-frequency reassignment (Similar to Wavecandy's "Enhanced
-    frequency" mode, or MiniMeters' "Sharper" mode.) 
-	- Optionally enhanced via [**Hilbert
-    transform**](https://en.wikipedia.org/wiki/Hilbert_transform)
-    (under "Analysis" in settings).
+    frequency" mode, or MiniMeters' "Sharper" mode.)
+    - Optionally enhanced via [**Hilbert
+      transform**](https://en.wikipedia.org/wiki/Hilbert_transform)
+      (under "Analysis" in settings).
   - Click-and-hold crosshair with frequency, note, and time tooltip.
   - Piano-roll overlay.
   - Loop mode: overwrites the oldest columns instead of scrolling. A
