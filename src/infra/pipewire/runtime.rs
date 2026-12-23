@@ -35,13 +35,6 @@ const RESOURCE_RETRY_MIN: Duration = Duration::from_secs(1);
 const RESOURCE_RETRY_MAX: Duration = Duration::from_secs(30);
 const MAX_LOOP_ERRORS: u32 = 10;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Retry {
-    Timeout,
-    Configured,
-    Stop,
-}
-
 // A sender that is gone reads as a shutdown.
 fn queued(commands: &mpsc::Receiver<Command>) -> impl Iterator<Item = Command> {
     std::iter::from_fn(|| match commands.try_recv() {
@@ -49,26 +42,6 @@ fn queued(commands: &mpsc::Receiver<Command>) -> impl Iterator<Item = Command> {
         Err(mpsc::TryRecvError::Disconnected) => Some(Command::Shutdown),
         Err(mpsc::TryRecvError::Empty) => None,
     })
-}
-
-fn wait_for_retry(
-    commands: &mpsc::Receiver<Command>,
-    config: &mut CaptureConfig,
-    timeout: Duration,
-) -> Retry {
-    let mut next = match commands.recv_timeout(timeout) {
-        Ok(Command::Configure(next)) => next,
-        Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return Retry::Stop,
-        Err(mpsc::RecvTimeoutError::Timeout) => return Retry::Timeout,
-    };
-    for command in queued(commands) {
-        match command {
-            Command::Configure(newer) => next = newer,
-            Command::Shutdown => return Retry::Stop,
-        }
-    }
-    *config = next;
-    Retry::Configured
 }
 
 fn take_retry_delay(delay: &mut Duration, maximum: Duration) -> Duration {
@@ -135,12 +108,9 @@ pub(super) fn run(
     let writer = Rc::new(RefCell::new(writer));
     let mut retry_delay = SESSION_RETRY_MIN;
     let mut outage = false;
-    loop {
-        let Err(err) = run_session(&commands, &mut config, &writer, &public, socket.as_deref())
-        else {
-            break;
-        };
-
+    'reconnect: while let Err(err) =
+        run_session(&commands, &mut config, &writer, &public, socket.as_deref())
+    {
         if public.alive.load(Ordering::Acquire) {
             retry_delay = SESSION_RETRY_MIN;
             outage = false;
@@ -156,11 +126,18 @@ pub(super) fn run(
         public.set_alive(false);
 
         let wait = take_retry_delay(&mut retry_delay, SESSION_RETRY_MAX);
-        match wait_for_retry(&commands, &mut config, wait) {
-            Retry::Configured => retry_delay = SESSION_RETRY_MIN,
-            Retry::Timeout => {}
-            Retry::Stop => break,
+        let first = match commands.recv_timeout(wait) {
+            Ok(command) => command,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        for command in std::iter::once(first).chain(queued(&commands)) {
+            match command {
+                Command::Configure(next) => config = next,
+                Command::Shutdown => break 'reconnect,
+            }
         }
+        retry_delay = SESSION_RETRY_MIN;
     }
     writer.borrow_mut().set_status(StreamStatus::Stopped);
     public.set_alive(false);

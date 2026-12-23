@@ -34,10 +34,6 @@ fn packet_frame_limit(rate: u64) -> usize {
     ns_frames(nanos(PACKET_FLUSH_INTERVAL), rate).clamp(1, BLOCK_FRAMES as u64) as usize
 }
 
-fn packet_pool_limit(rate: u64, queue_capacity: usize) -> usize {
-    backlog_packets(rate as usize, packet_frame_limit(rate)).min(queue_capacity) + 1
-}
-
 // Long quanta deliver whole callbacks at once, so the grace spans the longer of a packet and
 // a callback's burst.
 fn idle_watchdog_ns(rate: u64, burst_ns: u64) -> u64 {
@@ -223,8 +219,9 @@ struct SamplePool {
 impl SamplePool {
     fn configure(&mut self, format: AudioFormat, queue_capacity: usize) {
         self.clear();
-        self.samples = format.channels() * packet_frame_limit(format.rate());
-        self.limit = packet_pool_limit(format.rate(), queue_capacity);
+        let frames = packet_frame_limit(format.rate());
+        self.samples = format.channels() * frames;
+        self.limit = backlog_packets(format.rate() as usize, frames).min(queue_capacity) + 1;
         self.free = Vec::from_fn(self.limit, |_| vec![0.0; self.samples].into_boxed_slice());
     }
 
@@ -412,6 +409,7 @@ impl CaptureWriter {
         let mut block_start = start;
         while offset < frames {
             let Some(packet) = self.start_packet(pcm, format, block_start) else {
+                self.discard_pending();
                 self.overflow();
                 return true;
             };
@@ -446,15 +444,13 @@ impl CaptureWriter {
 
     fn accepting(&mut self) -> bool {
         let epoch = self.shared.activity_epoch.load(Ordering::Acquire);
-        let changed = set_if_changed(&mut self.activity_epoch, epoch);
-        if changed {
+        if set_if_changed(&mut self.activity_epoch, epoch) {
             self.discard_pending();
         }
         match self.shared.ingest() {
             IngestState::Active => true,
             IngestState::Dormant
-                if !changed
-                    && self.shared.pending_signal.load(Ordering::SeqCst)
+                if self.shared.pending_signal.load(Ordering::SeqCst)
                     && self.shared.wake_ingestion() =>
             {
                 self.flush_pending();
@@ -479,29 +475,23 @@ impl CaptureWriter {
         {
             return None;
         }
-        match &mut self.pending {
-            Some(packet) if pcm && packet.samples.is_none() => {
-                let Some(mut samples) = self.pool.take() else {
-                    self.discard_pending();
-                    return None;
-                };
-                samples[..packet.frames as usize * format.channels()].fill(0.0);
-                packet.samples = Some(samples);
-            }
-            Some(_) => {}
-            None => {
-                let samples = if pcm { Some(self.pool.take()?) } else { None };
-                self.pending = Some(Packet {
-                    samples,
-                    frames: 0,
-                    format,
-                    epoch: self.activity_epoch,
-                    timeline: start..start,
-                    rebased: std::mem::take(&mut self.rebase),
-                });
-            }
+        let packet = self.pending.get_or_insert(Packet {
+            samples: None,
+            frames: 0,
+            format,
+            epoch: self.activity_epoch,
+            timeline: start..start,
+            rebased: false,
+        });
+        if pcm && packet.samples.is_none() {
+            let mut samples = self.pool.take()?;
+            samples[..packet.frames as usize * format.channels()].fill(0.0);
+            packet.samples = Some(samples);
         }
-        self.pending.as_mut()
+        if packet.frames == 0 {
+            packet.rebased = std::mem::take(&mut self.rebase);
+        }
+        Some(packet)
     }
 
     // A dormant reader has skipped the quiet audio still pending; queuing it later would put
