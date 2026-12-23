@@ -20,7 +20,7 @@ static SILENCE: [f32; SILENCE_CHUNK_FRAMES * MAX_AUDIO_CHANNELS] =
 crate::macros::default_struct! {
     struct DspBatcher {
         samples: Vec<f32> = Vec::with_capacity(
-            SILENCE.len() + SampleRate::DEFAULT.batch_frames() * MAX_AUDIO_CHANNELS,
+            SILENCE.len() + SampleRate::must(SampleRate::MAX).batch_frames() * MAX_AUDIO_CHANNELS,
         ),
         format: Option<AudioFormat>,
         last_frame: Option<Instant>,
@@ -35,22 +35,22 @@ impl DspBatcher {
             self.format = Some(format);
         }
         let batch = format.sample_rate().batch_frames() * format.channels();
-        let mut ingest = |input: &[f32]| {
-            let ready = input.len() / batch * batch;
-            self.lag_frames += (ready / format.channels()) as f64;
-            for chunk in input[..ready].chunks(batch * 4) {
-                manager.ingest_samples(chunk, format);
-            }
-            ready
-        };
-        if self.samples.is_empty() {
-            let ready = ingest(samples);
-            self.samples.extend_from_slice(&samples[ready..]);
-        } else {
+        let ready = (self.samples.len() + samples.len()) / batch * batch;
+        if ready == 0 {
             self.samples.extend_from_slice(samples);
-            let ready = ingest(&self.samples);
-            self.samples.drain(..ready);
+            return;
         }
+        let (mut input, tail) = samples.split_at(ready - self.samples.len());
+        if !self.samples.is_empty() {
+            self.samples.extend_from_slice(input);
+            input = &self.samples;
+        }
+        self.lag_frames += (ready / format.channels()) as f64;
+        for chunk in input.chunks(batch * 4) {
+            manager.ingest_samples(chunk, format);
+        }
+        self.samples.clear();
+        self.samples.extend_from_slice(tail);
     }
 
     // Ingest immediately, but display within the last complete batch. A speed
@@ -128,14 +128,9 @@ impl MeterEngine {
         if !self.running() {
             return false;
         }
-        let Self {
-            audio,
-            visuals,
-            batcher,
-            ..
-        } = self;
-        let mut manager = visuals.borrow_mut();
-        audio.drain(now, |span| match span {
+        let batcher = &mut self.batcher;
+        let mut manager = self.visuals.borrow_mut();
+        self.audio.drain(now, |span| match span {
             CapturedSpan::Pcm { samples, format } => batcher.push(&mut manager, samples, format),
             CapturedSpan::Silence { frames, format } => {
                 batcher.push_silence(&mut manager, frames, format);
@@ -143,11 +138,10 @@ impl MeterEngine {
             CapturedSpan::Reset => batcher.reset(&mut manager),
         });
         batcher.present(&manager, now);
-        let quiescent = allow_quiescence
+        allow_quiescence
             && manager.is_quiescent()
-            && batcher.samples.iter().all(|&sample| sample == 0.0);
-        drop(manager);
-        quiescent && audio.sleep_until_signal()
+            && batcher.samples.iter().all(|&sample| sample == 0.0)
+            && self.audio.sleep_until_signal()
     }
 
     pub fn wake(&mut self) -> bool {
@@ -267,6 +261,19 @@ mod tests {
                 storage
             );
         }
+    }
+
+    #[test]
+    fn full_silence_chunks_fit_after_partial_high_rate_batches() {
+        let mut manager = VisualManager::default();
+        let mut batcher = DspBatcher::default();
+        let capacity = batcher.samples.capacity();
+        let format = AudioFormat::fallback(MAX_AUDIO_CHANNELS, SampleRate::must(SampleRate::MAX));
+        let partial = format.sample_rate().batch_frames() - 1;
+        batcher.push_silence(&mut manager, partial as u64, format);
+        batcher.push_silence(&mut manager, SILENCE_CHUNK_FRAMES as u64, format);
+        assert_eq!(batcher.samples.capacity(), capacity);
+        assert_eq!(batcher.samples.len(), partial * MAX_AUDIO_CHANNELS);
     }
 
     #[test]
