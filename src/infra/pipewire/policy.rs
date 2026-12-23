@@ -88,17 +88,23 @@ fn port_layout(ports: &[&Port]) -> Option<ChannelLayout> {
 }
 
 fn tap_inputs(ports: &[&Port], layout: &[ChannelPosition]) -> Option<Vec<u32>> {
-    let mut targets = Vec::with_capacity(layout.len());
-    for (ordinal, &channel) in layout.iter().enumerate() {
-        let matching = ports.iter().filter(|port| port.channel == channel);
-        let input = matching
-            .chain(ports.get(ordinal))
-            .chain(ports)
-            .map(|port| port.global_id)
-            .find(|id| !targets.contains(id))?;
-        targets.push(input);
+    let mut targets = vec![None; layout.len()];
+    for port in ports {
+        if let Some(index) = layout.iter().position(|&channel| channel == port.channel) {
+            targets[index].get_or_insert(port.global_id);
+        }
     }
-    Some(targets)
+    for ordinal in 0..targets.len() {
+        if targets[ordinal].is_none() {
+            let preferred = ports.get(ordinal);
+            targets[ordinal] = preferred
+                .into_iter()
+                .chain(ports)
+                .map(|port| port.global_id)
+                .find(|&id| !targets.contains(&Some(id)));
+        }
+    }
+    targets.into_iter().collect()
 }
 
 fn speaker_roles(layout: ChannelLayout) -> [ChannelPosition; MAX_AUDIO_CHANNELS] {
@@ -275,6 +281,15 @@ mod tests {
                 input_port: TAP * 100 + input,
             })
             .collect()
+    }
+
+    #[test]
+    fn tap_fallback_preserves_known_channels() {
+        let mut graph = Graph::default();
+        add_node(&mut graph, TAP, Direction::Input, &[FR, Unknown]);
+        let ports = graph.input_ports(graph.node(TAP).unwrap());
+        assert_eq!(tap_inputs(&ports, &[FL, FR]), Some(vec![10001, 10000]));
+        assert_eq!(tap_inputs(&ports, &[FL, FR, FC]), None);
     }
 
     #[test]
