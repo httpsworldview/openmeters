@@ -201,29 +201,27 @@ fn process(stream: &pw::stream::Stream, writer: &mut CaptureWriter) {
     let header = buffer
         .find_meta::<MetaHeader>()
         .map_or_else(MetaHeaderFlags::empty, MetaHeader::flags);
-    let Some(data) = buffer.datas_mut().first_mut() else {
-        return;
-    };
-    let (offset, size, stride, flags) = {
-        let chunk = data.chunk();
-        (chunk.offset(), chunk.size(), chunk.stride(), chunk.flags())
-    };
     let Some(format) = writer.format else {
         return;
     };
-    let channels = format.channels();
-    let frame_bytes = channels * size_of::<f32>();
-    if stride != 0 && usize::try_from(stride).ok() != Some(frame_bytes) {
-        writer.push_fault(u64::from(size) / frame_bytes as u64);
-        return;
-    }
-    let Some(chunk) = pcm_chunk(data.as_raw().maxsize as usize, offset, size, frame_bytes) else {
-        return;
+    let data = buffer.datas_mut().first_mut();
+    let Some(data) = data.filter(|data| !data.as_raw().chunk.is_null()) else {
+        return writer.push_fault(0);
     };
-    match classify(flags, header) {
-        BufferKind::Silence => writer.push_silence(chunk.frames),
-        BufferKind::Fault => writer.push_fault(chunk.frames),
-        BufferKind::Pcm => match data.data() {
+    let frame_bytes = format.channels() * size_of::<f32>();
+    let chunk = data.chunk();
+    let max = data.as_raw().maxsize as usize;
+    let pcm = pcm_chunk(max, chunk.offset(), chunk.size(), frame_bytes);
+    let kind = if chunk.stride() != 0 && chunk.stride() != frame_bytes as i32 {
+        BufferKind::Fault
+    } else {
+        classify(chunk.flags(), header)
+    };
+    match (kind, pcm) {
+        (BufferKind::Fault, chunk) => writer.push_fault(chunk.map_or(0, |chunk| chunk.frames)),
+        (_, None) => {}
+        (BufferKind::Silence, Some(chunk)) => writer.push_silence(chunk.frames),
+        (BufferKind::Pcm, Some(chunk)) => match data.data() {
             Some(bytes) => writer.push_pcm(bytes, &chunk),
             None => writer.push_fault(chunk.frames),
         },
@@ -281,6 +279,11 @@ mod tests {
         for (chunk, header, expected) in [
             (empty, Header::empty(), Pcm),
             (empty, Header::GAP, Silence),
+            (
+                ChunkFlags::from_bits_retain(EMPTY),
+                Header::empty(),
+                Silence,
+            ),
             (empty, Header::DISCONT, Fault),
             (ChunkFlags::CORRUPTED, Header::GAP, Fault),
         ] {

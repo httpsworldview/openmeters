@@ -273,6 +273,11 @@ pub(super) struct CaptureWriter {
 
 impl CaptureWriter {
     pub(super) fn set_status(&mut self, status: StreamStatus) {
+        if self.status == StreamStatus::Failed
+            && matches!(status, StreamStatus::Paused | StreamStatus::Streaming)
+        {
+            return;
+        }
         let streaming = status == StreamStatus::Streaming;
         if !streaming {
             self.finish_packet();
@@ -993,6 +998,14 @@ mod tests {
         writer.push_silence(BLOCK_FRAMES as u64);
         assert_eq!(reader.consumer.slots(), 0);
         assert!(reader.set_active(true));
+
+        writer.set_status(StreamStatus::Failed);
+        writer.set_status(StreamStatus::Paused);
+        writer.set_status(StreamStatus::Streaming);
+        assert_eq!(writer.status(), StreamStatus::Failed);
+        writer.set_status(StreamStatus::Starting);
+        writer.set_status(StreamStatus::Streaming);
+        assert_eq!(writer.status(), StreamStatus::Streaming);
 
         writer.disconnect();
         writer.disconnect();
