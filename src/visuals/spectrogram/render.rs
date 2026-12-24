@@ -1248,6 +1248,10 @@ mod tests {
     #[test]
     fn pages_and_tags_fit_the_history_budget() {
         use super::super::processor::history_columns;
+        assert_eq!(
+            history_columns(ColumnKind::Reassigned, 1, usize::MAX),
+            history_columns(ColumnKind::Reassigned, 1, usize::MAX / 2)
+        );
         for bins in 1..=crate::util::audio::MAX_DSP_BUFFER_LEN as u32 {
             let capacity = history_columns(ColumnKind::Reassigned, bins, u32::MAX as usize);
             let shift = capacity.next_power_of_two().trailing_zeros();

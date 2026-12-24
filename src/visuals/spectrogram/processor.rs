@@ -187,7 +187,8 @@ pub(super) fn history_columns(kind: ColumnKind, points: u32, requested: usize) -
         * (1 + usize::from(kind == ColumnKind::Reassigned))
         / col_byte_stride(kind, points).max(1) as usize;
     let margin = REASSIGNED_HISTORY_MARGIN * usize::from(kind == ColumnKind::Reassigned);
-    (requested.max(1) + margin).min(affordable.max(1)) as u32
+    let requested = requested.max(1).saturating_add(margin);
+    requested.min(affordable.max(1)) as u32
 }
 
 pub struct SpectrogramUpdate {
@@ -267,7 +268,7 @@ impl SpectrogramProcessor {
             Analysis::Reassigned(r) => (ColumnKind::Reassigned, r.power_scale, r.base_window.len()),
         };
         let scroll_margin = self.config.scroll_speed.batch_columns(block.sample_rate);
-        let requested = self.config.history_length + scroll_margin;
+        let requested = self.config.history_length.saturating_add(scroll_margin);
         let capacity = history_columns(kind, points_per_column as u32, requested);
         if reset {
             self.time.restart_at(end - extra as u64);

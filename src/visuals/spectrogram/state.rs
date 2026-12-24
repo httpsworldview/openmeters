@@ -180,7 +180,7 @@ impl SpectrogramState {
         let capacity = history_columns(
             self.history.col_kind,
             self.history.points_per_column,
-            self.view_width + self.scroll_margin,
+            self.view_width.saturating_add(self.scroll_margin),
         );
         self.view_width > 0
             && self.history.ring_capacity == capacity
