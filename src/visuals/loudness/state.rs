@@ -8,6 +8,7 @@ use super::render::{
 use crate::dsp::ChannelPosition;
 use crate::persistence::settings::LoudnessSettings;
 use crate::util::color::{color_to_rgba, lerp_color};
+use crate::util::set_if_changed;
 use crate::visuals::options::MeterMode;
 use crate::visuals::palettes::{
     self,
@@ -134,20 +135,16 @@ impl LoudnessState {
         let settled = LoudnessSnapshot {
             elapsed: self.snapshot.elapsed,
             positions: self.snapshot.positions,
-            ..LoudnessSnapshot::with_floor(
-                self.snapshot.short_term_loudness,
-                self.snapshot.channel_count,
-            )
+            ..LoudnessSnapshot::with_floor(DEFAULT_FLOOR_DB, self.snapshot.channel_count)
         };
         self.snapshot == settled && self.peaks.iter().all(|peak| peak.db <= DB_RANGE.0)
     }
 
     pub fn update_view_settings(&mut self, settings: &LoudnessSettings) {
-        if self.settings != *settings {
+        if set_if_changed(&mut self.settings, *settings) {
             self.peaks.fill(PeakHold::FLOOR);
+            self.refresh();
         }
-        self.settings = *settings;
-        self.refresh();
     }
 
     crate::visuals::palette_setter!(loudness => geometry);

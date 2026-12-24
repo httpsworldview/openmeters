@@ -70,35 +70,31 @@ struct BandTracker {
 }
 
 // Spans at least one column so slow scrolling does not skip audio.
-fn color_window(config: WaveformConfig) -> usize {
-    config
-        .sample_rate
-        .frames(BAND_COLOR_WINDOW)
-        .max((config.sample_rate.hz() / config.scroll_speed.get()).ceil() as usize)
-}
-
-fn history_windows(config: WaveformConfig) -> [usize; 2] {
+fn band_windows(config: WaveformConfig) -> [usize; 2] {
+    let rate = config.sample_rate;
+    let (step, width) = config.scroll_speed.ticks(rate);
+    let column = width.div_ceil(step) as usize;
     [
-        color_window(config),
-        config.sample_rate.frames(BAND_SLOW_WINDOW),
+        rate.frames(BAND_COLOR_WINDOW).max(column),
+        rate.frames(BAND_SLOW_WINDOW),
     ]
 }
 
 impl BandTracker {
     fn new(config: WaveformConfig) -> Self {
+        let windows = band_windows(config);
         Self {
             filter: ThreeBand::new(config.sample_rate),
-            color: RunningMeans::new([color_window(config)]),
-            history: (config.bands == Bands::History)
-                .then(|| RunningMeans::new(history_windows(config))),
+            color: RunningMeans::new([windows[0]]),
+            history: (config.bands == Bands::History).then(|| RunningMeans::new(windows)),
         }
     }
 
     // Keeps what is already averaged, so a scroll change does not restart the slow means.
-    fn resize(&mut self, config: WaveformConfig) {
-        self.color = self.color.resized([color_window(config)]);
+    fn resize(&mut self, windows: [usize; 2]) {
+        self.color = self.color.resized([windows[0]]);
         if let Some(history) = &mut self.history {
-            *history = history.resized(history_windows(config));
+            *history = history.resized(windows);
         }
     }
 
@@ -223,10 +219,11 @@ impl Configurable for WaveformProcessor {
             self.reset_audio();
         } else if old.bands != config.bands {
             self.band_analysis = None;
-        } else if let Some(tracker) = &mut self.band_analysis
-            && color_window(old) != color_window(config)
-        {
-            tracker.resize(config);
+        } else if let Some(tracker) = &mut self.band_analysis {
+            let windows = band_windows(config);
+            if windows != band_windows(old) {
+                tracker.resize(windows);
+            }
         }
     }
 }
@@ -422,6 +419,7 @@ mod tests {
 
     #[test]
     fn fractional_timing_closes_on_the_exact_sample() {
+        assert_eq!(band_windows(config(1.005))[0], 48_000);
         for (hz, speed, seconds, count) in [
             (1_000, 333.0, 10, 3330),
             (44_100, 200.0, 1, 200),

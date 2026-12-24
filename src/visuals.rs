@@ -162,7 +162,7 @@ pub mod options {
 
         pub(super) fn batch_columns(self, rate: SampleRate) -> usize {
             let (step, width) = self.ticks(rate);
-            (step as usize * rate.batch_frames()).div_ceil(width as usize)
+            (u64::from(step) * rate.batch_frames() as u64).div_ceil(u64::from(width)) as usize
         }
 
         // Ticks per frame and per pixel, to 1/64 px/s. Only the first depends on

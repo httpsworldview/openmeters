@@ -114,7 +114,7 @@ impl StereometerProcessor {
             self.histories[FULL_BAND].push_back((left, right));
             self.correlators[FULL_BAND].update(left, right, alpha);
             self.silent_frames = if [left, right] == [0.0; 2] {
-                self.silent_frames + 1
+                self.silent_frames.saturating_add(1)
             } else {
                 0
             };
@@ -138,7 +138,7 @@ impl StereometerProcessor {
             .for_each(Correlator::flush_denormals);
         self.band_splitter.flush_denormals();
         // A window of only digital silence holds no signal: its correlation is undefined.
-        let silent = self.silent_frames as f32 >= window * sample_rate.hz();
+        let silent = self.silent_frames as f32 / sample_rate.hz() >= window;
 
         let frames = sample_rate
             .frames(self.config.segment_duration.get())
@@ -372,6 +372,21 @@ mod tests {
         assert_close(correlation(&[(1.0, 0.25), (-1.0, -0.25)]), 1.0);
         assert_close(correlation(&[(1., 0.), (0., 1.), (-1., 0.), (0., -1.)]), 0.);
         assert_close(correlation(&[(0.0, 0.0)]), 0.0);
+    }
+
+    #[test]
+    fn correlation_falls_to_zero_after_a_full_window_of_silence() {
+        let mut processor = StereometerProcessor::new(StereometerConfig::default());
+        let mut samples = [0.0; 14_400];
+        samples[0] = 1.0;
+        let mut correlation = |samples: &[f32]| {
+            processor
+                .process_block(&AudioBlock::fallback(samples, 1, SampleRate::DEFAULT))
+                .unwrap()
+                .correlations[FULL_BAND]
+        };
+        assert_close(correlation(&samples), 1.0);
+        assert_close(correlation(&[0.0]), 0.0);
     }
 
     #[test]
