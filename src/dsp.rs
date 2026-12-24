@@ -62,18 +62,18 @@ impl ChannelPosition {
 
     pub(crate) fn fallback(channels: usize) -> [Self; MAX_AUDIO_CHANNELS] {
         let channels = channels.min(MAX_AUDIO_CHANNELS);
-        let mut positions = [Self::Unknown; MAX_AUDIO_CHANNELS];
-        positions[..channels].copy_from_slice(&Self::SURROUND[..channels]);
+        let mut positions = Self::SURROUND;
+        positions[channels..].fill(Self::Unknown);
         match channels {
             1 => positions[0] = Self::Mono,
-            4 => positions[2..4].copy_from_slice(&[Self::RearLeft, Self::RearRight]),
-            5 => positions[3..5].copy_from_slice(&[Self::RearLeft, Self::RearRight]),
+            4 | 5 => positions[channels - 2..channels]
+                .copy_from_slice(&[Self::RearLeft, Self::RearRight]),
             _ => {}
         }
         positions
     }
 
-    pub(crate) fn normalize(
+    fn normalize(
         channels: usize,
         mut positions: [Self; MAX_AUDIO_CHANNELS],
     ) -> [Self; MAX_AUDIO_CHANNELS] {
@@ -90,10 +90,8 @@ impl ChannelPosition {
                 continue;
             }
             positions[index] = std::iter::once(fallback[index])
-                .chain(fallback)
-                .find(|candidate| {
-                    *candidate != Self::Unknown && !positions[..channels].contains(candidate)
-                })
+                .chain(fallback[..channels].iter().copied())
+                .find(|candidate| !positions.contains(candidate))
                 .expect("channel fallback must have an unused position");
         }
         positions
@@ -227,23 +225,15 @@ fn stereo_matrix(
     positions: [ChannelPosition; MAX_AUDIO_CHANNELS],
 ) -> [[f32; 2]; MAX_AUDIO_CHANNELS] {
     let mut matrix = positions.map(ChannelPosition::stereo_weights);
-    let populated = |side| {
-        matrix[..channels]
-            .iter()
-            .any(|weights| weights[side] != 0.0)
-    };
+    let populated = |side| matrix.iter().any(|weights| weights[side] != 0.0);
     match (populated(0), populated(1)) {
         // No channel maps to either side, so take the first two
         (false, false) => {
             matrix[0][0] = 1.0;
             matrix[usize::from(channels > 1)][1] = 1.0;
         }
-        (false, true) => matrix
-            .iter_mut()
-            .for_each(|weights| weights[0] = weights[1]),
-        (true, false) => matrix
-            .iter_mut()
-            .for_each(|weights| weights[1] = weights[0]),
+        (false, true) => return matrix.map(|[_, right]| [right; 2]),
+        (true, false) => return matrix.map(|[left, _]| [left; 2]),
         (true, true) => {}
     }
     matrix
@@ -367,11 +357,6 @@ impl<const VALUES: usize, const WINDOWS: usize> RunningMeans<VALUES, WINDOWS> {
         for (partial, &sample) in self.partial.iter_mut().zip(&values) {
             *partial += f64::from(sample);
         }
-        self.flush();
-    }
-
-    #[inline]
-    fn flush(&mut self) {
         self.head += 1;
         if self.head.is_multiple_of(Self::BLOCK) || self.head == self.ring.len() {
             let mut node = self.blocks.len() / 2 + (self.head - 1) / Self::BLOCK;
