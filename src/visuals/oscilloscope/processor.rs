@@ -72,12 +72,10 @@ impl PeriodEstimator {
 
     fn estimate_period(&mut self, samples: &[f32], rate: f32) -> Result<f32, Miss> {
         let mean = mean_f32(samples);
-        let (min, max) = samples
+        if samples
             .iter()
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), &sample| {
-                (min.min(sample), max.max(sample))
-            });
-        if (min - mean).abs().max((max - mean).abs()) < Self::MIN_SIGNAL_PEAK {
+            .all(|&sample| (sample - mean).abs() < Self::MIN_SIGNAL_PEAK)
+        {
             return Err(Miss::Quiet);
         }
 
@@ -94,22 +92,23 @@ impl PeriodEstimator {
             .ok_or(Miss::Aperiodic)?;
         let first_tau = min_period.max(zero_crossing);
 
-        let is_candidate = |tau: &usize| {
-            nsdf[*tau] >= Self::MIN_PERIODICITY
-                && nsdf[*tau] >= nsdf[*tau - 1]
-                && nsdf[*tau] >= nsdf[*tau + 1]
-        };
         // Short periods fall between lags, so compare interpolated peak heights.
-        let vertex = |tau: usize| parabolic_vertex(nsdf[tau - 1], nsdf[tau], nsdf[tau + 1]);
-        let best = (first_tau..max_period)
-            .filter(is_candidate)
-            .max_by(|&a, &b| vertex(a).1.total_cmp(&vertex(b).1))
+        let mut peaks = (first_tau..max_period).filter_map(|tau| {
+            let (a, b, c) = (nsdf[tau - 1], nsdf[tau], nsdf[tau + 1]);
+            (b >= Self::MIN_PERIODICITY && b >= a && b >= c).then(|| {
+                let (offset, height) = parabolic_vertex(a, b, c);
+                (tau as f32 + offset, height)
+            })
+        });
+        let best = peaks
+            .clone()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
             .ok_or(Miss::Aperiodic)?;
-        let cutoff = vertex(best).1 * Self::PEAK_CUTOFF;
-        let peak = (first_tau..=best)
-            .find(|&tau| is_candidate(&tau) && vertex(tau).1 >= cutoff)
-            .unwrap_or(best);
-        Ok(peak as f32 + vertex(peak).0)
+        let cutoff = best.1 * Self::PEAK_CUTOFF;
+        Ok(peaks
+            .find(|&(_, height)| height >= cutoff)
+            .unwrap_or(best)
+            .0)
     }
 
     fn compute_periodicity(&mut self, samples: &[f32], mean: f32, max_lag: usize) {
@@ -194,7 +193,6 @@ fn correlation_stats(y: &[f32]) -> [f64; 2] {
 }
 
 fn sliding_stats(data: &[f32], len: usize, count: usize, stats: &mut Vec<[f64; 2]>) {
-    stats.clear();
     stats.resize(count, [0.0; 2]);
     let mut current = correlation_stats(&data[..len]);
     stats[0] = current;
@@ -313,11 +311,7 @@ impl StableTrigger {
             .estimate_period(probe, sample_rate / factor as f32)
             .map(|period| period * factor as f32);
 
-        if detected == Err(Miss::Quiet) {
-            self.unlock();
-        }
-
-        self.stabilize(detected.ok(), elapsed)
+        self.stabilize(detected, elapsed)
             .and_then(|(period, fresh)| {
                 self.locate(trace, period, fresh, cycles, sample_rate, elapsed)
             })
@@ -330,19 +324,17 @@ impl StableTrigger {
 
     // Returns the period to track and whether it comes from a fresh estimate
     // rather than being held over from the previous lock.
-    fn stabilize(&mut self, detected: Option<f32>, elapsed: f32) -> Option<(f32, bool)> {
-        let Some(period) = detected else {
-            let period = self.period?;
+    fn stabilize(&mut self, detected: Result<f32, Miss>, elapsed: f32) -> Option<(f32, bool)> {
+        if let Ok(period) = detected {
+            self.missed_seconds = 0.0;
+            self.period = Some(period);
+        } else if self.period.is_some() {
             self.missed_seconds += elapsed;
-            if self.missed_seconds > Self::MAX_MISSED_SECONDS {
+            if detected == Err(Miss::Quiet) || self.missed_seconds > Self::MAX_MISSED_SECONDS {
                 self.unlock();
-                return None;
             }
-            return Some((period, false));
-        };
-        self.missed_seconds = 0.0;
-        self.period = Some(period);
-        Some((period, true))
+        }
+        Some((self.period?, detected.is_ok()))
     }
 
     fn locate(
@@ -495,12 +487,9 @@ impl StableTrigger {
             .map(|sample| sample.abs())
             .fold(0.0, f32::max);
         let scale = 1.0 / peak.max(f32::EPSILON);
-        for sample in &mut self.reference {
-            *sample *= scale;
-        }
         let weight = smoothing_weight(elapsed, Self::BUFFER_SMOOTHING);
         for (reference, &candidate) in self.reference.iter_mut().zip(&self.candidate) {
-            *reference = lerp(*reference, candidate, weight);
+            *reference = lerp(*reference * scale, candidate, weight);
         }
         self.reference_period = lerp(self.reference_period, period, weight);
     }
@@ -526,20 +515,14 @@ impl StableTrigger {
     }
 }
 
-fn find_rising_zero_crossing(
+fn rising_crossings(
     samples: &[f32],
-    mut frames: impl Iterator<Item = usize>,
-) -> Option<(usize, f32)> {
-    let mut previous = frames.next()?;
-    for current in frames {
-        let (lo, hi) = (previous.min(current), previous.max(current));
-        let (&a, &b) = samples.get(lo).zip(samples.get(hi))?;
-        if a <= 0.0 && b > 0.0 {
-            return Some((lo, -a / (b - a) * (hi - lo) as f32));
-        }
-        previous = current;
-    }
-    None
+    starts: std::ops::Range<usize>,
+) -> impl DoubleEndedIterator<Item = (usize, f32)> {
+    starts.filter_map(|i| {
+        let (a, b) = (samples[i], samples[i + 1]);
+        (a <= 0.0 && b > 0.0).then(|| (i, -a / (b - a)))
+    })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -552,7 +535,6 @@ pub struct OscilloscopeSnapshot {
     pub samples_per_channel: usize,
 }
 
-// Index of the separate trigger source buffer and of the linked trigger.
 const SOURCE: usize = TRACE_COUNT;
 
 #[derive(Default)]
@@ -593,66 +575,48 @@ impl OscilloscopeProcessor {
             .clamp(2, MAX_DSP_BUFFER_LEN);
         let sample_rate = self.config.sample_rate.hz();
         let max_period = (sample_rate / PeriodEstimator::MIN_HZ).ceil() as usize;
-        let probe_frames = max_period * 2;
-        let mut mode = self.config.trigger_mode;
-        let trigger_frames = match &mut mode {
-            TriggerMode::ZeroCrossing => base_frames + max_period + 1,
+        let (trigger_frames, cycles) = match self.config.trigger_mode {
+            TriggerMode::ZeroCrossing => (base_frames + max_period + 1, None),
             TriggerMode::Stable { num_cycles } => {
-                let (frames, bounded_cycles) =
-                    stable_history_frames(max_period, *num_cycles, sample_rate);
-                *num_cycles = bounded_cycles;
-                frames
+                let (frames, cycles) = stable_history_frames(max_period, num_cycles, sample_rate);
+                (frames, Some(cycles))
             }
         };
         let trigger_source = self.config.trigger_source;
         let history_frames = base_frames.max(trigger_frames).min(MAX_DSP_BUFFER_LEN);
         let elapsed = block.duration();
-        let capture = |trace: &[f32], trigger: &mut StableTrigger| {
-            (trace.len() >= base_frames).then(|| match mode {
-                TriggerMode::ZeroCrossing => zero_crossing_capture(trace, base_frames, max_period),
-                TriggerMode::Stable { num_cycles } => trigger.capture(
-                    trace,
-                    sample_rate,
-                    probe_frames,
-                    base_frames,
-                    num_cycles,
-                    elapsed,
-                ),
-            })
-        };
         let matching_trace = trace_channels
             .iter()
             .position(|&channel| channel == trigger_source);
-        let separate_source = matching_trace.map_or(trigger_source, |_| Channel::None);
-        let [channel_1, channel_2] = trace_channels;
-        for (buffer, channel) in
-            self.buffers
-                .iter_mut()
-                .zip([channel_1, channel_2, separate_source])
-        {
+        let separate_source = matching_trace.is_none().then_some(trigger_source);
+        let channels = trace_channels.into_iter().chain(separate_source);
+        for (buffer, channel) in self.buffers.iter_mut().zip(channels) {
             if channel != Channel::None {
                 buffer.extend(block.projected_frames(channel));
                 buffer.retain_back(history_frames);
             }
         }
 
-        let linked_capture = if trigger_source == Channel::None {
-            None
-        } else {
-            let buffer = &mut self.buffers[matching_trace.unwrap_or(SOURCE)];
-            capture(buffer.make_contiguous(), &mut self.triggers[SOURCE])
+        let mut capture = |slot: usize| {
+            let trace = self.buffers[slot].make_contiguous();
+            (trace.len() >= base_frames).then(|| match cycles {
+                None => zero_crossing_capture(trace, base_frames, max_period),
+                Some(cycles) => self.triggers[slot].capture(
+                    trace,
+                    sample_rate,
+                    max_period * 2,
+                    base_frames,
+                    cycles,
+                    elapsed,
+                ),
+            })
         };
-
-        let captures = std::array::from_fn(|slot| {
-            (trace_channels[slot] != Channel::None).then(|| {
-                linked_capture.or_else(|| {
-                    capture(
-                        self.buffers[slot].make_contiguous(),
-                        &mut self.triggers[slot],
-                    )
-                })
-            })?
-        });
+        let captures = if trigger_source == Channel::None {
+            std::array::from_fn(capture)
+        } else {
+            let linked = capture(matching_trace.unwrap_or(SOURCE))?;
+            trace_channels.map(|channel| (channel != Channel::None).then_some(linked))
+        };
 
         self.emit_snapshot(&captures, elapsed)
     }
@@ -733,16 +697,16 @@ fn stable_history_frames(max_period: usize, cycles: usize, sample_rate: f32) -> 
 
 fn zero_crossing_capture(samples: &[f32], frames: usize, search_range: usize) -> Capture {
     let end = samples.len() - 1;
-    let right = find_rising_zero_crossing(samples, (end.saturating_sub(search_range)..=end).rev())
+    let right = rising_crossings(samples, end.saturating_sub(search_range)..end)
+        .next_back()
         .unwrap_or((end, 0.0));
     let right_index = right.0 + right.1.ceil() as usize;
     // Compare fractional crossings, with half a sample of slack, so whole periods do not flicker.
     let target = right.0 as f32 + right.1 - frames as f32 - 0.5;
     let left_lo = target.max(0.0) as usize;
     let left_hi = (left_lo + search_range).min(right_index.saturating_sub(2));
-    let left = find_rising_zero_crossing(samples, left_lo..=left_hi)
-        .filter(|&(index, frac)| index as f32 + frac >= target)
-        .or_else(|| find_rising_zero_crossing(samples, left_lo + 1..=left_hi))
+    let left = rising_crossings(samples, left_lo..left_hi)
+        .find(|&(index, frac)| index as f32 + frac >= target)
         .unwrap_or((left_lo, 0.0));
     Capture {
         span: ((right.0 - left.0) as f32 + right.1 - left.1).max(1.0),
@@ -1074,7 +1038,7 @@ mod tests {
         for (channel, should_cross) in [(Channel::Mid, false), (Channel::Left, true)] {
             let projected: Vec<_> = block.projected_frames(channel).collect();
             assert_eq!(
-                find_rising_zero_crossing(&projected, 0..=4799).is_some(),
+                rising_crossings(&projected, 0..4799).next().is_some(),
                 should_cross
             );
         }
