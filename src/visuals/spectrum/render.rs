@@ -170,17 +170,16 @@ pub(super) fn cartesian_to_normalized(b: Rectangle, p: Point) -> [f32; 2] {
 
 fn sample_max(pts: &[[f32; 2]], lo: f32, hi: f32) -> f32 {
     let start = pts.partition_point(|p| p[0] < lo);
-    let hi_index = pts.partition_point(|p| p[0] < hi);
     let end = pts.partition_point(|p| p[0] <= hi);
     let at = |x, next| interpolate(x, next, pts.len(), |i| pts[i]);
     pts[start..end]
         .iter()
         .map(|p| p[1])
-        .fold(at(lo, start).max(at(hi, hi_index)), f32::max)
+        .fold(at(lo, start).max(at(hi, end)), f32::max)
 }
 
 /// Interpolates linearly between the `[x, y]` samples around `x`, holding the end values past
-/// either end. `next` is the first sample at or past `x`.
+/// either end.
 pub(super) fn interpolate(
     x: f32,
     next: usize,
@@ -191,7 +190,7 @@ pub(super) fn interpolate(
         return sample(next.min(len - 1))[1];
     }
     let ([x0, y0], [x1, y1]) = (sample(next - 1), sample(next));
-    lerp(y0, y1, (x - x0) / (x1 - x0).max(1e-6))
+    lerp(y0, y1, (x - x0) / (x1 - x0))
 }
 
 sdf_primitive!(
@@ -207,6 +206,9 @@ mod tests {
 
     #[test]
     fn range_max_handles_interpolation_and_duplicate_positions() {
+        let narrow = [[0.0, 0.0], [0.5, 0.0], [0.5 + 4.0 * f32::EPSILON, 1.0]];
+        assert_eq!(sample_max(&narrow, 0.5, 0.5 + 2.0 * f32::EPSILON), 0.5);
+
         let points = [[0.0, 0.1], [0.25, 0.8], [0.25, 0.4], [0.6, 0.3], [1.0, 0.9]];
 
         for (lo, hi, expected) in [
