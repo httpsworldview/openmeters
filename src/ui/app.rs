@@ -119,7 +119,7 @@ struct UiApp {
     // at most one popout exists for each VisualKind
     popout_windows: HashMap<window::Id, VisualContent>,
     exit_warning_until: Option<Instant>,
-    held_shortcut: Option<(iced::keyboard::key::Physical, Instant)>,
+    held_shortcuts: HashMap<iced::keyboard::key::Physical, Instant>,
 }
 
 impl UiApp {
@@ -161,7 +161,7 @@ impl UiApp {
             settings_scroll: ScrollGlow::default(),
             popout_windows: HashMap::default(),
             exit_warning_until: None,
-            held_shortcut: None,
+            held_shortcuts: HashMap::new(),
         };
         let restore_popouts = app.sync_visual_windows(data, data);
         (app, Task::batch([open_task, restore_popouts]))

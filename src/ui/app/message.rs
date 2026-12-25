@@ -153,12 +153,10 @@ pub(super) fn update(app: &mut UiApp, msg: Message) -> Task<Message> {
             app.frames.borrow_mut().watchdog(generation, Instant::now())
         }
         Message::ShortcutRepeated(key, at) => {
-            if app.held_shortcut.is_some_and(|(held, _)| held == key) {
-                app.held_shortcut = Some((key, at));
-            }
+            app.held_shortcuts.entry(key).and_modify(|last| *last = at);
         }
         Message::ShortcutReleased(key) => {
-            app.held_shortcut.take_if(|(held, _)| *held == key);
+            app.held_shortcuts.remove(&key);
         }
         _ => task = handle_input(app, msg),
     }
@@ -167,10 +165,8 @@ pub(super) fn update(app: &mut UiApp, msg: Message) -> Task<Message> {
 
 fn handle_input(app: &mut UiApp, msg: Message) -> Task<Message> {
     if let Message::Shortcut(key, at, _) = msg {
-        let previous = app.held_shortcut.replace((key, at));
-        if previous.is_some_and(|(held, last)| {
-            held == key && at.saturating_duration_since(last) < KEY_REPEAT_GAP
-        }) {
+        let last = app.held_shortcuts.insert(key, at);
+        if last.is_some_and(|last| at.saturating_duration_since(last) < KEY_REPEAT_GAP) {
             return Task::none();
         }
     }
@@ -432,6 +428,8 @@ mod tests {
         assert_actions!(update(&mut app, quit(Instant::now() - KEY_REPEAT_GAP)), []);
         // Repeats of the held key, and other keys' releases, are not the confirming keystroke.
         assert_actions!(update(&mut app, press_q(true)), []);
+        let pause = press_key("p", keyboard::key::Code::KeyP, false).unwrap();
+        assert_actions!(update(&mut app, pause), []);
         assert_actions!(update(&mut app, press_q(false)), []);
         let ctrl = release(keyboard::key::Code::ControlLeft);
         assert_actions!(update(&mut app, ctrl), []);
