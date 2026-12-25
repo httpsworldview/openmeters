@@ -123,12 +123,12 @@ impl Primitive for SpectrogramParams {
     ) {
         let scale_factor = vp.scale_factor();
         let layouts = &pipeline.layouts;
+        let pending = std::mem::take(&mut *crate::util::unpoison(self.pending.lock()));
         let res = pipeline
             .instances
             .entry(self.key)
+            .and_modify(|res| res.resize_ring(device, queue, layouts, self, &pending))
             .or_insert_with(|| Resources::new(device, layouts, self));
-        let pending = std::mem::take(&mut *crate::util::unpoison(self.pending.lock()));
-        res.resize_ring(device, queue, layouts, self, &pending);
         let margin = if self.looping.is_none() {
             (self.scroll_margin as f32 * scale_factor).ceil()
         } else {
@@ -137,7 +137,7 @@ impl Primitive for SpectrogramParams {
         res.resize_accum(device, &layouts.resolve, self, scale_factor, margin as u32);
         res.upload_pending(queue, self, &pending.uploads);
         let mut uniforms = Uniforms::from_params(self, vp.logical_size().into(), scale_factor);
-        uniforms.page_slot_mask = (res.ring.layout.page_columns as u32).next_power_of_two() - 1;
+        uniforms.page_slot_mask = (res.ring.page_columns as u32).next_power_of_two() - 1;
         let appended = res.columns + pending.uploads.len() as u64 == self.elapsed_columns
             && uniforms.accumulation_key() == res.uniform_cache.accumulation_key();
         res.columns = self.elapsed_columns;
@@ -435,14 +435,6 @@ struct Layouts {
     points: DataLayout,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RingLayout {
-    kind: ColumnKind,
-    stride: u64,
-    slots: u64,
-    page_columns: usize,
-}
-
 fn point_page_columns(
     maxima: impl IntoIterator<Item = u32>,
     slots: usize,
@@ -476,23 +468,18 @@ fn point_page_columns(
     }
 }
 
-fn ring_layout(p: &SpectrogramParams, was_paged: bool, binding: u64) -> RingLayout {
+fn page_columns(device: &wgpu::Device, p: &SpectrogramParams, was_paged: bool) -> usize {
     let maxima = p
         .slot_counts
         .chunks(PAGE_COLUMNS)
         .map(|counts| counts.iter().copied().max().unwrap_or(0));
-    RingLayout {
-        kind: p.col_kind,
-        stride: col_byte_stride(p.col_kind, p.points_per_column),
-        slots: u64::from(p.ring_capacity),
-        page_columns: point_page_columns(
-            maxima,
-            p.slot_counts.len(),
-            p.points_per_column,
-            was_paged,
-            binding,
-        ),
-    }
+    point_page_columns(
+        maxima,
+        p.slot_counts.len(),
+        p.points_per_column,
+        was_paged,
+        u64::from(device.limits().max_storage_buffer_binding_size),
+    )
 }
 
 // Carry page addressing in instance_index without per-page uniform bindings.
@@ -629,30 +616,27 @@ enum RingStorage {
     Classic {
         buf: wgpu::Buffer,
         bg: wgpu::BindGroup,
+        packed: Box<[u16]>,
     },
 }
 
 struct ColumnRing {
-    layout: RingLayout,
+    page_columns: usize,
     storage: RingStorage,
 }
 
 impl ColumnRing {
     fn column(&self, slot: usize) -> Option<(&wgpu::Buffer, u64, u64)> {
-        match &self.storage {
-            RingStorage::Classic { buf, .. } => {
-                Some((buf, slot as u64 * self.layout.stride, self.layout.stride))
+        let (buf, index, stride) = match &self.storage {
+            RingStorage::Classic { buf, packed, .. } => {
+                (buf, slot, size_of_val(packed.as_ref()) as u64)
             }
             RingStorage::Reassigned { pages } => {
-                let page = pages[slot / self.layout.page_columns].as_ref()?;
-                let stride = page.column_bytes();
-                Some((
-                    &page.buf,
-                    (slot % self.layout.page_columns) as u64 * stride,
-                    stride,
-                ))
+                let page = pages[slot / self.page_columns].as_ref()?;
+                (&page.buf, slot % self.page_columns, page.column_bytes())
             }
-        }
+        };
+        Some((buf, index as u64 * stride, stride))
     }
 }
 
@@ -702,7 +686,6 @@ struct Resources {
     ring: ColumnRing,
     accum: Option<AccumTarget>,
     columns: u64,
-    classic_upload_scratch: Vec<u16>,
     // Per slot splat x extent in columns, and the farthest right edge among them.
     spans: Vec<[f32; 2]>,
     reach: f32,
@@ -716,9 +699,8 @@ impl Resources {
             size_of::<Uniforms>() as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
-        let binding = u64::from(device.limits().max_storage_buffer_binding_size);
-        let layout = ring_layout(p, false, binding);
-        let ring = create_ring(device, layouts, &uniform_buf, p, layout);
+        let columns = page_columns(device, p, false);
+        let ring = create_ring(device, layouts, &uniform_buf, p, columns);
 
         Self {
             history: Arc::downgrade(&p.pending),
@@ -727,7 +709,6 @@ impl Resources {
             ring,
             accum: None,
             columns: 0,
-            classic_upload_scratch: Vec::new(),
             spans: vec![NO_SPAN; p.ring_capacity as usize],
             reach: f32::NEG_INFINITY,
         }
@@ -813,7 +794,7 @@ impl Resources {
         let RingStorage::Reassigned { pages } = &self.ring.storage else {
             return;
         };
-        let per_page = self.ring.layout.page_columns as u32;
+        let per_page = self.ring.page_columns as u32;
         let shift = self.uniform_cache.page_shift;
         let wrap = if wrapped { WRAP_BIT } else { 0 };
         pass.set_pipeline(&pipeline.accum);
@@ -853,34 +834,33 @@ impl Resources {
     ) {
         // The history key fixes the column format. Only resizing the view or
         // changing page density can move existing columns within this history.
-        let old = self.ring.layout;
-        let stable = !pending.resized && old.slots == u64::from(p.ring_capacity);
-        if stable && (old.kind == ColumnKind::Classic || pending.uploads.is_empty()) {
+        let capacity = self.uniform_cache.history_length;
+        let stable = !pending.resized && capacity == p.ring_capacity;
+        if stable && (p.col_kind == ColumnKind::Classic || pending.uploads.is_empty()) {
             return;
         }
-        let binding = u64::from(device.limits().max_storage_buffer_binding_size);
-        let layout = ring_layout(p, old.page_columns < old.slots as usize, binding);
-        if stable && old == layout {
+        let columns = page_columns(device, p, self.ring.page_columns < capacity as usize);
+        if stable && self.ring.page_columns == columns {
             return self.resize_point_pages(device, queue, &layouts.points, p, pending);
         }
         if let Some(accum) = &mut self.accum {
             crate::util::unpoison(accum.state.get_mut()).pending = Pending::Redraw;
         }
-        let ring = create_ring(device, layouts, &self.uniform_buf, p, layout);
+        let ring = create_ring(device, layouts, &self.uniform_buf, p, columns);
         let spans = std::mem::replace(&mut self.spans, vec![NO_SPAN; p.ring_capacity as usize]);
         if pending.uploads.len() < p.col_count as usize {
             let mut encoder = device.create_command_encoder(&Default::default());
             let write = self.uniform_cache.newest_col + 1;
-            for (src, dst) in p.retained_slots(old.slots as u32, write, pending.uploads.len()) {
+            for (src, dst) in p.retained_slots(capacity, write, pending.uploads.len()) {
                 self.spans[dst] = spans[src];
                 let (Some((from, src_offset, src_stride)), Some((to, dst_offset, dst_stride))) =
                     (self.ring.column(src), ring.column(dst))
                 else {
                     continue;
                 };
-                let bytes = match layout.kind {
-                    ColumnKind::Reassigned => col_byte_stride(layout.kind, p.slot_counts[dst]),
-                    ColumnKind::Classic => layout.stride,
+                let bytes = match p.col_kind {
+                    ColumnKind::Reassigned => col_byte_stride(p.col_kind, p.slot_counts[dst]),
+                    ColumnKind::Classic => src_stride,
                 }
                 .min(src_stride)
                 .min(dst_stride);
@@ -904,7 +884,7 @@ impl Resources {
         let RingStorage::Reassigned { pages } = &mut self.ring.storage else {
             return;
         };
-        let columns = self.ring.layout.page_columns;
+        let columns = self.ring.page_columns;
         let slots = p.newest_slots(pending.uploads.len()).enumerate();
         let pending_pages = slots.filter_map(|(offset, slot)| {
             (offset == 0 || slot.is_multiple_of(columns)).then_some(slot / columns)
@@ -1001,33 +981,25 @@ impl Resources {
         p: &SpectrogramParams,
         uploads: &VecDeque<SpectrogramColumn>,
     ) {
-        if p.col_kind == ColumnKind::Classic {
-            self.classic_upload_scratch
-                .resize((self.ring.layout.stride / 2) as usize, 0);
-        }
         for (slot, column) in p.newest_slots(uploads.len()).zip(uploads) {
-            if let SpectrogramColumn::Reassigned(points) = column {
-                let [lo, hi] = time_span(points);
-                self.spans[slot] = [lo - 0.5, hi + 0.5];
-                self.reach = self.reach.max(hi + 0.5);
-            }
             match (&mut self.ring.storage, column) {
-                // Runs skip empty columns, so their slots need no zeroing.
-                (RingStorage::Reassigned { pages }, SpectrogramColumn::Reassigned(points))
-                    if !points.is_empty() =>
-                {
-                    let columns = self.ring.layout.page_columns;
-                    if let Some(page) = &mut pages[slot / columns] {
+                (RingStorage::Reassigned { pages }, SpectrogramColumn::Reassigned(points)) => {
+                    let [lo, hi] = time_span(points);
+                    self.spans[slot] = [lo - 0.5, hi + 0.5];
+                    self.reach = self.reach.max(hi + 0.5);
+                    let columns = self.ring.page_columns;
+                    if !points.is_empty()
+                        && let Some(page) = &mut pages[slot / columns]
+                    {
                         page.write(queue, slot % columns, points);
                     }
                 }
-                (RingStorage::Classic { buf, .. }, SpectrogramColumn::Classic(mags)) => {
-                    let packed = &mut self.classic_upload_scratch;
+                (RingStorage::Classic { buf, packed, .. }, SpectrogramColumn::Classic(mags)) => {
                     let written = mags.len().min(packed.len());
                     packed[..written].copy_from_slice(&mags[..written]);
                     packed[written..].fill(pack_classic_db(DB_FLOOR));
-                    let offset = slot as u64 * self.ring.layout.stride;
-                    queue.write_buffer(buf, offset, bytemuck::cast_slice(packed));
+                    let bytes = bytemuck::cast_slice(packed);
+                    queue.write_buffer(buf, slot as u64 * bytes.len() as u64, bytes);
                 }
                 _ => {}
             }
@@ -1124,14 +1096,14 @@ fn create_ring(
     layouts: &Layouts,
     uniform_buf: &wgpu::Buffer,
     p: &SpectrogramParams,
-    layout: RingLayout,
+    page_columns: usize,
 ) -> ColumnRing {
     let copy = wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-    let storage = match layout.kind {
+    let storage = match p.col_kind {
         ColumnKind::Reassigned => {
             let pages: Vec<_> = p
                 .slot_counts
-                .chunks(layout.page_columns)
+                .chunks(page_columns)
                 .map(|counts| {
                     let layout = &layouts.points;
                     PointPage::new(device, layout, uniform_buf, counts, p.points_per_column)
@@ -1140,10 +1112,11 @@ fn create_ring(
             RingStorage::Reassigned { pages }
         }
         ColumnKind::Classic => {
+            let stride = col_byte_stride(p.col_kind, p.points_per_column);
             let buf = create_buffer(
                 device,
                 "Spectrogram mag ring",
-                layout.stride * layout.slots,
+                stride * u64::from(p.ring_capacity),
                 copy | wgpu::BufferUsages::STORAGE,
             );
             let bg = make_bind_group(
@@ -1152,10 +1125,17 @@ fn create_ring(
                 uniform_buf,
                 buf.as_entire_binding(),
             );
-            RingStorage::Classic { buf, bg }
+            RingStorage::Classic {
+                buf,
+                bg,
+                packed: vec![0; (stride / 2) as usize].into_boxed_slice(),
+            }
         }
     };
-    ColumnRing { layout, storage }
+    ColumnRing {
+        page_columns,
+        storage,
+    }
 }
 
 fn make_bind_group(
