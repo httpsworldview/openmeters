@@ -1,6 +1,6 @@
 # Targets: check tarball deb rpm all checksums clean
 
-REPO_ROOT := $(CURDIR)/..
+REPO_ROOT := ..
 VERSION := $(shell awk '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^version[[:space:]]*=/{n=split($$0,a,"\""); print a[2]; exit}' $(REPO_ROOT)/Cargo.toml)
 $(if $(VERSION),,$(error could not parse version from $(REPO_ROOT)/Cargo.toml))
 
@@ -19,7 +19,7 @@ override GLIBC_VERSION := $(shell \
 	| sort -Vu \
 	| tail -n 1)
 
-TARBALL := $(DIST)/openmeters-$(VERSION)-$(TRIPLE).tar.xz
+TARBALL := $(STAGE).tar.xz
 DEB     := $(DIST)/openmeters_$(VERSION)-$(RELEASE)_amd64.deb
 RPM     := $(DIST)/openmeters-$(VERSION)-$(RELEASE).x86_64.rpm
 
@@ -28,15 +28,11 @@ SOURCE_DATE_EPOCH ?= $(shell git -C $(REPO_ROOT) log -1 --pretty=%ct 2>/dev/null
 TAR_REPRO_FLAGS := --owner=0 --group=0 --numeric-owner --sort=name \
                    --mtime=@$(SOURCE_DATE_EPOCH)
 
-export VERSION
-export RELEASE
-export GLIBC_VERSION
-export MIN_PIPEWIRE_VERSION
-export SOURCE_DATE_EPOCH
+export VERSION RELEASE GLIBC_VERSION MIN_PIPEWIRE_VERSION SOURCE_DATE_EPOCH
 
 .PHONY: all check nfpm-check tarball deb rpm checksums clean
 
-all: tarball deb rpm checksums
+all: checksums
 
 check:
 	@test -n "$(TRIPLE)" || { echo "could not determine host triple from rustc" >&2; exit 1; }
@@ -70,24 +66,19 @@ tarball: check | $(DIST)
 	install -Dm0644 $(REPO_ROOT)/LICENSE                   $(STAGE)/share/licenses/openmeters/LICENSE
 	install -Dm0644 $(REPO_ROOT)/docs/licenses/iced_widget_pane_grid.md $(STAGE)/share/licenses/openmeters/iced_widget_pane_grid.md
 	install -Dm0644 $(REPO_ROOT)/README.md                 $(STAGE)/README.md
-	tar $(TAR_REPRO_FLAGS) -cJf $(TARBALL) -C $(DIST) openmeters-$(VERSION)-$(TRIPLE)
+	tar $(TAR_REPRO_FLAGS) -cJf $(TARBALL) -C $(DIST) $(notdir $(STAGE))
 	@echo "==> $(TARBALL)"
 
 # nfpm (deb / rpm)
-deb: nfpm-check | $(DIST)
-	nfpm package --config $(CURDIR)/nfpm.yaml --packager deb --target $(DIST)/
-	@echo "==> $(DEB)"
-
-rpm: nfpm-check | $(DIST)
-	nfpm package --config $(CURDIR)/nfpm.yaml --packager rpm --target $(DIST)/
-	@echo "==> $(RPM)"
+deb: PACKAGE := $(DEB)
+rpm: PACKAGE := $(RPM)
+deb rpm: nfpm-check | $(DIST)
+	nfpm package --config nfpm.yaml --packager $@ --target $(PACKAGE)
+	@echo "==> $(PACKAGE)"
 
 # Checksums
 checksums: tarball deb rpm
-	cd $(DIST) && sha256sum \
-	    $(notdir $(TARBALL)) \
-	    $(notdir $(DEB)) \
-	    $(notdir $(RPM)) > SHA256SUMS
+	cd $(DIST) && sha256sum $(notdir $(TARBALL) $(DEB) $(RPM)) > SHA256SUMS
 	@echo "==> $(DIST)/SHA256SUMS"
 
 clean:

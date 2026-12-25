@@ -6,10 +6,15 @@ Files: *
 Copyright: 2026 Maika Namuo
 License: GPL-3.0-or-later
 
-Files: src/ui/widgets/pane_grid.rs docs/licenses/iced_widget_pane_grid.md
+Files: src/ui/widgets/pane_grid.rs
+Copyright: 2026 Maika Namuo
+           2019 Héctor Ramón, Iced contributors
+License: GPL-3.0-or-later and MIT
+Comment: Adapted from iced_widget's pane_grid widget.
+
+Files: docs/licenses/iced_widget_pane_grid.md
 Copyright: 2019 Héctor Ramón, Iced contributors
 License: MIT
-Comment: src/ui/widgets/pane_grid.rs is adapted from iced_widget's pane_grid widget.
 
 License: GPL-3.0-or-later
  OpenMeters is licensed under the GNU General Public License version 3 or later.
