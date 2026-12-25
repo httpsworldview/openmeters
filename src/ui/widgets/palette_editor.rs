@@ -147,7 +147,7 @@ impl PaletteEditor {
     pub fn update(&mut self, event: PaletteEvent) -> Option<PaletteChange> {
         // An event that ends a drag saves what the drag changed.
         use PaletteEvent::*;
-        match event {
+        let changed = match event {
             Select(index) => {
                 self.active = index
                     .filter(|&i| i < self.palette.labels.len())
@@ -166,14 +166,12 @@ impl PaletteEditor {
                 self.scroll.update(event);
                 return None;
             }
-            Commit | ApplyHex => {
-                if let Some(color) = self.draft_color() {
-                    self.set_color(color, None);
-                } else if event == ApplyHex {
-                    // Blurring the hex input by starting a drag must not end it.
-                    return None;
-                }
-            }
+            Commit | ApplyHex => match self.draft_color() {
+                Some(color) => self.set_color(color, None),
+                // Blurring the hex input by starting a drag must not end it.
+                None if event == ApplyHex => return None,
+                None => false,
+            },
             Adjust(edit) => {
                 self.adjust(edit);
                 return Some(PaletteChange::Preview);
@@ -186,21 +184,22 @@ impl PaletteEditor {
                 }
                 return Some(PaletteChange::Preview);
             }
-            ResetColor => {
-                if let Some(index) = self.active_index() {
-                    self.set_color(self.palette.defaults[index], None);
-                }
-            }
-            AdjustSpread { index, spread } => self.spreads[index] = spread,
+            ResetColor => self
+                .active_index()
+                .is_some_and(|index| self.set_color(self.palette.defaults[index], None)),
+            AdjustSpread { index, spread } => set_if_changed(&mut self.spreads[index], spread),
             Reset => {
+                let changed = !self.is_default();
                 self.active = None;
                 self.colors.copy_from_slice(self.palette.defaults);
                 self.positions
                     .copy_from_slice(self.palette.default_positions);
                 self.spreads.fill(1.0);
+                changed
             }
-        }
+        };
         self.save_changes()
+            .or(changed.then_some(PaletteChange::Preview))
     }
 
     /// Saves changes since the last save, e.g. from a drag whose release was lost.
@@ -220,7 +219,10 @@ impl PaletteEditor {
             HsvEdit::SatVal(s, v) => hsv = [hsv[0], s, v],
             HsvEdit::Hue(h) => hsv[0] = h,
             // Opacity edits skip the lossy HSV round trip.
-            HsvEdit::Alpha(a) => return self.set_color(with_alpha(base, a), Some(hsv)),
+            HsvEdit::Alpha(a) => {
+                self.set_color(with_alpha(base, a), Some(hsv));
+                return;
+            }
         }
         self.set_color(from_hsv(hsv, base.a), Some(hsv));
     }
@@ -237,15 +239,17 @@ impl PaletteEditor {
         })
     }
 
-    fn set_color(&mut self, color: Color, hsv: Option<[f32; 3]>) {
+    fn set_color(&mut self, color: Color, hsv: Option<[f32; 3]>) -> bool {
         let Some(active) = &mut self.active else {
-            return;
+            return false;
         };
-        if !colors_equal(self.colors[active.index], color) {
+        let changed = !colors_equal(self.colors[active.index], color);
+        if changed {
             self.colors[active.index] = color;
         }
         active.hex_draft = None;
         active.hsv = hsv.unwrap_or_else(|| to_hsv(color, active.hsv));
+        changed
     }
 
     pub fn colors(&self) -> &[Color] {
@@ -796,5 +800,19 @@ mod tests {
         assert_eq!(editor.update(Reset), Some(Save));
         assert_eq!(editor.update(Commit), None);
         assert_eq!(editor.colors(), waveform::COLORS);
+        for reset in [Reset, ResetColor] {
+            editor.update(Select(Some(0)));
+            assert_eq!(editor.update(Adjust(Alpha(0.5))), Some(Preview));
+            assert_eq!(editor.update(reset), Some(Preview));
+            assert_eq!(editor.colors(), waveform::COLORS);
+            assert_eq!(editor.update(Commit), None);
+        }
+        editor.set_colors(white);
+        editor.update(Select(Some(0)));
+        editor.update(Adjust(Alpha(0.5)));
+        editor.update(EditHex(Some("#fff".into())));
+        assert_eq!(editor.update(ApplyHex), Some(Preview));
+        assert_eq!(editor.colors(), white);
+        assert_eq!(editor.update(Commit), None);
     }
 }
