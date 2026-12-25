@@ -69,9 +69,7 @@ pub(super) enum Message {
     Shortcut(keyboard::key::Physical, Instant, ShortcutAction),
     ShortcutRepeated(keyboard::key::Physical, Instant),
     ShortcutReleased(keyboard::key::Physical),
-    BarResizeStart,
-    BarResizeMove(iced::Point),
-    BarResizeEnd,
+    BarResize(window::Id, DragEvent),
     WindowClosed(window::Id),
     WindowResized(window::Id, Size),
     Settings(window::Id, SettingsMessage),
@@ -101,11 +99,10 @@ pub(super) fn shell_event(event: ShellEvent) -> Option<Message> {
     Some(Message::BarOutput(output.id, output.info.name, change))
 }
 
-pub(super) fn bar_drag_events(evt: Event, _: event::Status, _: window::Id) -> Option<Message> {
+pub(super) fn bar_drag_events(evt: Event, _: event::Status, id: window::Id) -> Option<Message> {
     match DragEvent::from_event(&evt)? {
         DragEvent::Press => None,
-        DragEvent::Move(position) => Some(Message::BarResizeMove(position)),
-        DragEvent::Release => Some(Message::BarResizeEnd),
+        drag => Some(Message::BarResize(id, drag)),
     }
 }
 
@@ -188,9 +185,7 @@ fn handle_input(app: &mut UiApp, msg: Message) -> Task<Message> {
                 .update(visuals_msg, &app.visual_manager, &app.settings_handle)
         }
         Message::Shortcut(_, _, action) => return action.run(app),
-        Message::BarResizeStart => app.begin_bar_resize(),
-        Message::BarResizeMove(pos) => app.handle_bar_resize(pos),
-        Message::BarResizeEnd => app.finish_bar_resize(),
+        Message::BarResize(id, drag) => app.handle_bar_resize(id, drag),
         Message::SettingsFilesChanged => {
             app.settings_handle.reload();
             app.config_page.refresh_theme_choices();
@@ -207,7 +202,7 @@ fn handle_input(app: &mut UiApp, msg: Message) -> Task<Message> {
             }
         }
         Message::BarWindowOutput(window, output)
-            if matches!(app.main_window, super::MainWindow::Bar(Some(id)) if id == window)
+            if app.main_window == super::MainWindow::Bar(Some(window))
                 && app.bar_outputs.set_current(
                     output,
                     app.settings_handle.borrow().data.bar.monitor.as_deref(),
@@ -463,7 +458,7 @@ mod tests {
         assert_actions!(update(&mut app, WindowClosed(old)), []);
         assert_actions!(app.sync_main_window(&settings, &settings), []);
         assert_actions!(app.sync_visual_windows(&settings, &settings), []);
-        assert_actions!(update(&mut app, BarResizeStart), []);
+        assert_actions!(update(&mut app, BarResize(old, DragEvent::Press)), []);
         assert!(app.bar_resize_state.is_none());
         let id = base(press(&mut app, ToggleConfig));
         assert_actions!(update(&mut app, WindowClosed(id)), []);
@@ -476,6 +471,26 @@ mod tests {
             [Output(ExclusiveZoneChange { zone_size: 120, .. })]
         );
         assert_eq!(app.settings_handle.borrow().data.bar.height.get(), 120);
+        let drag = |window, event| {
+            bar_drag_events(Event::Mouse(event), event::Status::Ignored, window).unwrap()
+        };
+        let moved = |y| iced::mouse::Event::CursorMoved {
+            position: iced::Point::new(0.0, y),
+        };
+        let release = iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left);
+        assert_actions!(update(&mut app, BarResize(bar, DragEvent::Press)), []);
+        assert_actions!(update(&mut app, drag(bar, moved(20.0))), []);
+        assert_actions!(update(&mut app, drag(old, moved(100.0))), []);
+        assert_actions!(update(&mut app, drag(old, release)), []);
+        assert!(app.bar_resize_state.is_some());
+        assert_actions!(update(&mut app, drag(bar, release)), []);
+        assert_actions!(update(&mut app, BarResize(bar, DragEvent::Press)), []);
+        let resized = update(&mut app, WindowResized(bar, Size::new(1920.0, 140.0)));
+        assert_actions!(
+            resized,
+            [Output(ExclusiveZoneChange { zone_size: 140, .. })]
+        );
+        assert_actions!(update(&mut app, drag(bar, release)), []);
         let decorations = Config(ConfigMessage::DecorationsToggled(true));
         assert_actions!(update(&mut app, decorations), []);
     }

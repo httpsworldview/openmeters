@@ -95,7 +95,7 @@ pub(super) fn open_tool_base_window(use_layershell: bool) -> (window::Id, Task<M
     open_base_window(use_layershell, TOOL_WINDOW_SIZE, true)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MainWindow {
     Window(window::Id),
     Bar(Option<window::Id>),
@@ -149,7 +149,6 @@ fn popout_window_size(settings: PopoutWindowSettings) -> Size {
 pub(super) struct BarResizeState {
     // Where the drag began, from its first move: the press carries no position.
     pub start_y: Option<f32>,
-    pub start_height: BarHeight,
     pub pending_height: BarHeight,
 }
 
@@ -294,7 +293,7 @@ impl UiApp {
     }
 
     pub(super) fn handle_window_resize(
-        &self,
+        &mut self,
         window_id: window::Id,
         new_size: Size,
     ) -> Task<Message> {
@@ -302,6 +301,9 @@ impl UiApp {
         match self.window(window_id) {
             AppWindow::Main if self.main_window.is_bar() => {
                 let height = clamp_bar_height(new_size.height.round() as u32);
+                if self.settings_handle.borrow().data.bar.height != height {
+                    self.bar_resize_state = None;
+                }
                 self.settings_handle.observe(|s| s.bar.height = height);
                 return Task::done(Message::ExclusiveZoneChange {
                     id: window_id,
@@ -351,6 +353,7 @@ impl UiApp {
         if let MainWindow::Bar(Some(id)) = self.main_window
             && old.bar != new.bar
         {
+            self.bar_resize_state = None;
             let height = new.bar.height.get();
             return Task::batch([
                 Task::done(Message::LayoutChange {

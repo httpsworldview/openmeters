@@ -14,7 +14,7 @@ use crate::ui::settings::ActiveSettings;
 use crate::ui::theme;
 use crate::ui::visuals::VisualsPage;
 use crate::ui::widgets::{
-    fill,
+    DragEvent, fill,
     frame_clock::{FrameCoordinator, frame_clock, frame_watchdog},
     scroll_glow::ScrollGlow,
 };
@@ -215,35 +215,33 @@ impl UiApp {
         task
     }
 
-    fn begin_bar_resize(&mut self) {
-        if !matches!(self.main_window, MainWindow::Bar(Some(_))) {
+    fn handle_bar_resize(&mut self, id: window::Id, drag: DragEvent) {
+        if self.main_window != MainWindow::Bar(Some(id)) {
             return;
         }
-        let height = self.settings_handle.borrow().data.bar.height;
-        self.bar_resize_state = Some(BarResizeState {
-            start_y: None,
-            start_height: height,
-            pending_height: height,
-        });
-    }
-
-    fn handle_bar_resize(&mut self, position: iced::Point) {
-        if let Some(state) = &mut self.bar_resize_state {
-            let alignment = self.settings_handle.borrow().data.bar.alignment;
-            let start_y = *state.start_y.get_or_insert(position.y);
-            let delta = match alignment {
-                BarAlignment::Top => position.y - start_y,
-                BarAlignment::Bottom => start_y - position.y,
-            };
-            state.pending_height =
-                clamp_bar_height((state.start_height.get() as f32 + delta).round() as u32);
-        }
-    }
-
-    fn finish_bar_resize(&mut self) {
-        if let Some(state) = self.bar_resize_state.take() {
-            self.settings_handle
-                .edit(|s| s.bar.height = state.pending_height);
+        match (drag, &mut self.bar_resize_state) {
+            (DragEvent::Press, state) => {
+                *state = Some(BarResizeState {
+                    start_y: None,
+                    pending_height: self.settings_handle.borrow().data.bar.height,
+                });
+            }
+            (DragEvent::Move(position), Some(state)) => {
+                let bar = &self.settings_handle.borrow().data.bar;
+                let start_y = *state.start_y.get_or_insert(position.y);
+                let delta = match bar.alignment {
+                    BarAlignment::Top => position.y - start_y,
+                    BarAlignment::Bottom => start_y - position.y,
+                };
+                state.pending_height =
+                    clamp_bar_height((bar.height.get() as f32 + delta).round() as u32);
+            }
+            (DragEvent::Release, Some(state)) => {
+                self.settings_handle
+                    .edit(|s| s.bar.height = state.pending_height);
+                self.bar_resize_state = None;
+            }
+            (_, None) => {}
         }
     }
 
@@ -301,25 +299,25 @@ impl UiApp {
     }
 
     fn wrap_bar_resize<'a>(&'a self, content: Element<'a, Message>) -> Element<'a, Message> {
-        let bar = &self.settings_handle.borrow().data.bar;
-        if !self.main_window.is_bar() {
+        let MainWindow::Bar(Some(id)) = self.main_window else {
             return content;
-        }
+        };
+        let bar = &self.settings_handle.borrow().data.bar;
         let handle = mouse_area(
             Space::new()
                 .width(Length::Fill)
                 .height(BAR_RESIZE_HANDLE_THICKNESS),
         )
-        .on_press(Message::BarResizeStart)
+        .on_press(Message::BarResize(id, DragEvent::Press))
         // Drag events only flow once the press is handled, so a release batched with it ends here.
-        .on_release(Message::BarResizeEnd)
+        .on_release(Message::BarResize(id, DragEvent::Release))
         .interaction(iced::mouse::Interaction::ResizingVertically);
         let handle_layer = fill(handle).align_y(match bar.alignment {
             BarAlignment::Top => Vertical::Bottom,
             BarAlignment::Bottom => Vertical::Top,
         });
         let overlay = self.bar_resize_state.as_ref().map(|state| {
-            let (current, pending) = (state.start_height.get(), state.pending_height.get());
+            let (current, pending) = (bar.height.get(), state.pending_height.get());
             container(text(format!("{current} px -> {pending} px")).size(theme::TITLE_TEXT_SIZE))
                 .center(Length::Fill)
                 .style(theme::resize_overlay)

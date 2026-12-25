@@ -24,6 +24,7 @@ use iced::{
 };
 use std::{borrow::Cow, collections::BTreeSet, fmt};
 
+#[derive(Debug, Clone, Copy)]
 pub(super) enum DragEvent {
     Press,
     Move(iced::Point),
