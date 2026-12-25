@@ -80,7 +80,7 @@ impl lossy::ReadFields for ThemeFile {
 }
 
 pub(super) struct ThemeStore {
-    dir: PathBuf,
+    pub(super) dir: PathBuf,
 }
 
 impl ThemeStore {
@@ -90,19 +90,14 @@ impl ThemeStore {
         }
     }
 
-    pub(super) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     pub(super) fn list(&self) -> Vec<ThemeChoice> {
         let mut choices = vec![ThemeChoice(None)];
         if let Ok(entries) = fs::read_dir(&self.dir) {
             choices.extend(entries.flatten().filter_map(|entry| {
-                let path = entry.path();
-                let stem = path.file_stem()?.to_str()?;
-                let json = path.extension().is_some_and(|e| e == "json");
+                let file = entry.file_name();
+                let stem = file.to_str()?.strip_suffix(".json")?;
                 // A file whose stem is not already a theme name could not be opened by it.
-                let name = ThemeName::new(stem).filter(|name| json && name.0 == stem)?;
+                let name = ThemeName::new(stem).filter(|name| name.0 == stem)?;
                 Some(ThemeChoice(Some(name)))
             }));
         }

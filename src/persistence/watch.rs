@@ -4,7 +4,7 @@
 use crate::util::Notifier;
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags as W};
 use rustix::io::Errno;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::iter;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
@@ -30,34 +30,35 @@ pub(super) fn start(dirs: [PathBuf; 2], changes: Notifier) {
 
 fn watch_loop(dirs: &[PathBuf], changes: &Notifier) -> io::Result<!> {
     // Reads shouldn't wake the watcher
-    let mask = W::CLOSE_WRITE | W::MOVED_TO | W::MOVED_FROM | W::CREATE | W::DELETE | W::ONLYDIR;
+    let mask = W::CLOSE_WRITE | W::MOVE | W::MOVE_SELF | W::CREATE | W::DELETE | W::ONLYDIR;
     let mut buf = [MaybeUninit::uninit(); 4096];
     let mut warned = false;
     loop {
         let inotify = inotify::init(CreateFlags::CLOEXEC)?;
         let mut watched = Vec::new();
-        let mut watch_dir = |dir: &Path, entry: Option<&OsStr>| -> Result<(), Errno> {
-            let wd = inotify::add_watch(&inotify, dir, mask)?;
-            watched.push((wd, entry.map(OsStr::to_owned)));
-            Ok(())
+        let mut watch_dir = |dir: &Path, mut entry: Option<OsString>| {
+            for path in dir.ancestors() {
+                match inotify::add_watch(&inotify, path, mask) {
+                    Ok(wd) => {
+                        watched.push((wd, entry));
+                        return Ok(());
+                    }
+                    Err(Errno::NOENT) => entry = path.file_name().map(Into::into),
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(Errno::NOENT)
         };
         for dir in dirs {
-            let mut entry = None;
-            let added = dir.ancestors().find_map(|path| {
-                let added = watch_dir(path, entry);
-                entry = path.file_name();
-                (added != Err(Errno::NOENT)).then_some(added)
-            });
-            if let Some(Err(err)) = added
+            if let Err(err) = watch_dir(dir, None)
                 && !std::mem::replace(&mut warned, true)
             {
                 warn!("[settings] cannot watch {dir:?}: {err}");
             }
             for link in link_entries(dir) {
-                let Some(parent) = link.parent() else {
-                    continue;
-                };
-                if let Err(err) = watch_dir(parent, link.file_name()) {
+                if let Some(parent) = link.parent()
+                    && let Err(err) = watch_dir(parent, link.file_name().map(Into::into))
+                {
                     debug!("[settings] cannot watch {link:?}: {err}");
                 }
             }

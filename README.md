@@ -221,9 +221,10 @@ Settings are stored in `$XDG_CONFIG_HOME/openmeters/` (default
 `~/.config/openmeters/`) as `settings.json` and `themes/*.json`. Both
 can be edited by hand and reload while OpenMeters runs.
 
-- Values outside the GUI's ranges are accepted. Unknown keys are
-  logged and dropped; invalid or out-of-range values are logged and
-  replaced with defaults.
+- Some settings accept values beyond the GUI's range, but the file
+  still has limits. For example, `bar.height` must be between 24 and
+  800. Invalid fields are logged and reset to their defaults. Unknown
+  keys are logged and dropped on save.
 - Files with invalid JSON syntax are ignored. Changing a setting in
   the GUI overwrites an invalid `settings.json`; an invalid theme is
   only overwritten by saving a theme under its name.

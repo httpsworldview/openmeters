@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use super::{PendingWrite, lossy};
-use crate::util::{Notifier, unpoison};
+use super::{lossy, pending_write, resolve_links};
+use crate::util::{Notifier, set_if_changed, unpoison};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -36,7 +36,6 @@ fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// The file as this app last read or wrote it.
-#[derive(Default)]
 struct Disk {
     bytes: Option<Vec<u8>>,
     generation: u64,
@@ -49,10 +48,10 @@ struct File {
     changes: Notifier,
 }
 
-type SaveRequest = (String, u64);
+type SaveRequest = (Vec<u8>, u64);
 
 /// A JSON file that outside programs may edit too.
-pub(super) struct Document<T> {
+pub(super) struct Document<T: Stored> {
     file: Arc<File>,
     writable: bool,
     unreadable: bool,
@@ -61,19 +60,31 @@ pub(super) struct Document<T> {
 }
 
 impl<T: Stored> Document<T> {
-    pub(super) fn open(path: PathBuf, changes: &Notifier) -> (Self, Option<T>) {
-        let file = Arc::new(File {
-            path,
-            disk: Mutex::default(),
-            changes: changes.clone(),
-        });
-        let mut document = Self {
-            file,
+    fn new(path: PathBuf, changes: &Notifier, bytes: Option<Vec<u8>>) -> Self {
+        Self {
+            file: Arc::new(File {
+                path,
+                disk: Mutex::new(Disk {
+                    bytes,
+                    generation: 0,
+                }),
+                changes: changes.clone(),
+            }),
             writable: true,
             unreadable: false,
             saver: None,
             value: PhantomData,
-        };
+        }
+    }
+
+    pub(super) fn create(path: PathBuf, changes: &Notifier, value: &T) -> io::Result<Self> {
+        let json = serde_json::to_vec_pretty(value)?;
+        pending_write(&path, &json)?.persist_noclobber(&path)?;
+        Ok(Self::new(path, changes, Some(json)))
+    }
+
+    pub(super) fn open(path: PathBuf, changes: &Notifier) -> (Self, Option<T>) {
+        let mut document = Self::new(path, changes, None);
         let value = document.reload();
         (document, value)
     }
@@ -81,26 +92,19 @@ impl<T: Stored> Document<T> {
     pub(super) fn reload(&mut self) -> Option<T> {
         let path = &self.file.path;
         let mut disk = unpoison(self.file.disk.lock());
-        let bytes = match read_file(path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
+        let bytes = read_file(path)
+            .inspect_err(|err| {
                 if !std::mem::replace(&mut self.unreadable, true) {
                     warn!("[settings] cannot read {path:?}: {err}");
                 }
-                return None;
-            }
-        };
+            })
+            .ok()?;
         self.unreadable = false;
-        if bytes == disk.bytes {
+        if !set_if_changed(&mut disk.bytes, bytes) {
             return None;
         }
-        let parsed = bytes.as_deref().map(T::from_json_lossy);
-        disk.bytes = bytes;
-        let Some(parsed) = parsed else {
-            // Nothing is left to protect
-            self.writable = true;
-            return None;
-        };
+        self.writable = true;
+        let parsed = T::from_json_lossy(disk.bytes.as_deref()?);
         disk.generation += 1;
         self.writable = parsed.is_ok();
         parsed
@@ -123,18 +127,17 @@ impl<T: Stored> Document<T> {
                 Err(err) => warn!("[settings] saving without debounce: {err}"),
             }
         }
-        match &self.saver {
-            Some((sender, _)) => drop(sender.send(request)),
-            None => {
-                self.file.commit(request);
-            }
+        if let Some((sender, _)) = &self.saver {
+            drop(sender.send(request));
+        } else {
+            self.file.commit(request);
         }
     }
 
     /// Saves now, returning whether the file holds `value`.
-    pub(super) fn write(&mut self, value: &T, explicit: bool) -> bool {
+    pub(super) fn write(&mut self, value: &T) -> bool {
         self.flush(); // older pending save must not land after this
-        self.request(value, explicit)
+        self.request(value, true)
             .is_some_and(|request| self.file.commit(request))
     }
 
@@ -143,14 +146,12 @@ impl<T: Stored> Document<T> {
         if !self.writable {
             return None;
         }
-        let json = serde_json::to_string_pretty(value)
+        let json = serde_json::to_vec_pretty(value)
             .inspect_err(|err| warn!("[settings] serialization failed: {err}"))
             .ok()?;
         Some((json, unpoison(self.file.disk.lock()).generation))
     }
-}
 
-impl<T> Document<T> {
     pub(super) fn path(&self) -> &Path {
         &self.file.path
     }
@@ -166,7 +167,7 @@ impl<T> Document<T> {
     }
 }
 
-impl<T> Drop for Document<T> {
+impl<T: Stored> Drop for Document<T> {
     fn drop(&mut self) {
         self.flush();
     }
@@ -192,19 +193,19 @@ impl File {
 
     fn try_commit(&self, (json, generation): SaveRequest) -> io::Result<bool> {
         let path = &self.path;
-        let superseded = |disk: &Disk| disk.generation != generation;
         {
             let disk = unpoison(self.disk.lock());
-            if superseded(&disk) {
+            if disk.generation != generation {
                 return Ok(false);
             }
-            if disk.bytes.as_deref() == Some(json.as_bytes()) {
+            if disk.bytes.as_ref() == Some(&json) && read_file(path)? == disk.bytes {
                 return Ok(true);
             }
         }
-        let write = PendingWrite::new(path, &json)?;
+        let (_, target) = resolve_links(path);
+        let write = pending_write(&target, &json)?;
         let mut disk = unpoison(self.disk.lock());
-        if superseded(&disk) {
+        if disk.generation != generation {
             return Ok(false);
         }
         // outside edits take priority
@@ -214,8 +215,8 @@ impl File {
             self.changes.notify();
             return Ok(false);
         }
-        write.commit()?;
-        disk.bytes = Some(json.into_bytes());
+        write.persist(target)?;
+        disk.bytes = Some(json);
         Ok(true)
     }
 }

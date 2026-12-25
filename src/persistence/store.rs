@@ -40,20 +40,23 @@ struct SettingsManager {
     file_changes: Notifier,
 }
 
+fn edited<T: Clone + PartialEq>(current: &T, edit: impl FnOnce(&mut T)) -> Option<T> {
+    let mut next = current.clone();
+    edit(&mut next);
+    (&next != current).then_some(next)
+}
+
 fn open_theme(
-    store: &ThemeStore,
+    path: Option<PathBuf>,
     changes: &Notifier,
-    name: Option<&ThemeName>,
 ) -> (Option<Document<ThemeFile>>, ThemeFile) {
-    let Some(name) = name else {
+    let Some(path) = path else {
         return (None, ThemeFile::default());
     };
-    let (document, theme) = Document::open(store.path(name), changes);
+    let (document, theme) = Document::open(path, changes);
     if theme.is_none() {
-        warn!(
-            "[settings] showing built-in colors for theme {:?}",
-            name.as_str()
-        );
+        let path = document.path();
+        warn!("[settings] showing built-in colors for {path:?}");
     }
     (Some(document), theme.unwrap_or_default())
 }
@@ -64,7 +67,8 @@ impl SettingsManager {
         let file_changes = Notifier::default();
         let (document, data) = Document::open(dir.join("settings.json"), &file_changes);
         let data: UiSettings = data.unwrap_or_default();
-        let (theme_document, theme) = open_theme(&theme_store, &file_changes, data.theme.as_ref());
+        let path = data.theme.as_ref().map(|name| theme_store.path(name));
+        let (theme_document, theme) = open_theme(path, &file_changes);
         Self {
             current: Snapshot {
                 data: Rc::new(data),
@@ -84,9 +88,7 @@ impl SettingsManager {
     }
 
     fn edit(&mut self, edit: impl FnOnce(&mut UiSettings)) {
-        let mut data = (*self.current.data).clone();
-        edit(&mut data);
-        if data != *self.current.data {
+        if let Some(data) = edited(self.current.data.as_ref(), edit) {
             self.document.save(&data, true);
             self.set_data(data);
         }
@@ -96,20 +98,16 @@ impl SettingsManager {
         if let Some(applied) = &mut self.applied {
             observe(Rc::make_mut(&mut applied.data));
         }
-        let mut data = (*self.current.data).clone();
-        observe(&mut data);
-        if data != *self.current.data {
+        if let Some(data) = edited(self.current.data.as_ref(), observe) {
             self.document.save(&data, false);
             self.current.data = Rc::new(data);
         }
     }
 
     fn edit_theme(&mut self, edit: impl Fn(&mut ThemeFile)) {
-        let mut theme = (*self.current.theme).clone();
-        edit(&mut theme);
-        if theme == *self.current.theme {
+        let Some(theme) = edited(self.current.theme.as_ref(), &edit) else {
             return;
-        }
+        };
         self.current.theme = Rc::new(theme);
         if let Some(applied) = &mut self.applied {
             edit(Rc::make_mut(&mut applied.theme));
@@ -121,13 +119,17 @@ impl SettingsManager {
         }
         // Edits to the built-in theme start a new one once it is saved.
         let name = self.theme_store.next_auto_name();
-        let (mut document, _) = Document::open(self.theme_store.path(&name), &self.file_changes);
         let theme = Rc::make_mut(&mut self.current.theme);
         theme.name = Some(name.to_string());
-        if !document.write(theme, false) {
-            theme.name = None;
-            return;
-        }
+        let path = self.theme_store.path(&name);
+        let document = match Document::create(path, &self.file_changes, theme) {
+            Ok(document) => document,
+            Err(err) => {
+                warn!("[settings] cannot create theme {name:?}: {err}");
+                theme.name = None;
+                return;
+            }
+        };
         if let Some(applied) = &mut self.applied {
             Rc::make_mut(&mut applied.theme).name = theme.name.clone();
         }
@@ -151,7 +153,7 @@ impl SettingsManager {
         };
         theme.name.get_or_insert_with(|| name.to_string());
         // Naming the file is consent to replace contents that failed to load.
-        if !document.write(&theme, true) {
+        if !document.write(&theme) {
             return;
         }
         if let Some(document) = opened {
@@ -174,7 +176,7 @@ impl SettingsManager {
         if self.theme_document.as_ref().map(Document::path) == path.as_deref() {
             return;
         }
-        let (document, theme) = open_theme(&self.theme_store, &self.file_changes, name);
+        let (document, theme) = open_theme(path, &self.file_changes);
         self.theme_document = document;
         self.set_theme(theme);
     }
@@ -202,7 +204,7 @@ impl SettingsHandle {
     pub fn load_and_watch() -> Self {
         let dir = config_dir();
         let handle = Self::load_from(&dir);
-        let themes = handle.0.borrow().theme_store.dir().to_owned();
+        let themes = handle.0.borrow().theme_store.dir.clone();
         watch::start([dir, themes], handle.file_changes());
         handle
     }
@@ -306,6 +308,12 @@ mod tests {
         manager.edit_theme(|theme| theme.author = Some("OpenMeters".into()));
         assert_eq!(active(&manager), Some("default-custom-2"));
         assert_eq!(theme_file(&path), *manager.current.theme);
+        let conflict = Document::create(path.clone(), &manager.file_changes, &ThemeFile::default());
+        assert_eq!(
+            conflict.err().unwrap().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(theme_file(&path), *manager.current.theme);
         assert!(!theme_changed(&mut manager));
 
         // An outside edit wins over an app edit saved before the reload.
@@ -361,6 +369,17 @@ mod tests {
         assert_eq!(saved.author.as_deref(), Some("Someone"));
         assert_eq!(saved.background, Some(iced::Color::WHITE.into()));
         assert_eq!(saved, *manager.current.theme);
+
+        let document = manager.theme_document.as_mut().unwrap();
+        fs::remove_file(&kept).unwrap();
+        std::os::unix::fs::symlink("linked/theme.json", &kept).unwrap();
+        assert!(document.write(&saved));
+        assert!(kept.is_symlink());
+        assert_eq!(theme_file(&kept), saved);
+        fs::write(&kept, "{}").unwrap();
+        assert!(!document.write(&saved));
+        assert_eq!(fs::read(&kept).unwrap(), b"{}");
+        assert!(manager.file_changes.receiver().try_recv().is_ok());
     }
 
     #[test]

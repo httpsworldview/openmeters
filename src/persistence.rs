@@ -29,27 +29,13 @@ fn resolve_links(path: &Path) -> (Vec<PathBuf>, PathBuf) {
     (links, target)
 }
 
-struct PendingWrite {
-    temp: tempfile::NamedTempFile,
-    target: PathBuf,
-}
-
-impl PendingWrite {
-    fn new(path: &Path, json: &str) -> io::Result<Self> {
-        // Write through symlinks so linked dotfiles stay linked.
-        let (_, target) = resolve_links(path);
-        let parent = target.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(json.as_bytes())?;
-        temp.as_file().sync_all()?;
-        Ok(Self { temp, target })
-    }
-
-    fn commit(self) -> io::Result<()> {
-        self.temp.persist(&self.target)?;
-        Ok(())
-    }
+fn pending_write(target: &Path, json: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(json)?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
 }
 
 pub mod settings {
@@ -75,8 +61,8 @@ mod tests {
     fn concurrent_saves_keep_complete_files_and_clean_up() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/settings.json");
-        let documents = ["a".repeat(4096), "b".repeat(8192)]
-            .map(|value| serde_json::to_string(&value).unwrap());
+        let documents =
+            ["a".repeat(4096), "b".repeat(8192)].map(|value| serde_json::to_vec(&value).unwrap());
         let barrier = Barrier::new(2);
         for _ in 0..32 {
             thread::scope(|scope| {
@@ -84,21 +70,17 @@ mod tests {
                     let (path, barrier, documents) = (&path, &barrier, &documents);
                     scope.spawn(move || {
                         barrier.wait();
-                        PendingWrite::new(path, json).unwrap().commit().unwrap();
-                        assert!(documents.contains(&fs::read_to_string(path).unwrap()));
+                        pending_write(path, json).unwrap().persist(path).unwrap();
+                        assert!(documents.contains(&fs::read(path).unwrap()));
                     });
                 }
             });
         }
-        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
-
         let directory = path.parent().unwrap();
-        assert!(
-            PendingWrite::new(directory, "{}")
-                .unwrap()
-                .commit()
-                .is_err()
-        );
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+
+        let write = pending_write(directory, b"{}").unwrap();
+        assert!(write.persist(directory).is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
