@@ -31,11 +31,16 @@ impl ClipTransform {
         }
     }
 
+    fn x(self, x: f32) -> f32 {
+        (x - self.origin[0]) * self.scale[0] - 1.0
+    }
+
+    fn y(self, y: f32) -> f32 {
+        1.0 - (y - self.origin[1]) * self.scale[1]
+    }
+
     pub fn to_clip(self, x: f32, y: f32) -> [f32; 2] {
-        [
-            (x - self.origin[0]) * self.scale[0] - 1.0,
-            1.0 - (y - self.origin[1]) * self.scale[1],
-        ]
+        [self.x(x), self.y(y)]
     }
 }
 
@@ -240,8 +245,8 @@ pub(in crate::visuals) fn column_pair_instance(
     clip: ClipTransform,
 ) -> SdfInstance {
     let [(p0, color0), (p1, color1)] =
-        columns.map(|(span, color)| (span.map(|y| clip.to_clip(0.0, y)[1]), color));
-    let [left, edge, right] = x.map(|x| clip.to_clip(x, 0.0)[0]);
+        columns.map(|(span, color)| (span.map(|y| clip.y(y)), color));
+    let [left, edge, right] = x.map(|x| clip.x(x));
     SdfInstance {
         p0,
         p1,
@@ -283,7 +288,7 @@ pub(in crate::visuals) fn baseline_segment_instance(
         color0,
         color1,
         params: [
-            1.0 - (baseline - clip.origin[1]) * clip.scale[1],
+            clip.y(baseline),
             if fade { 1.0 } else { 0.0 },
             0.0,
             SdfInstance::BASELINE,
@@ -547,7 +552,6 @@ pub(in crate::visuals) struct RenderPipelineSpec<'a> {
     pub(in crate::visuals) topology: wgpu::PrimitiveTopology,
     pub(in crate::visuals) fragment_entry: &'static str,
     pub(in crate::visuals) buffers: &'a [wgpu::VertexBufferLayout<'a>],
-    pub(in crate::visuals) bind_group_layouts: &'a [&'a wgpu::BindGroupLayout],
     pub(in crate::visuals) blend: Option<wgpu::BlendState>,
     pub(in crate::visuals) write_mask: wgpu::ColorWrites,
 }
@@ -559,13 +563,7 @@ pub(in crate::visuals) fn create_render_pipeline(
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(spec.label),
-        layout: Some(
-            &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(spec.label),
-                bind_group_layouts: spec.bind_group_layouts,
-                push_constant_ranges: &[],
-            }),
-        ),
+        layout: None,
         vertex: wgpu::VertexState {
             module: spec.shader,
             entry_point: Some(spec.vertex_entry),
@@ -700,7 +698,6 @@ impl iced_wgpu::primitive::Pipeline for SdfPipeline {
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &ATTRS,
                 }],
-                bind_group_layouts: &[],
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             },

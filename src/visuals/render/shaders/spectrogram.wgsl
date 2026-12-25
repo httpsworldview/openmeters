@@ -83,16 +83,14 @@ fn freq_to_norm(hz: f32) -> f32 {
 }
 
 fn palette_color(t: f32) -> vec4<f32> {
-    let tc = clamp(t, 0.0, 1.0);
-    let segment = select(0u, 1u, tc > u.stops[0].x)
-        + select(0u, 1u, tc > u.stops[0].y)
-        + select(0u, 1u, tc > u.stops[0].z);
-    let i = select(3u, segment, tc <= 1.0);
+    let i = select(0u, 1u, t > u.stops[0].x)
+        + select(0u, 1u, t > u.stops[0].y)
+        + select(0u, 1u, t > u.stops[0].z);
     let lo_positions = vec4<f32>(0.0, u.stops[0].xyz);
     let hi_positions = vec4<f32>(u.stops[0].xyz, 1.0);
     let left_spreads = vec4<f32>(u.stops[0].w, u.stops[1].xyz);
     let linear_t = clamp(
-        (tc - lo_positions[i]) / max(hi_positions[i] - lo_positions[i], 1e-6),
+        (t - lo_positions[i]) / max(hi_positions[i] - lo_positions[i], 1e-6),
         0.0,
         1.0,
     );

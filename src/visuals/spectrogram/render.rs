@@ -344,37 +344,6 @@ impl primitive::Pipeline for Pipeline {
     fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let shader =
             device.create_shader_module(wgpu::include_wgsl!("../render/shaders/spectrogram.wgsl"));
-        let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty,
-            count: None,
-        };
-        let buffer = |ty| wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let stages = wgpu::ShaderStages::VERTEX_FRAGMENT;
-        let storage = buffer(wgpu::BufferBindingType::Storage { read_only: true });
-        let accum = wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        };
-        let uniform_entry = entry(0, stages, buffer(wgpu::BufferBindingType::Uniform));
-        let data_layout = |binding, visibility, ty| DataLayout {
-            layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Spectrogram BGL"),
-                entries: &[uniform_entry, entry(binding, visibility, ty)],
-            }),
-            binding,
-        };
-        let layouts = Layouts {
-            resolve: data_layout(1, stages, accum),
-            classic: data_layout(2, stages, storage),
-            points: data_layout(3, wgpu::ShaderStages::VERTEX, storage),
-        };
 
         let additive = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
@@ -388,7 +357,6 @@ impl primitive::Pipeline for Pipeline {
             topology: wgpu::PrimitiveTopology::TriangleList,
             fragment_entry: "fs_accum",
             buffers: &[],
-            bind_group_layouts: &[&layouts.points.layout],
             blend: Some(wgpu::BlendState {
                 color: additive,
                 alpha: additive,
@@ -399,7 +367,6 @@ impl primitive::Pipeline for Pipeline {
             label: "Spectrogram accumulation clear",
             vertex_entry: "vs_fill",
             fragment_entry: "fs_clear",
-            bind_group_layouts: &[],
             blend: None,
             ..accum_spec
         };
@@ -411,7 +378,7 @@ impl primitive::Pipeline for Pipeline {
             contents: bytemuck::cast_slice(&indices),
             usage: wgpu::BufferUsages::INDEX,
         });
-        let pipeline = |label, fragment_entry, data: &DataLayout| {
+        let pipeline = |label, fragment_entry| {
             create_render_pipeline(
                 device,
                 format,
@@ -422,19 +389,29 @@ impl primitive::Pipeline for Pipeline {
                     topology: wgpu::PrimitiveTopology::TriangleStrip,
                     fragment_entry,
                     buffers: &[],
-                    bind_group_layouts: &[&data.layout],
                     blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 },
             )
         };
+        let resolve = pipeline("Spectrogram resolve", "fs_resolve");
+        let classic = pipeline("Spectrogram classic", "fs_classic");
+        let accum = create_render_pipeline(device, ACCUM_FORMAT, accum_spec);
+        let data_layout = |pipeline: &wgpu::RenderPipeline, binding| DataLayout {
+            layout: pipeline.get_bind_group_layout(0),
+            binding,
+        };
         Self {
-            resolve: pipeline("Spectrogram resolve", "fs_resolve", &layouts.resolve),
-            classic: pipeline("Spectrogram classic", "fs_classic", &layouts.classic),
+            layouts: Layouts {
+                resolve: data_layout(&resolve, 1),
+                classic: data_layout(&classic, 2),
+                points: data_layout(&accum, 3),
+            },
+            resolve,
+            classic,
             clear: create_render_pipeline(device, ACCUM_FORMAT, clear_spec),
-            accum: create_render_pipeline(device, ACCUM_FORMAT, accum_spec),
+            accum,
             quads,
-            layouts,
             instances: HashMap::new(),
         }
     }
