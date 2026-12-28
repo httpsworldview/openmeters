@@ -24,6 +24,7 @@ use iced::advanced::text::{Paragraph as _, Renderer as _};
 use iced::advanced::{Renderer as _, mouse};
 use iced::{Color, Point, Rectangle, Size, Vector, keyboard};
 use iced_wgpu::primitive::Renderer as _;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 const SPECTROGRAM_OPACITY: f32 = 0.95;
@@ -33,8 +34,7 @@ const PIANO_STRIP_ALPHA: f32 = 0.55;
 const PIANO_SELECTED_COLOR: Color = Color::from_rgb(1.0, 0.9, 0.0);
 const PIANO_BLACK_KEY_RATIO: f32 = 0.6;
 const PIANO_LABEL_SIZE: f32 = 9.0;
-const PIANO_MIDI_LO: i32 = 21; // A0
-const PIANO_MIDI_HI: i32 = 119; // B8
+const MIDI_A0_B8: [i32; 2] = [21, 119];
 
 // Frequency ratios from a key's pitch to its lower and upper edges.
 fn key_edges(note: MusicalNote) -> (f32, f32) {
@@ -43,7 +43,7 @@ fn key_edges(note: MusicalNote) -> (f32, f32) {
     if note.is_black() {
         (inv_s, semi)
     } else {
-        match note.midi_number % 12 {
+        match note.midi_number.rem_euclid(12) {
             0 | 5 => (inv_s, whole),
             4 | 11 => (inv_w, semi),
             _ => (inv_w, whole),
@@ -143,12 +143,7 @@ crate::macros::default_struct! {
         zoom: f32 = 1.0,
         pan: f32 = 0.5,
         pub(in crate::visuals) view_width: usize,
-        piano_labels: [Paragraph; 8] = std::array::from_fn(|octave| {
-            let text = format!("C{}", octave + 1);
-            let mut label = paragraph(&text, PIANO_LABEL_SIZE, Size::INFINITE);
-            label.resize(label.min_bounds());
-            label
-        }),
+        piano_labels: BTreeMap<i32, Paragraph>,
         piano_keys: PianoKeys,
         tooltip: Readout,
         history: SpectrogramHistory,
@@ -372,6 +367,7 @@ impl SpectrogramState {
 struct PianoAxis {
     sample_rate: f32,
     scale: FrequencyScale,
+    extended: bool,
     uv_range: [f32; 2],
     origin: f32,
     extent: f32,
@@ -392,8 +388,13 @@ impl PianoKeys {
         let (min_f, nyq) = display_axis(axis.sample_rate);
         let [low, high] = axis.uv_range;
         let note_at = |uv| MusicalNote::from_frequency(axis.scale.freq_at(min_f, nyq, uv));
-        let first = note_at(low).map_or(PIANO_MIDI_LO, |n| (n.midi_number - 1).max(PIANO_MIDI_LO));
-        let last = note_at(high).map_or(PIANO_MIDI_HI, |n| (n.midi_number + 1).min(PIANO_MIDI_HI));
+        let [min, max] = MIDI_A0_B8;
+        let mut first = note_at(low).map_or(min, |n| n.midi_number - 1);
+        let mut last = note_at(high).map_or(max, |n| n.midi_number + 1);
+        if !axis.extended {
+            first = first.max(min);
+            last = last.min(max);
+        }
         let pos_of = axis.scale.positioner(min_f, nyq);
         let position = |freq| {
             let t = (pos_of(freq) - low) / (high - low);
@@ -469,6 +470,7 @@ fn draw_piano_roll(
     let [white_keys, black_keys] = state.piano_keys.layout(PianoAxis {
         sample_rate: state.sample_rate,
         scale: state.settings.frequency_scale,
+        extended: state.settings.extend_piano_roll,
         uv_range,
         origin: freq_org,
         extent: freq_ext,
@@ -497,7 +499,11 @@ fn draw_piano_roll(
                 compact_highlight = Some(screen_rect(pos, len, anchor, width));
             }
             if note.midi_number % 12 == 0 && key_len >= PIANO_LABEL_SIZE {
-                let label = &state.piano_labels[(note.octave() - 1) as usize];
+                let label = state.piano_labels.entry(note.octave()).or_insert_with(|| {
+                    let mut label = paragraph(&note.to_string(), PIANO_LABEL_SIZE, Size::INFINITE);
+                    label.resize(label.min_bounds());
+                    label
+                });
                 let size = label.min_bounds();
                 let position = key_rect.anchor(size, iced::Center, iced::Center);
                 let label_rect = Rectangle::new(position, size);

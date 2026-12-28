@@ -58,7 +58,7 @@ open an issue or pull request.
       transform**](https://en.wikipedia.org/wiki/Hilbert_transform)
       (under "Analysis" in settings).
   - Click-and-hold crosshair with frequency, note, and time tooltip.
-  - Piano-roll overlay.
+  - Piano-roll overlay covering A0-B8 or the full frequency axis.
   - Loop mode: overwrites the oldest columns instead of scrolling. A
     more static, less distracting view.
   - Frequency-axis zoom and pan.

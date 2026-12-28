@@ -24,6 +24,7 @@ settings_messages! {
         Rotation(i8) => rotation,
         Looping(bool) => looping,
         PianoRoll(PianoRollOverlay) => piano_roll_overlay,
+        ExtendPianoRoll(bool) => extend_piano_roll,
     }
     FftSize(usize) => settings.fft_size.set(value);
     Speed(ScrollEdit) => value.apply(&mut settings.scroll_speed);
@@ -37,6 +38,11 @@ settings_view! {
         pick("Source", settings.source, Source);
         pick("Frequency scale", settings.frequency_scale, Scale);
         pick("Piano roll overlay", settings.piano_roll_overlay, PianoRoll);
+        (settings.piano_roll_overlay != PianoRollOverlay::Off).then(|| {
+            let extended = settings.extend_piano_roll;
+            toggle("Extend piano roll", extended, ExtendPianoRoll)
+                .push(chip(if extended { "Full range" } else { "A0-B8" }))
+        });
         slider!("Floor", settings.floor_db.get(), DB_FLOOR_RANGE, FloorDb, "{:.0} dB");
         tilt_slider(settings.tilt_db.get(), TiltDb);
         quarter_turn_slider(settings.rotation, Rotation);

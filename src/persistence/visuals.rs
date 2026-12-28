@@ -280,6 +280,7 @@ visual_settings!(SpectrogramSettings from SpectrogramConfig {
     floor_db: NegativeDb = NegativeDb::must(-120.0),
     tilt_db: Finite = Finite::must(4.5),
     piano_roll_overlay: PianoRollOverlay,
+    extend_piano_roll: bool,
     rotation: i8,
     looping: bool,
 });
