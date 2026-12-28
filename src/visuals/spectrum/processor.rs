@@ -3,8 +3,8 @@
 
 use crate::dsp::{AudioBlock, SampleRate};
 use crate::util::audio::{
-    Channel, FftSize, HopQueue, NegativeDb, Seconds, TILT_PIVOT_HZ, WindowKind, WindowedFft,
-    db_to_power, power_to_db, smoothing_weight,
+    Channel, DcEstimator, FftSize, HopQueue, NegativeDb, Seconds, TILT_PIVOT_HZ, WindowKind,
+    WindowedFft, db_to_power, power_to_db, smoothing_weight,
 };
 use crate::util::{Finite, lerp};
 use crate::visuals::Configurable;
@@ -81,6 +81,7 @@ pub struct SpectrumProcessor {
     config: SpectrumConfig,
     snapshot: SpectrumSnapshot,
     fft: Option<WindowedFft>,
+    dc: DcEstimator,
     queues: [HopQueue; TRACE_COUNT],
     levels: [SpectrumLevelBuffers; TRACE_COUNT],
     weighting: Weighting,
@@ -118,7 +119,8 @@ impl SpectrumProcessor {
     fn rebuild_fft(&mut self) {
         let fft_size = self.config.fft_size.get();
         self.fft = Some(WindowedFft::new(self.config.window, fft_size));
-        self.queues = std::array::repeat(HopQueue::new(fft_size));
+        self.dc.set_len(4 * fft_size);
+        self.queues = Default::default();
         self.reset_buffers();
     }
 
@@ -174,15 +176,18 @@ impl SpectrumProcessor {
         self.prepare();
 
         let config = self.config;
+        let fft_size = config.fft_size.get();
         let slots = trace_slots(config.source, config.secondary_source);
         let sources = [config.source, config.secondary_source];
         let traces = (0..TRACE_COUNT).filter(|&i| slots.contains(&Some(i)));
         for i in traces.clone() {
-            self.queues[i].push(block.projected_frames(sources[i]));
+            let queue = &mut self.queues[i];
+            queue.reserve(self.dc.history() + 2 * fft_size);
+            queue.push(block.projected_frames(sources[i]), self.dc.history());
         }
         let windows = traces
             .clone()
-            .map(|i| self.queues[i].ready_windows(config.fft_size.get(), config.hop_size))
+            .map(|i| self.queues[i].ready_windows(fft_size, config.hop_size))
             .min()?;
         if windows == 0 {
             return None;
@@ -203,9 +208,11 @@ impl SpectrumProcessor {
             let queue = &mut self.queues[i];
             queue.advance(skip * hop);
             for window in skip..windows {
+                let (samples, context) = queue.window(fft_size);
+                let dc = self.dc.estimate(context, fft_size);
                 self.levels[i].update_outputs(
                     mode,
-                    fft.powers(queue),
+                    fft.powers(samples, dc),
                     (window + 1 == windows).then_some(&mut self.snapshot.traces[i]),
                     &self.weighting,
                     dt,
@@ -370,7 +377,7 @@ mod tests {
         });
         processor.prepare();
         for resize in [false, true] {
-            processor.queues[0].push([0.25, -0.25].into_iter());
+            processor.queues[0].push([0.25, -0.25].into_iter(), processor.dc.history());
             let previous = processor.snapshot.clone();
             let mut config = processor.config();
             if resize {

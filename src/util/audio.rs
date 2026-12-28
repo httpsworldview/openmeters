@@ -19,7 +19,7 @@ pub(crate) use self::{
 };
 pub(crate) use self::{
     level::{flush_denormal_f32, flush_denormal_f64},
-    window::{kaiser, mean_f32},
+    window::{DcEstimator, kaiser, mean_f32},
 };
 
 // Caps configured FFT lengths and retained oscilloscope/stereometer frames.

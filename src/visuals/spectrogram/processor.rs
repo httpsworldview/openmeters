@@ -4,8 +4,8 @@
 use super::time::{ColumnTime, TimeAxis};
 use crate::dsp::{AudioBlock, SampleRate};
 use crate::util::audio::{
-    Channel, DB_FLOOR, FftSize, HopQueue, RealFftPair, WindowKind, WindowedFft, dc_power_scale,
-    kaiser, mean_f32, power_to_db,
+    Channel, DB_FLOOR, DcEstimator, FftSize, HopQueue, RealFftPair, WindowKind, WindowedFft,
+    dc_power_scale, kaiser, mean_f32, power_to_db,
 };
 use crate::visuals::Configurable;
 use crate::visuals::options::ScrollSpeed;
@@ -209,6 +209,7 @@ pub struct SpectrogramUpdate {
 pub struct SpectrogramProcessor {
     config: SpectrogramConfig,
     analysis: Option<(Layout, Analysis)>,
+    dc: DcEstimator,
     audio: HopQueue,
     time: TimeAxis,
 }
@@ -236,10 +237,10 @@ impl SpectrogramProcessor {
         self.time
             .push(frames, config.scroll_speed.ticks(block.sample_rate));
         let layout = config.layout();
-        let history = REBUILD_HISTORY.max(layout.read_len);
+        let history = REBUILD_HISTORY.max(layout.read_len).max(self.dc.history());
         let available = self
             .audio
-            .push_retaining(block.projected_frames(config.source), history);
+            .push(block.projected_frames(config.source), history);
 
         let switch = self
             .analysis
@@ -248,9 +249,14 @@ impl SpectrogramProcessor {
             && (self.time.columns == 0 || available >= layout.read_len);
         if switch {
             let dc_windows = if layout.mode == Mode::Analytic { 1 } else { 4 };
-            self.audio
-                .retune(layout.read_len - 1 + frames, dc_windows * layout.read_len);
-            self.analysis = Some((layout, Analysis::new(layout)));
+            self.dc.set_len(dc_windows * layout.read_len);
+            self.audio.keep_last(layout.read_len - 1 + frames);
+            let analysis = if layout.mode == Mode::Classic {
+                Analysis::Classic(WindowedFft::new(layout.window, layout.fft_size))
+            } else {
+                Analysis::Reassigned(Box::new(Reassignment::new(layout)))
+            };
+            self.analysis = Some((layout, analysis));
         }
         (available, switch || self.time.columns == 0)
     }
@@ -278,7 +284,26 @@ impl SpectrogramProcessor {
             .map(|index| {
                 let time = self.time.column(index);
                 self.audio.keep_last(read_len + (end - time.frame) as usize);
-                analysis.column(&mut self.audio, time, block.sample_rate)
+                if !self.audio.has_signal() {
+                    return match analysis {
+                        Analysis::Classic(_) => SpectrogramColumn::Classic(Vec::new()),
+                        Analysis::Reassigned(_) => SpectrogramColumn::Reassigned(Vec::new()),
+                    };
+                }
+                let (samples, context) = self.audio.window(read_len);
+                let dc = self.dc.estimate(context, read_len);
+                match analysis {
+                    Analysis::Classic(fft) => SpectrogramColumn::Classic(
+                        fft.powers(samples, dc)
+                            .iter()
+                            .map(|&power| pack_classic_db(power_to_db(power, DB_FLOOR)))
+                            .collect(),
+                    ),
+                    Analysis::Reassigned(r) => {
+                        let points = r.column(samples, dc, time, block.sample_rate);
+                        SpectrogramColumn::Reassigned(points)
+                    }
+                }
             })
             .collect();
         // The next endpoint can be just one sample away, even after a long hop.
@@ -310,34 +335,6 @@ impl Configurable for SpectrogramProcessor {
             self.reset_audio();
         }
         self.config = cfg;
-    }
-}
-
-impl Analysis {
-    fn new(layout: Layout) -> Self {
-        match layout.mode {
-            Mode::Classic => Self::Classic(WindowedFft::new(layout.window, layout.fft_size)),
-            Mode::Real | Mode::Analytic => Self::Reassigned(Box::new(Reassignment::new(layout))),
-        }
-    }
-
-    fn column(
-        &mut self,
-        audio: &mut HopQueue,
-        time: ColumnTime<'_>,
-        rate: SampleRate,
-    ) -> SpectrogramColumn {
-        match self {
-            Self::Reassigned(_) if !audio.has_signal() => SpectrogramColumn::Reassigned(Vec::new()),
-            Self::Classic(_) if !audio.has_signal() => SpectrogramColumn::Classic(Vec::new()),
-            Self::Reassigned(r) => SpectrogramColumn::Reassigned(r.column(audio, time, rate)),
-            Self::Classic(fft) => SpectrogramColumn::Classic(
-                fft.powers(audio)
-                    .iter()
-                    .map(|&power| pack_classic_db(power_to_db(power, DB_FLOOR)))
-                    .collect(),
-            ),
-        }
     }
 }
 
@@ -391,11 +388,13 @@ impl Reassignment {
 
     fn column(
         &mut self,
-        audio: &mut HopQueue,
+        audio: &[f32],
+        dc: Option<f32>,
         time: ColumnTime<'_>,
         rate: SampleRate,
     ) -> Vec<SpectrogramPoint> {
-        self.compute_spectra(audio, time.frame);
+        let dc = dc.unwrap_or_else(|| mean_f32(&audio[..self.read_len]));
+        self.compute_spectra(audio, dc, time.frame);
         let len = self.base_window.len();
         // Steady scrolling needs no per-bin speed lookup.
         match time.linear_offsets(len) {
@@ -404,9 +403,7 @@ impl Reassignment {
         }
     }
 
-    fn compute_spectra(&mut self, audio: &mut HopQueue, frame: u64) {
-        let (audio, dc) = audio.window(self.read_len);
-        let dc = dc.unwrap_or_else(|| mean_f32(&audio[..self.read_len]));
+    fn compute_spectra(&mut self, audio: &[f32], dc: f32, frame: u64) {
         let windows = [
             &self.base_window,
             &self.derivative_window,

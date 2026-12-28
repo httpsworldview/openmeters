@@ -99,54 +99,58 @@ fn copy_dc_removed_windowed(dst: &mut [f32], src: &[f32], window: &[f32], dc: Op
     }
 }
 
-fn weighted_mean(weights: &[f32], samples: &[f32]) -> f32 {
-    let center = samples[0];
-    let (weights, weight_tail) = weights.as_chunks::<8>();
-    let (samples, sample_tail) = samples.as_chunks::<8>();
-    let mut sums = [0.0_f32; 8];
-    for (weights, samples) in weights.iter().zip(samples) {
-        sums = std::array::from_fn(|i| sums[i] + weights[i] * (samples[i] - center));
-    }
-    let tail = std::iter::zip(weight_tail, sample_tail).map(|(w, x)| w * (x - center));
-    center + sums.into_iter().chain(tail).sum::<f32>()
+#[derive(Default)]
+pub(crate) struct DcEstimator {
+    weights: Vec<f32>,
 }
 
-fn normalized_blackman_harris(len: usize) -> Arc<Vec<f32>> {
-    let mut weights = WindowKind::BlackmanHarris.coefficients(len);
-    let sum: f64 = weights.iter().map(|&weight| f64::from(weight)).sum();
-    for weight in &mut weights {
-        *weight = (f64::from(*weight) / sum) as f32;
+impl DcEstimator {
+    pub fn set_len(&mut self, len: usize) {
+        if self.weights.len() == len {
+            return;
+        }
+        self.weights = WindowKind::BlackmanHarris.coefficients(len);
+        let sum: f64 = self.weights.iter().copied().map(f64::from).sum();
+        for weight in &mut self.weights {
+            *weight = (f64::from(*weight) / sum) as f32;
+        }
     }
-    Arc::new(weights)
+
+    pub fn history(&self) -> usize {
+        self.weights.len() / 4 * 3
+    }
+
+    pub fn estimate(&self, context: &[f32], read_len: usize) -> Option<f32> {
+        let start = context.len().checked_sub(self.weights.len())?;
+        let samples = &context[start..];
+        let current = samples.len().checked_sub(read_len)?;
+        if samples[current..].iter().all(|&x| x == 0.0) {
+            return None;
+        }
+        let center = samples[0];
+        let (weights, weight_tail) = self.weights.as_chunks::<8>();
+        let (samples, sample_tail) = samples.as_chunks::<8>();
+        let mut sums = [0.0_f32; 8];
+        for (weights, samples) in weights.iter().zip(samples) {
+            sums = std::array::from_fn(|i| sums[i] + weights[i] * (samples[i] - center));
+        }
+        let tail = std::iter::zip(weight_tail, sample_tail).map(|(w, x)| w * (x - center));
+        Some(center + sums.into_iter().chain(tail).sum::<f32>())
+    }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct HopQueue {
     samples: VecDeque<f32>,
     head: usize,
     signal_end: usize,
-    dc_weights: Arc<Vec<f32>>,
 }
 
 impl HopQueue {
-    pub fn new(window_len: usize) -> Self {
-        Self {
-            dc_weights: normalized_blackman_harris(4 * window_len),
-            ..Self::default()
-        }
-    }
-
     pub fn clear(&mut self) {
         self.samples.clear();
         self.head = 0;
         self.signal_end = 0;
-    }
-
-    pub fn retune(&mut self, pending: usize, dc_len: usize) {
-        self.keep_last(pending);
-        if self.dc_weights.len() != dc_len {
-            self.dc_weights = normalized_blackman_harris(dc_len);
-        }
     }
 
     pub fn len(&self) -> usize {
@@ -163,16 +167,13 @@ impl HopQueue {
         self.signal_end > self.head
     }
 
-    pub fn push(&mut self, samples: impl Iterator<Item = f32>) {
-        if self.samples.capacity() == 0 {
-            self.samples.reserve(self.dc_weights.len() * 5 / 4);
-        }
-        self.push_retaining(samples, 0);
+    pub fn reserve(&mut self, capacity: usize) {
+        self.samples
+            .reserve(capacity.saturating_sub(self.samples.len()));
     }
 
-    pub fn push_retaining(&mut self, samples: impl Iterator<Item = f32>, history: usize) -> usize {
-        let keep = history.max(self.dc_weights.len() / 4 * 3);
-        let discard = self.head.saturating_sub(keep).min(self.samples.len());
+    pub fn push(&mut self, samples: impl Iterator<Item = f32>, history: usize) -> usize {
+        let discard = self.head.saturating_sub(history).min(self.samples.len());
         self.samples.drain(..discard);
         self.head -= discard;
         self.signal_end = self.signal_end.saturating_sub(discard);
@@ -196,14 +197,9 @@ impl HopQueue {
         self.head = self.samples.len().saturating_sub(count);
     }
 
-    pub fn window(&mut self, len: usize) -> (&[f32], Option<f32>) {
+    pub fn window(&mut self, len: usize) -> (&[f32], &[f32]) {
         let samples = &*self.samples.make_contiguous();
-        let (queued, end) = (&samples[self.head..], self.head + len);
-        let dc = end
-            .checked_sub(self.dc_weights.len())
-            .filter(|_| queued[..len].iter().any(|&x| x != 0.0))
-            .map(|start| weighted_mean(&self.dc_weights, &samples[start..end]));
-        (queued, dc)
+        (&samples[self.head..], &samples[..self.head + len])
     }
 }
 
@@ -249,8 +245,7 @@ impl WindowedFft {
         }
     }
 
-    pub fn powers(&mut self, queue: &mut HopQueue) -> &mut [f32] {
-        let (samples, dc) = queue.window(self.window.len());
+    pub fn powers(&mut self, samples: &[f32], dc: Option<f32>) -> &mut [f32] {
         copy_dc_removed_windowed(&mut self.buffer, samples, &self.window, dc);
         self.fft
             .process_with_scratch(&mut self.buffer, &mut self.spectrum, &mut self.scratch)
