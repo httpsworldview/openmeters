@@ -144,6 +144,34 @@ pub(super) fn run(
     info!("[pipewire] backend loop exited");
 }
 
+#[expect(
+    unsafe_code,
+    reason = "Keep callbacks on the session thread between polls to prevent data races caused by PipeWire versions older than 1.2.0; the thread-bound guard pairs enter with leave"
+)]
+mod session_loop {
+    use pipewire::loop_::{Loop, Timeout};
+
+    #[must_use]
+    pub(super) struct Guard<'a>(&'a Loop);
+
+    pub(super) fn enter(loop_: &Loop) -> Guard<'_> {
+        unsafe { loop_.enter() };
+        Guard(loop_)
+    }
+
+    impl Guard<'_> {
+        pub(super) fn iterate(&self, timeout: Timeout) -> i32 {
+            unsafe { self.0.iterate_unguarded(timeout) }
+        }
+    }
+
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            unsafe { self.0.leave() };
+        }
+    }
+}
+
 fn run_session(
     commands: &mpsc::Receiver<Command>,
     config: &mut CaptureConfig,
@@ -152,6 +180,7 @@ fn run_session(
     socket: Option<&Path>,
 ) -> Result<(), DynError> {
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let entered = session_loop::enter(mainloop.loop_());
     let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = if let Some(socket) = socket {
         context.connect_fd_rc(UnixStream::connect(socket)?.into(), None)?
@@ -197,9 +226,7 @@ fn run_session(
 
     info!("[pipewire] backend session starting");
     loop {
-        let result = mainloop
-            .loop_()
-            .iterate(pw::loop_::Timeout::Finite(ITERATION_TIMEOUT));
+        let result = entered.iterate(pw::loop_::Timeout::Finite(ITERATION_TIMEOUT));
         if result < 0 {
             errors += 1;
             warn!("[pipewire] loop iteration failed (errno={})", -result);

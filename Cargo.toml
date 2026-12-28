@@ -10,7 +10,7 @@ repository = "https://github.com/httpsworldview/openmeters"
 readme = "README.md"
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [dependencies]
 pipewire = { version = "0.10.1", features = ["v0_3_77"] }
