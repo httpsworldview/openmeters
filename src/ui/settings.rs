@@ -144,7 +144,7 @@ pub(super) struct Pane<S, M = ()> {
 }
 
 macro_rules! settings_modules {
-    ($($module:ident => $variant:ident),+ $(,)?) => {
+    ($($module:ident => $variant:ident $types:tt),+) => {
         #[derive(Debug, Clone)]
         pub(in crate::ui) enum SettingsMessage { $($variant($module::Message),)+ }
 
@@ -205,14 +205,7 @@ macro_rules! settings_modules {
     };
 }
 
-settings_modules! {
-    loudness => Loudness,
-    oscilloscope => Oscilloscope,
-    spectrogram => Spectrogram,
-    spectrum => Spectrum,
-    stereometer => Stereometer,
-    waveform => Waveform,
-}
+crate::visuals::for_each_visual!(settings_modules);
 
 impl ActiveSettings {
     pub(super) fn open(kind: VisualKind, settings: &SettingsHandle) -> Self {

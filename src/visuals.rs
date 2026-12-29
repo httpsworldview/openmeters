@@ -80,6 +80,21 @@ macro_rules! palette_setter {
 
 pub(in crate::visuals) use palette_setter;
 
+macro_rules! for_each_visual {
+    ($emit:ident) => {
+        $emit! {
+            spectrogram => Spectrogram(SpectrogramProcessor, SpectrogramState, SpectrogramSettings),
+            spectrum => Spectrum(SpectrumProcessor, SpectrumState, SpectrumSettings),
+            waveform => Waveform(WaveformProcessor, WaveformState, WaveformSettings),
+            oscilloscope => Oscilloscope(OscilloscopeProcessor, OscilloscopeState, OscilloscopeSettings),
+            stereometer => Stereometer(StereometerProcessor, StereometerState, StereometerSettings),
+            loudness => Loudness(LoudnessProcessor, LoudnessState, LoudnessSettings)
+        }
+    };
+}
+
+pub(crate) use for_each_visual;
+
 pub mod loudness {
     pub mod processor;
     pub mod render;

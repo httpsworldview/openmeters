@@ -161,7 +161,7 @@ impl lossy::ReadFields for ModuleSettings {
 }
 
 macro_rules! visual_configs {
-    ($($variant:ident($settings:ident)),* $(,)?) => {
+    ($($module:ident => $variant:ident($processor:ident, $state:ident, $settings:ident)),+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
         #[serde(untagged)]
         pub enum VisualConfig {
@@ -186,14 +186,7 @@ macro_rules! visual_configs {
     };
 }
 
-visual_configs! {
-    Loudness(LoudnessSettings),
-    Oscilloscope(OscilloscopeSettings),
-    Waveform(WaveformSettings),
-    Spectrogram(SpectrogramSettings),
-    Spectrum(SpectrumSettings),
-    Stereometer(StereometerSettings),
-}
+crate::visuals::for_each_visual!(visual_configs);
 
 impl VisualConfig {
     fn scroll_speed_mut(&mut self) -> Option<&mut ScrollSpeed> {

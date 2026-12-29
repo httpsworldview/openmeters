@@ -16,17 +16,16 @@ pub struct Palette {
     pub labels: &'static [&'static str],
 }
 
-impl Palette {
-    pub const fn for_kind(kind: VisualKind) -> Self {
-        match kind {
-            VisualKind::Spectrogram => spectrogram::PALETTE,
-            VisualKind::Spectrum => spectrum::PALETTE,
-            VisualKind::Waveform => waveform::PALETTE,
-            VisualKind::Oscilloscope => oscilloscope::PALETTE,
-            VisualKind::Stereometer => stereometer::PALETTE,
-            VisualKind::Loudness => loudness::PALETTE,
+macro_rules! visual_palettes {
+    ($($module:ident => $variant:ident $types:tt),+) => {
+        pub const fn for_kind(kind: VisualKind) -> Self {
+            match kind { $(VisualKind::$variant => $module::PALETTE,)+ }
         }
-    }
+    };
+}
+
+impl Palette {
+    super::for_each_visual!(visual_palettes);
 }
 
 // `as SLOT` names a color's index as `slot::SLOT`.
