@@ -4,6 +4,7 @@
 use crate::dsp::{AudioBlock, ChannelPosition, MAX_AUDIO_CHANNELS, RunningMeans, SampleRate};
 use crate::util::audio::{flush_denormal_f64, kaiser};
 use crate::util::set_if_changed;
+use crate::visuals::Processor;
 use std::{f64::consts::PI, sync::LazyLock};
 
 // BS.1770 LUFS offset.
@@ -364,44 +365,51 @@ impl LoudnessSnapshot {
     }
 }
 
-crate::macros::default_struct! {
-    #[derive(Debug, Clone, Copy)]
-    pub struct LoudnessConfig {
-        pub sample_rate: SampleRate = SampleRate::DEFAULT,
-    }
-}
-
 pub struct LoudnessProcessor {
-    config: LoudnessConfig,
+    sample_rate: SampleRate,
     channels: Vec<Option<ChannelState>>,
     weighting: KWeighting,
     measurement: Measurement,
 }
 
 impl LoudnessProcessor {
-    pub fn new(config: LoudnessConfig) -> Self {
-        Self {
-            weighting: k_weighting_coefficients(f64::from(config.sample_rate.get())),
-            channels: Vec::new(),
-            measurement: Measurement::default(),
-            config,
-        }
-    }
-
-    pub fn reset_audio(&mut self) {
-        self.channels.fill_with(|| None);
-    }
-
     pub fn reset_measurement(&mut self) {
         self.measurement = Measurement::default();
     }
+}
 
-    pub fn process_block(&mut self, block: &AudioBlock<'_>) -> (LoudnessSnapshot, Programme) {
-        let sample_rate = block.sample_rate;
-        if set_if_changed(&mut self.config.sample_rate, sample_rate) {
+impl Processor for LoudnessProcessor {
+    type Config = SampleRate;
+    type Snapshot<'a> = (LoudnessSnapshot, Programme);
+    type Output<'a> = Self::Snapshot<'a>;
+
+    fn new(sample_rate: SampleRate) -> Self {
+        Self {
+            sample_rate,
+            weighting: k_weighting_coefficients(f64::from(sample_rate.get())),
+            channels: Vec::new(),
+            measurement: Measurement::default(),
+        }
+    }
+
+    fn config(&self) -> SampleRate {
+        self.sample_rate
+    }
+
+    fn update_config(&mut self, sample_rate: SampleRate) {
+        if set_if_changed(&mut self.sample_rate, sample_rate) {
             self.weighting = k_weighting_coefficients(f64::from(sample_rate.get()));
             self.channels.clear();
         }
+    }
+
+    fn reset_audio(&mut self) {
+        self.channels.fill_with(|| None);
+    }
+
+    fn process_block(&mut self, block: &AudioBlock<'_>) -> (LoudnessSnapshot, Programme) {
+        let sample_rate = block.sample_rate;
+        self.update_config(sample_rate);
         if self.channels.len() != block.channels {
             self.channels = Vec::from_fn(block.channels, |_| None);
         }
@@ -483,10 +491,7 @@ mod tests {
         transitions: &[f32],
     ) {
         let block = AudioBlock::new(samples, format);
-        let config = LoudnessConfig {
-            sample_rate: block.sample_rate,
-        };
-        let mut processor = LoudnessProcessor::new(config);
+        let mut processor = LoudnessProcessor::new(block.sample_rate);
         let rate = block.sample_rate.get();
         let mut reference = EbuR128::new(block.channels as u32, rate, Mode::S | Mode::I).unwrap();
         if let Some(channel_map) = channel_map {
@@ -568,7 +573,8 @@ mod tests {
                 );
             }
         }
-        let (whole, whole_programme) = LoudnessProcessor::new(config).process_block(&block);
+        let (whole, whole_programme) =
+            LoudnessProcessor::new(block.sample_rate).process_block(&block);
         assert_eq!(snapshot.momentary_loudness, whole.momentary_loudness);
         assert_eq!(snapshot.short_term_loudness, whole.short_term_loudness);
         assert_eq!(snapshot.rms_fast_db, whole.rms_fast_db);
@@ -614,7 +620,7 @@ mod tests {
                     sine_wave(1_000.0, RATE.hz(), 20 * RATE.get() as usize, amplitude)
                 })
                 .collect();
-            let [low, high] = LoudnessProcessor::new(LoudnessConfig::default())
+            let [low, high] = LoudnessProcessor::new(RATE)
                 .process_block(&AudioBlock::fallback(&samples, 1, RATE))
                 .1
                 .range
@@ -636,7 +642,7 @@ mod tests {
         let (hop, block, short_term) = (4_800, 19_200, 144_000);
         let mono = AudioFormat::fallback(1, RATE);
         let tone = sine_wave(1_000.0, RATE.hz(), short_term, 0.5);
-        let mut processor = LoudnessProcessor::new(LoudnessConfig::default());
+        let mut processor = LoudnessProcessor::new(RATE);
         let programme = process(&mut processor, &tone, mono);
         assert!(programme.range.is_some() && !programme.stable);
 
@@ -751,8 +757,8 @@ mod tests {
                 .iter()
                 .flat_map(|sample| gains.iter().map(move |gain| sample * gain))
                 .collect();
-            let (snapshot, _) = LoudnessProcessor::new(LoudnessConfig::default())
-                .process_block(&AudioBlock::fallback(&samples, gains.len(), RATE));
+            let block = AudioBlock::fallback(&samples, gains.len(), RATE);
+            let (snapshot, _) = LoudnessProcessor::new(RATE).process_block(&block);
             let weighted_gain: f64 = gains
                 .iter()
                 .zip(weights)
@@ -785,7 +791,7 @@ mod tests {
                 rate as usize * 4,
                 amplitude as f32,
             );
-            let (snapshot, _) = LoudnessProcessor::new(LoudnessConfig { sample_rate })
+            let (snapshot, _) = LoudnessProcessor::new(sample_rate)
                 .process_block(&AudioBlock::fallback(&tone, 1, sample_rate));
             let error = f64::from(snapshot.rms_slow_db[0]) - rms_db;
             assert!(error.abs() < 0.01, "{rate} Hz: {error:+.4} dB");
@@ -1045,7 +1051,7 @@ mod tests {
                     let samples: Vec<_> = (-128..1024)
                         .map(|i| (2.0 * PI * f64::from(i) / divisor + phase).sin() as f32 * 1.41)
                         .collect();
-                    let mut processor = LoudnessProcessor::new(LoudnessConfig { sample_rate });
+                    let mut processor = LoudnessProcessor::new(sample_rate);
                     processor.process_block(&AudioBlock::new(&samples[..128], mono));
                     let peak = processor
                         .process_block(&AudioBlock::new(&samples[128..], mono))
@@ -1068,7 +1074,7 @@ mod tests {
             let wide = AudioFormat::fallback(MAX_AUDIO_CHANNELS, sample_rate);
             let gains = [2.0_f32, 0.0, -1.5, 1.0, 0.5, -0.125, 0.25, -0.75];
             let silence = [0.0; TRUE_PEAK_TAPS * 2 * MAX_AUDIO_CHANNELS];
-            let mut processor = LoudnessProcessor::new(LoudnessConfig { sample_rate });
+            let mut processor = LoudnessProcessor::new(sample_rate);
             // Put the two impulses in separate blocks, then measure only their delayed tail.
             for samples in [&gains[..], &[], &gains[..]] {
                 processor.process_block(&AudioBlock::new(samples, wide));

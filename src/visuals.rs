@@ -223,12 +223,19 @@ pub(in crate::visuals) fn next_key() -> u64 {
     NEXT_VIS_KEY.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(in crate::visuals) trait Configurable {
-    type Config;
+pub(crate) trait Processor: Sized + 'static {
+    type Config: Default;
+    type Snapshot<'a>;
+    type Output<'a>: Into<Option<Self::Snapshot<'a>>>;
 
+    fn new(config: Self::Config) -> Self;
     fn config(&self) -> Self::Config;
-
     fn update_config(&mut self, config: Self::Config);
+    fn process_block(&mut self, block: &crate::dsp::AudioBlock<'_>) -> Self::Output<'_>;
+    fn reset_audio(&mut self);
+    fn has_buffered_signal(&self) -> bool {
+        false
+    }
 
     /// Updates the config only if `value` changes the field that `field` selects.
     fn set_config_field<T: PartialEq>(
@@ -242,3 +249,22 @@ pub(in crate::visuals) trait Configurable {
         }
     }
 }
+
+macro_rules! default_processor_config {
+    ($config:ty) => {
+        type Config = $config;
+
+        fn new(config: Self::Config) -> Self {
+            Self {
+                config,
+                ..Self::default()
+            }
+        }
+
+        fn config(&self) -> Self::Config {
+            self.config
+        }
+    };
+}
+
+use default_processor_config;

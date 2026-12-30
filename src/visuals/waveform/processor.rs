@@ -4,7 +4,7 @@
 use crate::dsp::{AudioBlock, RunningMeans, SampleRate, ThreeBand};
 pub(super) use crate::util::audio::BAND_COUNT;
 use crate::util::audio::{Channel, DB_FLOOR, power_to_db};
-use crate::visuals::Configurable;
+use crate::visuals::Processor;
 use crate::visuals::options::ScrollSpeed;
 
 const DEFAULT_SCROLL_SPEED: f32 = 200.0;
@@ -23,7 +23,7 @@ pub(super) const WAVEFORM_SILENCE_AMPLITUDE: f32 = 1.584_893_1e-5;
 crate::macros::default_struct! {
     #[derive(Debug, Clone, Copy)]
     pub struct WaveformConfig {
-        pub sample_rate: SampleRate = SampleRate::DEFAULT,
+        pub sample_rate: SampleRate,
         pub scroll_speed: ScrollSpeed = ScrollSpeed::must(DEFAULT_SCROLL_SPEED),
         pub bands: Bands = Bands::Colors,
     }
@@ -125,21 +125,6 @@ crate::macros::default_struct! {
 }
 
 impl WaveformProcessor {
-    pub fn new(config: WaveformConfig) -> Self {
-        Self {
-            config,
-            ..Self::default()
-        }
-    }
-
-    pub fn reset_audio(&mut self) {
-        self.column_phase = 0;
-        self.extrema = EMPTY_EXTREMA;
-        self.pending_columns.clear();
-        self.band_analysis = None;
-        self.reset_pending = true;
-    }
-
     fn columns(&self) -> WaveFrame {
         let mut columns = self.extrema.map(|(min, max)| WaveColumn {
             min,
@@ -164,8 +149,22 @@ impl WaveformProcessor {
         }
         columns
     }
+}
 
-    pub fn process_block(&mut self, block: &AudioBlock<'_>) -> WaveformUpdate<'_> {
+impl Processor for WaveformProcessor {
+    crate::visuals::default_processor_config!(WaveformConfig);
+    type Snapshot<'a> = WaveformUpdate<'a>;
+    type Output<'a> = WaveformUpdate<'a>;
+
+    fn reset_audio(&mut self) {
+        self.column_phase = 0;
+        self.extrema = EMPTY_EXTREMA;
+        self.pending_columns.clear();
+        self.band_analysis = None;
+        self.reset_pending = true;
+    }
+
+    fn process_block(&mut self, block: &AudioBlock<'_>) -> WaveformUpdate<'_> {
         self.set_config_field(|config| &mut config.sample_rate, block.sample_rate);
         if self.config.bands != Bands::Off {
             self.band_analysis
@@ -203,14 +202,6 @@ impl WaveformProcessor {
                 columns: (self.column_phase > 0).then(|| self.columns()),
             },
         }
-    }
-}
-
-impl Configurable for WaveformProcessor {
-    type Config = WaveformConfig;
-
-    fn config(&self) -> WaveformConfig {
-        self.config
     }
 
     fn update_config(&mut self, config: WaveformConfig) {

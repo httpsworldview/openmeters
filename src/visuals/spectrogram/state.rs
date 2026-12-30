@@ -624,7 +624,7 @@ mod tests {
     use super::*;
     use crate::dsp::SampleRate;
     use crate::util::audio::{DB_FLOOR, WindowKind, white_noise};
-    use crate::visuals::Configurable;
+    use crate::visuals::Processor;
     use crate::visuals::options::ScrollSpeed;
 
     fn frames_ago(state: &SpectrogramState, x: f32, width: f32) -> Option<usize> {

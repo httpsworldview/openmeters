@@ -10,6 +10,12 @@ crate::macros::bounded! {
     pub struct SampleRate(u32) in 1..=768_000;
 }
 
+impl Default for SampleRate {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 impl SampleRate {
     pub const DEFAULT: Self = Self::must(48_000);
 

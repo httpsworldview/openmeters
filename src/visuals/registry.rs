@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use super::{Configurable, loudness, oscilloscope, spectrogram, spectrum, stereometer, waveform};
+use super::{Processor, loudness, oscilloscope, spectrogram, spectrum, stereometer, waveform};
 use crate::domain::visuals::VisualKind;
 use crate::{
     dsp::{AudioBlock, AudioFormat},
@@ -18,7 +18,6 @@ macro_rules! visuals {
        $module:ident :: $processor:ident, $state:ident;
        $(discard($discard:ident);)?
        $(ignores_audio($ignores:ident);)?
-       $(buffered_signal($buffered_signal:ident);)?
        $(presentation($offset:ident);)?
        $(pre_ingest($pip:ident, $pis:ident) $pre_ingest_body:block;)?
        config($($apply:ident $(, $derived:ident)*)?) $(=> $snapshot:ident)?;
@@ -78,9 +77,7 @@ macro_rules! visuals {
                 self.pending_audio |= signal;
                 if let Some(snap) = self.processor.process_block(block).into() {
                     self.state.borrow_mut().apply_snapshot(snap);
-                    if !signal $(&& !self.processor.$buffered_signal())? {
-                        self.pending_audio = false;
-                    }
+                    self.pending_audio = signal || self.processor.has_buffered_signal();
                 }
             }
 
@@ -128,7 +125,6 @@ macro_rules! visuals {
 visuals! {
     Spectrogram(320.0, 300.0) =>
         spectrogram::SpectrogramProcessor, SpectrogramState;
-        buffered_signal(has_buffered_signal);
         presentation(offset_frames);
         pre_ingest(p, s) {
             p.set_config_field(|cfg| &mut cfg.history_length, s.borrow().view_width);
@@ -138,7 +134,6 @@ visuals! {
     Spectrum(400.0, 100.0) =>
         spectrum::SpectrumProcessor, SpectrumState;
         ignores_audio(ignores_audio);
-        buffered_signal(has_buffered_signal);
         pre_ingest(p, s) {
             p.set_config_field(|cfg| &mut cfg.hold, s.borrow().inspected);
         };

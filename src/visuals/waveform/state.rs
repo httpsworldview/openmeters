@@ -127,6 +127,7 @@ crate::visuals::visualization_widget!(Waveform, WaveformState);
 mod tests {
     use super::*;
     use crate::dsp::{AudioBlock, AudioFormat, SampleRate};
+    use crate::visuals::Processor;
     use crate::visuals::options::ScrollSpeed;
     use crate::visuals::waveform::processor::{Bands, WaveformConfig, WaveformProcessor};
 

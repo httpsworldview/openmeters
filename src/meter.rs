@@ -176,6 +176,7 @@ mod tests {
     use crate::domain::visuals::VisualKind;
     use crate::dsp::AudioBlock;
     use crate::util::audio::sine_wave;
+    use crate::visuals::Processor;
     use crate::visuals::loudness::processor::{LoudnessProcessor, LoudnessSnapshot, Programme};
     use crate::visuals::registry::VisualContent;
 

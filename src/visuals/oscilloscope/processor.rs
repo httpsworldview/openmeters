@@ -4,7 +4,7 @@
 use crate::dsp::{AudioBlock, SampleRate};
 use crate::util::audio::{Channel, MAX_DSP_BUFFER_LEN, RealFftPair, mean_f32, smoothing_weight};
 use crate::util::{Finite, lerp};
-use crate::visuals::Configurable;
+use crate::visuals::Processor;
 use rustfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc};
@@ -39,7 +39,7 @@ impl Default for TriggerMode {
 crate::macros::default_struct! {
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct OscilloscopeConfig {
-        pub sample_rate: SampleRate = SampleRate::DEFAULT,
+        pub sample_rate: SampleRate,
         pub segment_duration: Finite = Finite::must(0.05),
         pub trigger_mode: TriggerMode,
         pub trigger_source: Channel = Channel::None,
@@ -546,21 +546,12 @@ pub struct OscilloscopeProcessor {
     triggers: [StableTrigger; TRACE_COUNT + 1],
 }
 
-impl OscilloscopeProcessor {
-    pub fn new(config: OscilloscopeConfig) -> Self {
-        Self {
-            config,
-            ..Self::default()
-        }
-    }
+impl Processor for OscilloscopeProcessor {
+    crate::visuals::default_processor_config!(OscilloscopeConfig);
+    type Snapshot<'a> = OscilloscopeSnapshot;
+    type Output<'a> = Option<OscilloscopeSnapshot>;
 
-    #[cfg(test)]
-    fn last_cycle_rate(&self) -> Option<f32> {
-        let period = self.triggers.iter().find_map(|trigger| trigger.period)?;
-        Some(self.config.sample_rate.hz() / period)
-    }
-
-    pub fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<OscilloscopeSnapshot> {
+    fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<OscilloscopeSnapshot> {
         self.set_config_field(|config| &mut config.sample_rate, block.sample_rate);
 
         let trace_channels = [self.config.channel_1, self.config.channel_2];
@@ -621,10 +612,27 @@ impl OscilloscopeProcessor {
         self.emit_snapshot(&captures, elapsed)
     }
 
-    pub fn reset_audio(&mut self) {
+    fn update_config(&mut self, config: OscilloscopeConfig) {
+        if self.config != config {
+            *self = Self {
+                epoch: self.epoch.wrapping_add(1),
+                ..Self::new(config)
+            };
+        }
+    }
+
+    fn reset_audio(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.buffers.iter_mut().for_each(VecDeque::clear);
         self.triggers.iter_mut().for_each(StableTrigger::unlock);
+    }
+}
+
+impl OscilloscopeProcessor {
+    #[cfg(test)]
+    fn last_cycle_rate(&self) -> Option<f32> {
+        let period = self.triggers.iter().find_map(|trigger| trigger.period)?;
+        Some(self.config.sample_rate.hz() / period)
     }
 
     fn emit_snapshot(
@@ -662,23 +670,6 @@ impl OscilloscopeProcessor {
             samples: Arc::from(self.samples.as_slice()),
             samples_per_channel,
         })
-    }
-}
-
-impl Configurable for OscilloscopeProcessor {
-    type Config = OscilloscopeConfig;
-
-    fn config(&self) -> OscilloscopeConfig {
-        self.config
-    }
-
-    fn update_config(&mut self, config: OscilloscopeConfig) {
-        if self.config != config {
-            *self = Self {
-                epoch: self.epoch.wrapping_add(1),
-                ..Self::new(config)
-            };
-        }
     }
 }
 

@@ -5,7 +5,7 @@ use crate::dsp::{AudioBlock, SampleRate, ThreeBand};
 pub(super) use crate::util::audio::BAND_COUNT;
 use crate::util::audio::{MAX_DSP_BUFFER_LEN, Seconds, flush_denormal_f64, smoothing_weight};
 use crate::util::{Finite, lerp};
-use crate::visuals::Configurable;
+use crate::visuals::Processor;
 use std::{collections::VecDeque, sync::Arc};
 
 // Split-band display only; correlation is unscaled.
@@ -16,7 +16,7 @@ const MAX_SNAPSHOT_POINTS: usize = 16_384;
 crate::macros::default_struct! {
     #[derive(Debug, Clone, Copy)]
     pub struct StereometerConfig {
-        pub sample_rate: SampleRate = SampleRate::DEFAULT,
+        pub sample_rate: SampleRate,
         pub segment_duration: Finite = Finite::must(0.02),
         pub target_sample_count: usize = 2_000,
         pub correlation_window: Seconds = Seconds::must(0.3),
@@ -83,8 +83,12 @@ pub struct StereometerProcessor {
     silent_frames: usize,
 }
 
-impl StereometerProcessor {
-    pub fn new(config: StereometerConfig) -> Self {
+impl Processor for StereometerProcessor {
+    type Config = StereometerConfig;
+    type Snapshot<'a> = StereometerSnapshot;
+    type Output<'a> = Option<StereometerSnapshot>;
+
+    fn new(config: StereometerConfig) -> Self {
         Self {
             histories: Default::default(),
             band_splitter: BandSplitter::new(config.sample_rate),
@@ -94,14 +98,14 @@ impl StereometerProcessor {
         }
     }
 
-    pub fn reset_audio(&mut self) {
+    fn reset_audio(&mut self) {
         self.histories.iter_mut().for_each(VecDeque::clear);
         self.band_splitter.clear();
         self.correlators = Default::default();
         self.silent_frames = 0;
     }
 
-    pub fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<StereometerSnapshot> {
+    fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<StereometerSnapshot> {
         let sample_rate = block.sample_rate;
         self.set_config_field(|config| &mut config.sample_rate, sample_rate);
 
@@ -177,10 +181,6 @@ impl StereometerProcessor {
                 .map(|correlator| if silent { 0.0 } else { correlator.value() }),
         })
     }
-}
-
-impl Configurable for StereometerProcessor {
-    type Config = StereometerConfig;
 
     fn config(&self) -> StereometerConfig {
         self.config

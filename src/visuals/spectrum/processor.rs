@@ -7,7 +7,7 @@ use crate::util::audio::{
     WindowedFft, db_to_power, power_to_db, smoothing_weight,
 };
 use crate::util::{Finite, lerp};
-use crate::visuals::Configurable;
+use crate::visuals::Processor;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 
@@ -35,7 +35,7 @@ pub struct SpectrumSnapshot {
 crate::macros::default_struct! {
     #[derive(Debug, Clone, Copy)]
     pub struct SpectrumConfig {
-        pub sample_rate: SampleRate = SampleRate::DEFAULT,
+        pub sample_rate: SampleRate,
         pub fft_size: FftSize = FftSize::must(DEFAULT_SPECTRUM_FFT_SIZE),
         pub hop_size: NonZeroUsize = DEFAULT_SPECTRUM_HOP_SIZE,
         pub window: WindowKind = WindowKind::Hann,
@@ -88,32 +88,14 @@ pub struct SpectrumProcessor {
 }
 
 impl SpectrumProcessor {
-    pub fn new(config: SpectrumConfig) -> Self {
-        Self {
-            config,
-            ..Self::default()
-        }
-    }
-
     pub(in crate::visuals) fn snapshot(&self) -> &SpectrumSnapshot {
         &self.snapshot
-    }
-
-    pub fn reset_audio(&mut self) {
-        if self.fft.is_some() {
-            self.reset_level_buffers();
-        }
-        self.queues.iter_mut().for_each(HopQueue::clear);
     }
 
     fn prepare(&mut self) {
         if self.fft.is_none() {
             self.rebuild_fft();
         }
-    }
-
-    pub(in crate::visuals) fn has_buffered_signal(&self) -> bool {
-        self.queues.iter().any(HopQueue::has_signal)
     }
 
     fn rebuild_fft(&mut self) {
@@ -170,8 +152,25 @@ impl SpectrumProcessor {
             self.config.averaging
         }
     }
+}
 
-    pub fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<&SpectrumSnapshot> {
+impl Processor for SpectrumProcessor {
+    crate::visuals::default_processor_config!(SpectrumConfig);
+    type Snapshot<'a> = &'a SpectrumSnapshot;
+    type Output<'a> = Option<&'a SpectrumSnapshot>;
+
+    fn reset_audio(&mut self) {
+        if self.fft.is_some() {
+            self.reset_level_buffers();
+        }
+        self.queues.iter_mut().for_each(HopQueue::clear);
+    }
+
+    fn has_buffered_signal(&self) -> bool {
+        self.queues.iter().any(HopQueue::has_signal)
+    }
+
+    fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<&SpectrumSnapshot> {
         self.set_config_field(|config| &mut config.sample_rate, block.sample_rate);
         self.prepare();
 
@@ -224,14 +223,6 @@ impl SpectrumProcessor {
         self.snapshot.floor_db = floor;
         self.snapshot.elapsed = windows as f32 * dt;
         Some(&self.snapshot)
-    }
-}
-
-impl Configurable for SpectrumProcessor {
-    type Config = SpectrumConfig;
-
-    fn config(&self) -> SpectrumConfig {
-        self.config
     }
 
     fn update_config(&mut self, config: SpectrumConfig) {

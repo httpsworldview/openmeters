@@ -7,7 +7,7 @@ use crate::util::audio::{
     Channel, DB_FLOOR, DcEstimator, FftSize, HopQueue, RealFftPair, WindowKind, WindowedFft,
     dc_power_scale, kaiser, mean_f32, power_to_db,
 };
-use crate::visuals::Configurable;
+use crate::visuals::Processor;
 use crate::visuals::options::ScrollSpeed;
 use bytemuck::{Pod, Zeroable};
 use realfft::{RealFftPlanner, RealToComplex};
@@ -27,7 +27,7 @@ pub struct SpectrogramPoint {
 crate::macros::default_struct! {
     #[derive(Debug, Clone, Copy)]
     pub struct SpectrogramConfig {
-        pub sample_rate: SampleRate = SampleRate::DEFAULT,
+        pub sample_rate: SampleRate,
         pub fft_size: FftSize = FftSize::must(DEFAULT_SPECTROGRAM_FFT_SIZE),
         pub scroll_speed: ScrollSpeed = ScrollSpeed::must(187.5),
         pub window: WindowKind = WindowKind::Hann,
@@ -215,22 +215,6 @@ pub struct SpectrogramProcessor {
 }
 
 impl SpectrogramProcessor {
-    pub fn new(cfg: SpectrogramConfig) -> Self {
-        Self {
-            config: cfg,
-            ..Self::default()
-        }
-    }
-
-    pub fn reset_audio(&mut self) {
-        self.audio.clear();
-        self.time.reset();
-    }
-
-    pub(in crate::visuals) fn has_buffered_signal(&self) -> bool {
-        self.audio.has_signal()
-    }
-
     fn push_audio(&mut self, block: &AudioBlock<'_>) -> (usize, bool) {
         let config = self.config;
         let frames = block.frame_count();
@@ -260,8 +244,23 @@ impl SpectrogramProcessor {
         }
         (available, switch || self.time.columns == 0)
     }
+}
 
-    pub fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<SpectrogramUpdate> {
+impl Processor for SpectrogramProcessor {
+    crate::visuals::default_processor_config!(SpectrogramConfig);
+    type Snapshot<'a> = SpectrogramUpdate;
+    type Output<'a> = Option<SpectrogramUpdate>;
+
+    fn reset_audio(&mut self) {
+        self.audio.clear();
+        self.time.reset();
+    }
+
+    fn has_buffered_signal(&self) -> bool {
+        self.audio.has_signal()
+    }
+
+    fn process_block(&mut self, block: &AudioBlock<'_>) -> Option<SpectrogramUpdate> {
         self.set_config_field(|config| &mut config.sample_rate, block.sample_rate);
         let (available, reset) = self.push_audio(block);
         let (layout, analysis) = self.analysis.as_mut().unwrap();
@@ -320,14 +319,6 @@ impl SpectrogramProcessor {
             reassigned_window: window,
             new_columns,
         })
-    }
-}
-
-impl Configurable for SpectrogramProcessor {
-    type Config = SpectrogramConfig;
-
-    fn config(&self) -> SpectrogramConfig {
-        self.config
     }
 
     fn update_config(&mut self, cfg: SpectrogramConfig) {
