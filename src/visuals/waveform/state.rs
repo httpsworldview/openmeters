@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use super::processor::{BAND_COUNT, WAVEFORM_CHANNELS, WaveFrame, WaveformPreview, WaveformUpdate};
+use super::processor::{
+    BAND_COUNT, WAVEFORM_CHANNELS, WaveFrame, WaveformPreview, WaveformProcessor, WaveformUpdate,
+};
 use super::render::{WaveHistory, WaveformParams, column_count};
 use crate::persistence::settings::WaveformSettings;
 use crate::util::{color::color_to_rgba, unpoison};
+use crate::visuals::Processor;
 use crate::visuals::palettes;
+use crate::visuals::registry::VisualState;
 use crate::visuals::render::common::{LoopCursor, lane_bounds};
 use iced::Color;
 use std::sync::{Arc, Mutex};
@@ -26,8 +30,16 @@ crate::macros::default_struct! {
     }
 }
 
-impl WaveformState {
-    pub fn reset_audio(&mut self) {
+impl VisualState<WaveformProcessor> for WaveformState {
+    type Settings = WaveformSettings;
+    crate::visuals::palette_setter!(waveform);
+
+    fn configure(&mut self, processor: &mut WaveformProcessor, settings: &WaveformSettings) {
+        processor.update_config(settings.applied_to(processor.config()));
+        self.settings = *settings;
+    }
+
+    fn reset_audio(&mut self) {
         unpoison(self.data.lock()).frames.clear();
         self.preview = WaveformPreview::default();
         self.offset_frames = 0.0;
@@ -35,7 +47,14 @@ impl WaveformState {
         self.looping.position = 0.0;
     }
 
-    pub fn apply_snapshot(&mut self, update: WaveformUpdate<'_>) {
+    fn is_quiescent(&self) -> bool {
+        let needed = self.retained_columns();
+        self.quiescent_columns >= needed
+            && unpoison(self.data.lock()).frames.len() >= needed
+            && self.preview.columns.unwrap_or_default() == WaveFrame::default()
+    }
+
+    fn apply_snapshot(&mut self, update: WaveformUpdate<'_>) {
         if update.reset {
             self.reset_audio();
         }
@@ -61,23 +80,12 @@ impl WaveformState {
             data.push_back((frame, None));
         }
     }
+}
 
+impl WaveformState {
     fn retained_columns(&self) -> usize {
         self.view_columns + self.preview.scroll_margin
     }
-
-    pub(in crate::visuals) fn is_quiescent(&self) -> bool {
-        let needed = self.retained_columns();
-        self.quiescent_columns >= needed
-            && unpoison(self.data.lock()).frames.len() >= needed
-            && self.preview.columns.unwrap_or_default() == WaveFrame::default()
-    }
-
-    pub fn update_view_settings(&mut self, settings: &WaveformSettings) {
-        self.settings = *settings;
-    }
-
-    crate::visuals::palette_setter!(waveform);
 
     pub fn visual_params(
         &mut self,
@@ -127,7 +135,6 @@ crate::visuals::visualization_widget!(Waveform, WaveformState);
 mod tests {
     use super::*;
     use crate::dsp::{AudioBlock, AudioFormat, SampleRate};
-    use crate::visuals::Processor;
     use crate::visuals::options::ScrollSpeed;
     use crate::visuals::waveform::processor::{Bands, WaveformConfig, WaveformProcessor};
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use super::processor::{OscilloscopeSnapshot, TRACE_COUNT};
+use super::processor::{OscilloscopeProcessor, OscilloscopeSnapshot, TRACE_COUNT};
 use super::render::OscilloscopeParams;
 use crate::persistence::settings::OscilloscopeSettings;
 use crate::util::{
@@ -9,8 +9,8 @@ use crate::util::{
     color::color_to_rgba,
     lerp,
 };
-use crate::visuals::palettes;
 use crate::visuals::render::common::lane_bounds;
+use crate::visuals::{Processor, palettes, registry::VisualState};
 use iced::{Color, Rectangle};
 use std::sync::Arc;
 
@@ -24,13 +24,12 @@ crate::macros::default_struct! {
     }
 }
 
-impl OscilloscopeState {
-    pub fn reset_audio(&mut self) {
-        self.snapshot = OscilloscopeSnapshot::default();
-        self.geometry.invalidate();
-    }
+impl VisualState<OscilloscopeProcessor> for OscilloscopeState {
+    type Settings = OscilloscopeSettings;
+    crate::visuals::palette_setter!(oscilloscope => geometry);
 
-    pub fn update_view_settings(&mut self, settings: &OscilloscopeSettings) {
+    fn configure(&mut self, processor: &mut OscilloscopeProcessor, settings: &Self::Settings) {
+        processor.update_config(settings.applied_to(processor.config()));
         self.settings = *settings;
         if self.ignores_audio() {
             self.snapshot = OscilloscopeSnapshot::default();
@@ -38,9 +37,21 @@ impl OscilloscopeState {
         self.geometry.invalidate();
     }
 
-    crate::visuals::palette_setter!(oscilloscope => geometry);
+    fn ignores_audio(&self) -> bool {
+        self.channel_count() == 0
+    }
 
-    pub fn apply_snapshot(&mut self, mut snapshot: OscilloscopeSnapshot) {
+    fn reset_audio(&mut self) {
+        self.snapshot = OscilloscopeSnapshot::default();
+        self.geometry.invalidate();
+    }
+
+    fn is_quiescent(&self) -> bool {
+        self.snapshot.channels == self.channel_count()
+            && self.snapshot.samples.iter().all(|&sample| sample == 0.0)
+    }
+
+    fn apply_snapshot(&mut self, mut snapshot: OscilloscopeSnapshot) {
         self.geometry.invalidate();
         let time_constant = self.settings.persistence_time_constant.get();
         let weight = smoothing_weight(snapshot.elapsed, time_constant);
@@ -68,21 +79,14 @@ impl OscilloscopeState {
 
         self.snapshot = snapshot;
     }
+}
 
+impl OscilloscopeState {
     fn channel_count(&self) -> usize {
         [self.settings.channel_1, self.settings.channel_2]
             .into_iter()
             .filter(|&channel| channel != Channel::None)
             .count()
-    }
-
-    pub(in crate::visuals) fn ignores_audio(&self) -> bool {
-        self.channel_count() == 0
-    }
-
-    pub(in crate::visuals) fn is_quiescent(&self) -> bool {
-        self.snapshot.channels == self.channel_count()
-            && self.snapshot.samples.iter().all(|&sample| sample == 0.0)
     }
 
     pub fn visual_params(&self, bounds: Rectangle) -> impl Iterator<Item = OscilloscopeParams> {

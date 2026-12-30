@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::processor::{
-    SpectrumSnapshot, SpectrumTraceSnapshot, a_weight, tilt_octaves, tilt_span, trace_slots,
+    SpectrumProcessor, SpectrumSnapshot, SpectrumTraceSnapshot, a_weight, tilt_octaves, tilt_span,
+    trace_slots,
 };
 use super::render::{
     RAMP_SIZE, SpectrumParams, cartesian_to_normalized, interpolate, normalized_to_cartesian,
@@ -13,11 +14,13 @@ use crate::util::audio::{
 };
 use crate::util::color::{color_to_rgba, with_alpha};
 use crate::util::{lerp, set_if_changed};
+use crate::visuals::Processor;
 use crate::visuals::options::{PeakLabelMode, SpectrumDisplayMode, SpectrumWeightingMode};
 use crate::visuals::palettes::{
     self,
     spectrum::{SIZE as PALETTE_SIZE, slot},
 };
+use crate::visuals::registry::VisualState;
 use crate::visuals::render::common::{QuarterTurn, fill_rect, paragraph};
 use crate::visuals::render::readout::{self, Inspect, Readout};
 use iced::advanced::Renderer as _;
@@ -85,7 +88,7 @@ crate::macros::default_struct! {
         geometry: crate::visuals::GeometryKey = crate::visuals::GeometryKey::new(),
         peak: Option<PeakLabel>,
         tooltip: Readout,
-        pub(in crate::visuals) inspected: bool,
+        inspected: bool,
         effective_range: Option<(f32, f32)>,
         axis: AxisKey,
         x_octaves: Vec<(f32, f32)>,
@@ -96,28 +99,16 @@ crate::macros::default_struct! {
     }
 }
 
-impl SpectrumState {
-    pub fn update_view_settings(
-        &mut self,
-        settings: &SpectrumSettings,
-        snapshot: &SpectrumSnapshot,
-    ) {
-        self.settings = *settings;
-        self.peak = None;
-        self.apply_snapshot(snapshot);
-    }
-
+impl VisualState<SpectrumProcessor> for SpectrumState {
+    type Settings = SpectrumSettings;
     crate::visuals::palette_setter!(spectrum, ramp => geometry);
 
-    fn turn(&self) -> QuarterTurn {
-        QuarterTurn::new(self.settings.rotation)
+    fn configure(&mut self, processor: &mut SpectrumProcessor, settings: &SpectrumSettings) {
+        processor.update_config(settings.applied_to(processor.config()));
+        self.update_view_settings(settings, processor.snapshot());
     }
 
-    fn tilt_at(&self, frequency: f32) -> f32 {
-        self.settings.tilt_db.get() * tilt_octaves(self.axis.tilt_span, frequency)
-    }
-
-    pub fn reset_audio(&mut self) {
+    fn reset_audio(&mut self) {
         for points in self.points.iter_mut().chain(&mut self.spare_points) {
             *points = Arc::clone(&EMPTY_POINTS);
         }
@@ -126,7 +117,23 @@ impl SpectrumState {
         self.geometry.invalidate();
     }
 
-    pub fn apply_snapshot(&mut self, snap: &SpectrumSnapshot) {
+    fn is_quiescent(&self) -> bool {
+        let quiet = self
+            .points
+            .iter()
+            .all(|points| points.iter().all(|point| point[1] == 0.0));
+        self.ignores_audio() || (self.effective_range.is_some() && self.peak.is_none() && quiet)
+    }
+
+    fn prepare(&mut self, processor: &mut SpectrumProcessor) {
+        processor.set_config_field(|config| &mut config.hold, self.inspected);
+    }
+
+    fn ignores_audio(&self) -> bool {
+        trace_slots(self.settings.source, self.settings.secondary_source) == [None; 2]
+    }
+
+    fn apply_snapshot(&mut self, snap: &SpectrumSnapshot) {
         const MIN_DISPLAY_RANGE_FACTOR: f32 = 1.02;
         let bins = snap.frequency_bins.as_slice();
         let Some(&max_f) = bins.last() else {
@@ -175,6 +182,22 @@ impl SpectrumState {
         self.effective_range = Some((min_f, max_f));
         self.fade_peak(peak, snap.elapsed);
         self.geometry.invalidate();
+    }
+}
+
+impl SpectrumState {
+    fn update_view_settings(&mut self, settings: &SpectrumSettings, snapshot: &SpectrumSnapshot) {
+        self.settings = *settings;
+        self.peak = None;
+        self.apply_snapshot(snapshot);
+    }
+
+    fn turn(&self) -> QuarterTurn {
+        QuarterTurn::new(self.settings.rotation)
+    }
+
+    fn tilt_at(&self, frequency: f32) -> f32 {
+        self.settings.tilt_db.get() * tilt_octaves(self.axis.tilt_span, frequency)
     }
 
     fn ensure_x_cache(&mut self, min_f: f32, max_f: f32, bins: &[f32]) {
@@ -375,18 +398,6 @@ impl SpectrumState {
             peak.dock(bounds, turn, band, caret)
         };
         Some(PeakLayout { pane, caret })
-    }
-
-    pub(in crate::visuals) fn ignores_audio(&self) -> bool {
-        trace_slots(self.settings.source, self.settings.secondary_source) == [None; 2]
-    }
-
-    pub(in crate::visuals) fn is_quiescent(&self) -> bool {
-        let quiet = self
-            .points
-            .iter()
-            .all(|points| points.iter().all(|point| point[1] == 0.0));
-        self.ignores_audio() || (self.effective_range.is_some() && self.peak.is_none() && quiet)
     }
 
     fn visual_params(&self, bounds: Rectangle, theme: &iced::Theme) -> Option<SpectrumParams> {

@@ -201,13 +201,18 @@ impl VisualConfig {
 macro_rules! visual_settings {
     ($name:ident from $config_ty:ty {
         $($field:ident: $ty:ty),* $(,)?
-    } extra { $($extra:tt)* }) => {
+    } $(derive $derived:ident)? extra { $($extra:tt)* }) => {
         visual_settings!($name {
             $($field: $ty = <$config_ty>::default().$field,)*
             $($extra)*
         });
         impl $name {
-            pub fn apply_to(&self, cfg: &mut $config_ty) { $(cfg.$field = self.$field;)* }
+            #[must_use]
+            pub(crate) fn applied_to(&self, mut config: $config_ty) -> $config_ty {
+                $(config.$field = self.$field;)*
+                $(config.$derived = self.$derived();)?
+                config
+            }
         }
     };
     ($name:ident { $($field:ident: $ty:ty $(= $default:expr)?),* $(,)? }) => {
@@ -230,7 +235,7 @@ visual_settings!(OscilloscopeSettings from OscilloscopeConfig {
 
 visual_settings!(WaveformSettings from WaveformConfig {
     scroll_speed: ScrollSpeed,
-} extra {
+} derive bands extra {
     band_db_floor: NegativeDb = NegativeDb::must(DEFAULT_BAND_DB_FLOOR),
     channel_1: Channel = Channel::Mid,
     channel_2: Channel = Channel::None,
@@ -280,7 +285,7 @@ visual_settings!(SpectrogramSettings from SpectrogramConfig {
 
 visual_settings!(StereometerSettings from StereometerConfig {
     segment_duration: Finite, target_sample_count: usize, correlation_window: Seconds,
-} extra {
+} derive bands extra {
     dot_radius: DotRadius = DotRadius::must(1.0),
     mode: StereometerMode,
     scale: StereometerScale,

@@ -65,7 +65,7 @@ macro_rules! palette_setter {
         PaletteSettings::write_spreads($palette, &mut $state.stop_spreads);
     };
     ($module:ident $(, $ramp:ident)? $(=> $($geometry:ident),+)?) => {
-        pub(in crate::visuals) fn set_palette(
+        fn set_palette(
             &mut self,
             palette: Option<&$crate::persistence::settings::PaletteSettings>,
         ) {

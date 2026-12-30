@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use super::processor::{BAND_COUNT, FULL_BAND, StereometerSnapshot};
+use super::processor::{BAND_COUNT, FULL_BAND, StereometerProcessor, StereometerSnapshot};
 use super::render::{FixedTrail, Projection, StereometerParams};
 use crate::persistence::settings::StereometerSettings;
 use crate::util::color::color_to_rgba;
 use crate::visuals::{
+    Processor,
     options::{CorrelationMeterMode, CorrelationMeterSide, StereometerMode, StereometerScale},
     palettes::{self, stereometer::SIZE as PALETTE_SIZE},
+    registry::VisualState,
     render::common::{amplitude_y, paragraph},
 };
 use iced::advanced::text::Paragraph as _;
@@ -36,8 +38,12 @@ crate::macros::default_struct! {
     }
 }
 
-impl StereometerState {
-    pub fn update_view_settings(&mut self, s: &StereometerSettings) {
+impl VisualState<StereometerProcessor> for StereometerState {
+    type Settings = StereometerSettings;
+    crate::visuals::palette_setter!(stereometer => geometry, grid);
+
+    fn configure(&mut self, processor: &mut StereometerProcessor, s: &StereometerSettings) {
+        processor.update_config(s.applied_to(processor.config()));
         if self.settings.bands().analyzed() != s.bands().analyzed() {
             self.trails[1..].fill(FixedTrail::default());
         }
@@ -46,26 +52,13 @@ impl StereometerState {
         self.grid.invalidate();
     }
 
-    crate::visuals::palette_setter!(stereometer => geometry, grid);
-
-    pub fn reset_audio(&mut self) {
+    fn reset_audio(&mut self) {
         self.points = Default::default();
         (self.trails, self.trail_clock) = Default::default();
         self.geometry.invalidate();
     }
 
-    pub fn apply_snapshot(&mut self, snap: StereometerSnapshot) {
-        self.geometry.invalidate();
-        self.points = snap.points;
-        let clock = self.trail_clock + snap.elapsed / CORR_TRAIL_STEP;
-        self.trail_clock = clock.fract();
-        let bands = 1 + BAND_COUNT * usize::from(self.settings.bands().analyzed());
-        for (trail, &value) in self.trails[..bands].iter_mut().zip(&snap.correlations) {
-            trail.advance(value, clock as usize);
-        }
-    }
-
-    pub(in crate::visuals) fn is_quiescent(&self) -> bool {
+    fn is_quiescent(&self) -> bool {
         let bands =
             1 + BAND_COUNT * usize::from(self.settings.mode == StereometerMode::DotCloudBands);
         let trails = match self.settings.correlation_meter {
@@ -83,6 +76,19 @@ impl StereometerState {
             .all(|trail| !trail.is_empty() && trail.iter().all(|value| *value == 0.0))
     }
 
+    fn apply_snapshot(&mut self, snap: StereometerSnapshot) {
+        self.geometry.invalidate();
+        self.points = snap.points;
+        let clock = self.trail_clock + snap.elapsed / CORR_TRAIL_STEP;
+        self.trail_clock = clock.fract();
+        let bands = 1 + BAND_COUNT * usize::from(self.settings.bands().analyzed());
+        for (trail, &value) in self.trails[..bands].iter_mut().zip(&snap.correlations) {
+            trail.advance(value, clock as usize);
+        }
+    }
+}
+
+impl StereometerState {
     fn meter_layout(&self, bounds: Rectangle) -> (Rectangle, Option<Rectangle>) {
         let factor = match self.settings.correlation_meter {
             CorrelationMeterMode::Off => return (bounds, None),

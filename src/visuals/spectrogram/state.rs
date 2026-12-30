@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::processor::{
-    ColumnKind, SpectrogramColumn, SpectrogramConfig, SpectrogramUpdate, history_columns,
+    ColumnKind, SpectrogramColumn, SpectrogramConfig, SpectrogramProcessor, SpectrogramUpdate,
+    history_columns,
 };
 use super::render::{PendingColumns, SPECTROGRAM_PALETTE_SIZE, SpectrogramParams, recent_runs};
 use super::time::TimeAxis;
@@ -13,8 +14,10 @@ use crate::util::{
     color::{color_to_rgba, lerp_color, rgba_scale_alpha, with_alpha},
     lerp, set_if_changed, unpoison,
 };
+use crate::visuals::Processor;
 use crate::visuals::options::PianoRollOverlay;
 use crate::visuals::palettes;
+use crate::visuals::registry::VisualState;
 use crate::visuals::render::common::{
     LoopCursor, QuarterTurn, fill_bordered_rect, fill_rect, paragraph, scroll_delta_lines,
 };
@@ -150,28 +153,21 @@ crate::macros::default_struct! {
     }
 }
 
-impl SpectrogramState {
+impl VisualState<SpectrogramProcessor> for SpectrogramState {
+    type Settings = SpectrogramSettings;
     crate::visuals::palette_setter!(spectrogram, ramp);
 
-    pub fn update_view_settings(&mut self, settings: &SpectrogramSettings) {
+    fn configure(&mut self, processor: &mut SpectrogramProcessor, settings: &Self::Settings) {
+        processor.update_config(settings.applied_to(processor.config()));
         self.settings = *settings;
     }
 
-    pub fn reset_audio(&mut self) {
+    fn reset_audio(&mut self) {
         self.history = SpectrogramHistory::default();
         self.offset_frames = 0.0;
     }
 
-    pub fn apply_snapshot(&mut self, snap: SpectrogramUpdate) {
-        self.sample_rate = snap.sample_rate.hz();
-        self.bin_hz = self.sample_rate / snap.fft_size as f32;
-        self.reassigned_power_scale = snap.reassigned_power_scale;
-        self.reassigned_window = snap.reassigned_window;
-        self.scroll_margin = snap.scroll_margin;
-        self.history.apply_update(snap);
-    }
-
-    pub(in crate::visuals) fn is_quiescent(&self) -> bool {
+    fn is_quiescent(&self) -> bool {
         let capacity = history_columns(
             self.history.col_kind,
             self.history.points_per_column,
@@ -183,6 +179,21 @@ impl SpectrogramState {
             && self.history.quiescent_columns >= capacity
     }
 
+    fn prepare(&mut self, processor: &mut SpectrogramProcessor) {
+        processor.set_config_field(|config| &mut config.history_length, self.view_width);
+    }
+
+    fn apply_snapshot(&mut self, snap: SpectrogramUpdate) {
+        self.sample_rate = snap.sample_rate.hz();
+        self.bin_hz = self.sample_rate / snap.fft_size as f32;
+        self.reassigned_power_scale = snap.reassigned_power_scale;
+        self.reassigned_window = snap.reassigned_window;
+        self.scroll_margin = snap.scroll_margin;
+        self.history.apply_update(snap);
+    }
+}
+
+impl SpectrogramState {
     pub fn visual_params(
         &self,
         bounds: Rectangle,
@@ -624,7 +635,6 @@ mod tests {
     use super::*;
     use crate::dsp::SampleRate;
     use crate::util::audio::{DB_FLOOR, WindowKind, white_noise};
-    use crate::visuals::Processor;
     use crate::visuals::options::ScrollSpeed;
 
     fn frames_ago(state: &SpectrogramState, x: f32, width: f32) -> Option<usize> {

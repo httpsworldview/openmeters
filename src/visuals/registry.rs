@@ -11,16 +11,25 @@ use crate::{
 use iced::Element;
 use std::{cell::RefCell, rc::Rc};
 
+pub(super) trait VisualState<P: Processor> {
+    type Settings;
+    fn configure(&mut self, processor: &mut P, settings: &Self::Settings);
+    fn set_palette(&mut self, palette: Option<&PaletteSettings>);
+    fn apply_snapshot(&mut self, snapshot: P::Snapshot<'_>);
+    fn reset_audio(&mut self);
+    fn is_quiescent(&self) -> bool;
+    fn prepare(&mut self, _processor: &mut P) {}
+    fn discard_measurement(&mut self) {}
+    fn ignores_audio(&self) -> bool {
+        false
+    }
+}
+
 type Shared<T> = Rc<RefCell<T>>;
 
 macro_rules! visuals {
     ($($variant:ident($default_width_basis:expr, $min_w:expr) =>
-       $module:ident :: $processor:ident, $state:ident;
-       $(discard($discard:ident);)?
-       $(ignores_audio($ignores:ident);)?
-       $(presentation($offset:ident);)?
-       $(pre_ingest($pip:ident, $pis:ident) $pre_ingest_body:block;)?
-       config($($apply:ident $(, $derived:ident)*)?) $(=> $snapshot:ident)?;
+       $module:ident :: $processor:ident, $state:ident $(, $offset:ident)?;
     )*) => {
         #[derive(Clone)]
         pub(crate) enum VisualContent {
@@ -70,15 +79,14 @@ macro_rules! visuals {
 
         $(impl VisualModule for Visual<$module::processor::$processor, Shared<$module::state::$state>> {
             fn ingest(&mut self, block: &AudioBlock<'_>, signal: bool) {
-                $({
-                    let ($pip, $pis) = (&mut self.processor, &self.state);
-                    $pre_ingest_body
-                })?
+                let mut state = self.state.borrow_mut();
+                state.prepare(&mut self.processor);
                 self.pending_audio |= signal;
-                if let Some(snap) = self.processor.process_block(block).into() {
-                    self.state.borrow_mut().apply_snapshot(snap);
-                    self.pending_audio = signal || self.processor.has_buffered_signal();
-                }
+                let Some(snapshot) = self.processor.process_block(block).into() else {
+                    return;
+                };
+                state.apply_snapshot(snapshot);
+                self.pending_audio = signal || self.processor.has_buffered_signal();
             }
 
             $(fn present(&self, frames: f64) {
@@ -93,25 +101,19 @@ macro_rules! visuals {
 
             fn discard_audio(&mut self) {
                 self.reset_audio();
-                $(self.state.borrow_mut().$discard();)?
+                self.state.borrow_mut().discard_measurement();
             }
 
             fn is_quiescent(&self) -> bool {
                 let state = self.state.borrow();
-                (!self.pending_audio $(|| state.$ignores())?) && state.is_quiescent()
+                (!self.pending_audio || state.ignores_audio()) && state.is_quiescent()
             }
 
             fn apply(&mut self, config: &VisualConfig) {
                 let VisualConfig::$variant(settings) = config else {
                     unreachable!("config routed to the wrong visual");
                 };
-                $(
-                    let mut cfg = self.processor.config();
-                    settings.$apply(&mut cfg);
-                    $(cfg.$derived = settings.$derived();)*
-                    self.processor.update_config(cfg);
-                )?
-                self.state.borrow_mut().update_view_settings(settings $(, self.processor.$snapshot())?);
+                self.state.borrow_mut().configure(&mut self.processor, settings);
                 self.pending_audio = true;
             }
 
@@ -124,44 +126,22 @@ macro_rules! visuals {
 
 visuals! {
     Spectrogram(320.0, 300.0) =>
-        spectrogram::SpectrogramProcessor, SpectrogramState;
-        presentation(offset_frames);
-        pre_ingest(p, s) {
-            p.set_config_field(|cfg| &mut cfg.history_length, s.borrow().view_width);
-        };
-        config(apply_to);
+        spectrogram::SpectrogramProcessor, SpectrogramState, offset_frames;
 
     Spectrum(400.0, 100.0) =>
         spectrum::SpectrumProcessor, SpectrumState;
-        ignores_audio(ignores_audio);
-        pre_ingest(p, s) {
-            p.set_config_field(|cfg| &mut cfg.hold, s.borrow().inspected);
-        };
-        config(apply_to) => snapshot;
 
     Waveform(220.0, 220.0) =>
-        waveform::WaveformProcessor, WaveformState;
-        presentation(offset_frames);
-        config(apply_to, bands);
+        waveform::WaveformProcessor, WaveformState, offset_frames;
 
     Oscilloscope(150.0, 100.0) =>
         oscilloscope::OscilloscopeProcessor, OscilloscopeState;
-        ignores_audio(ignores_audio);
-        config(apply_to);
 
     Stereometer(150.0, 100.0) =>
         stereometer::StereometerProcessor, StereometerState;
-        config(apply_to, bands);
 
     Loudness(140.0, 140.0) =>
         loudness::LoudnessProcessor, LoudnessState;
-        discard(reset_measurement);
-        pre_ingest(p, s) {
-            if std::mem::take(&mut s.borrow_mut().reset_requested) {
-                p.reset_measurement();
-            }
-        };
-        config();
 }
 
 struct Visual<P, S> {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use super::processor::{DEFAULT_FLOOR_DB, LoudnessSnapshot, Programme};
+use super::processor::{DEFAULT_FLOOR_DB, LoudnessProcessor, LoudnessSnapshot, Programme};
 use super::render::{
     DB_RANGE, GUIDE_LEVELS, LEFT_PADDING, LoudnessParams, MeterFill, label_top, value_label_bounds,
 };
@@ -14,6 +14,7 @@ use crate::visuals::palettes::{
     self,
     loudness::{SIZE as PALETTE_SIZE, slot},
 };
+use crate::visuals::registry::VisualState;
 use crate::visuals::render::common::{fill_rect, paragraph, text as raw_text};
 use iced::advanced::text::{Paragraph as _, paragraph::Plain};
 use iced::advanced::{graphics::text::Paragraph, mouse, text};
@@ -57,15 +58,15 @@ impl PeakHold {
 pub(crate) struct LoudnessState {
     snapshot: LoudnessSnapshot,
     programme: Programme,
-    pub(in crate::visuals) settings: LoudnessSettings,
-    pub(in crate::visuals) palette: [Color; PALETTE_SIZE],
+    settings: LoudnessSettings,
+    palette: [Color; PALETTE_SIZE],
     peaks: [PeakHold; VISIBLE_METER_COUNT],
     guide_labels: [Paragraph; GUIDE_LEVELS.len()],
     value_label: Plain<Paragraph>,
     range_label: Plain<Paragraph>,
     geometry: crate::visuals::GeometryKey,
     last_click: Option<mouse::Click>,
-    pub(in crate::visuals) reset_requested: bool,
+    reset_requested: bool,
 }
 
 impl Default for LoudnessState {
@@ -89,22 +90,53 @@ impl Default for LoudnessState {
     }
 }
 
-impl LoudnessState {
-    #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> (LoudnessSnapshot, Programme) {
-        (self.snapshot, self.programme)
+impl VisualState<LoudnessProcessor> for LoudnessState {
+    type Settings = LoudnessSettings;
+    crate::visuals::palette_setter!(loudness => geometry);
+
+    fn configure(&mut self, _: &mut LoudnessProcessor, settings: &LoudnessSettings) {
+        self.update_view_settings(settings);
     }
 
-    pub fn reset_audio(&mut self) {
+    fn prepare(&mut self, processor: &mut LoudnessProcessor) {
+        if std::mem::take(&mut self.reset_requested) {
+            processor.reset_measurement();
+        }
+    }
+
+    fn apply_snapshot(&mut self, (snapshot, programme): (LoudnessSnapshot, Programme)) {
+        self.snapshot = snapshot;
+        self.programme = programme;
+        self.update_peak_holds();
+        self.refresh();
+    }
+
+    fn discard_measurement(&mut self) {
+        self.reset_requested = true;
+        self.programme = Programme::default();
+        self.refresh();
+    }
+
+    fn reset_audio(&mut self) {
         self.snapshot = LoudnessSnapshot::with_floor(DEFAULT_FLOOR_DB, 2);
         self.peaks = [PeakHold::FLOOR; VISIBLE_METER_COUNT];
         self.refresh();
     }
 
-    pub fn reset_measurement(&mut self) {
-        self.reset_requested = true;
-        self.programme = Programme::default();
-        self.refresh();
+    fn is_quiescent(&self) -> bool {
+        let settled = LoudnessSnapshot {
+            elapsed: self.snapshot.elapsed,
+            positions: self.snapshot.positions,
+            ..LoudnessSnapshot::with_floor(DEFAULT_FLOOR_DB, self.snapshot.channel_count)
+        };
+        self.snapshot == settled && self.peaks.iter().all(|peak| peak.db <= DB_RANGE.0)
+    }
+}
+
+impl LoudnessState {
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> (LoudnessSnapshot, Programme) {
+        (self.snapshot, self.programme)
     }
 
     fn update(&mut self, event: &iced::Event, cursor: mouse::Cursor, bounds: Rectangle) -> bool {
@@ -119,35 +151,17 @@ impl LoudnessState {
             && [self.settings.left_mode, self.settings.right_mode]
                 .contains(&MeterMode::LufsIntegrated);
         if reset {
-            self.reset_measurement();
+            self.discard_measurement();
         }
         reset
     }
 
-    pub fn apply_snapshot(&mut self, (snapshot, programme): (LoudnessSnapshot, Programme)) {
-        self.snapshot = snapshot;
-        self.programme = programme;
-        self.update_peak_holds();
-        self.refresh();
-    }
-
-    pub(in crate::visuals) fn is_quiescent(&self) -> bool {
-        let settled = LoudnessSnapshot {
-            elapsed: self.snapshot.elapsed,
-            positions: self.snapshot.positions,
-            ..LoudnessSnapshot::with_floor(DEFAULT_FLOOR_DB, self.snapshot.channel_count)
-        };
-        self.snapshot == settled && self.peaks.iter().all(|peak| peak.db <= DB_RANGE.0)
-    }
-
-    pub fn update_view_settings(&mut self, settings: &LoudnessSettings) {
+    fn update_view_settings(&mut self, settings: &LoudnessSettings) {
         if set_if_changed(&mut self.settings, *settings) {
             self.peaks.fill(PeakHold::FLOOR);
             self.refresh();
         }
     }
-
-    crate::visuals::palette_setter!(loudness => geometry);
 
     fn visual_params(&self, bounds: Rectangle) -> LoudnessParams {
         let meters = self.visible_meters();
