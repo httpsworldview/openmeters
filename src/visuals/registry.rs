@@ -195,8 +195,6 @@ impl VisualManager {
     }
 }
 
-pub(crate) type VisualManagerHandle = Rc<RefCell<VisualManager>>;
-
 #[cfg(test)]
 pub(crate) fn single_visual(kind: VisualKind) -> VisualSettings {
     let mut settings = VisualSettings::default();

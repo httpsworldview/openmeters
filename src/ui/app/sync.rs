@@ -22,7 +22,7 @@ impl UiApp {
                 .dispatch_capture_config(now.capture.clone());
         }
         if was.visual_frame_rate != now.visual_frame_rate {
-            self.frames.borrow_mut().set_rate(now.visual_frame_rate);
+            self.frames.get_mut().set_rate(now.visual_frame_rate);
         }
         if was.theme != now.theme {
             self.config_page.refresh_theme_choices();
@@ -32,10 +32,9 @@ impl UiApp {
         }
         let visuals_changed = was.visuals != now.visuals;
         if visuals_changed {
-            let mut manager = self.visual_manager.borrow_mut();
-            if manager.apply_visual_settings(&now.visuals, Some(&was.visuals)) {
-                self.frames.borrow_mut().set_active(manager.has_enabled());
-            }
+            self.frames
+                .get_mut()
+                .apply_visual_settings(&now.visuals, &was.visuals);
         }
         if old.theme.palettes != new.theme.palettes {
             self.visuals.apply_palettes(&new.theme, Some(&old.theme));

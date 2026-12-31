@@ -198,8 +198,8 @@ possible:
 
 Each visual lives under `src/visuals/<name>/`:
 
-- `processor.rs` converts `AudioBlock`s into snapshots. This is the
-  most important part to test carefully.
+- `processor.rs` implements `Processor` to convert `AudioBlock`s into
+  snapshots. This is the most important part to test carefully.
 - `state.rs` owns user-facing visual state and maps snapshots into
   render parameters.
 - `render.rs` owns custom iced/wgpu drawing primitives.
@@ -207,10 +207,12 @@ Each visual lives under `src/visuals/<name>/`:
 When adding or changing a visual, also check the related wiring:
 
 - `src/domain.rs` for `VisualKind`.
-- `src/visuals.rs` for module declarations and option enums.
+- `src/visuals.rs` for module declarations, the `for_each_visual!`
+  catalog (in default pane order), and option enums.
 - `src/visuals/palettes.rs` for default palettes.
-- `src/visuals/registry.rs` for descriptors, settings application,
-  enablement, ordering, and sample delivery.
+- `src/visuals/registry.rs` for the `VisualState` lifecycle. The meter
+  owns the processors; widgets share only `VisualStates`.
+- `src/ui/visuals.rs` for pane sizing and saved order.
 - `src/persistence/visuals.rs` for serializable visual settings and
   lossy parsing.
 - `src/ui/settings/` for settings panels.

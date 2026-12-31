@@ -2,10 +2,10 @@
 // Copyright (C) 2026 Maika Namuo
 
 use crate::meter::MeterEngine;
-use crate::persistence::settings::VisualFrameRate;
+use crate::persistence::settings::{VisualFrameRate, VisualSettings};
 use iced::advanced::Widget;
 use iced::window::RedrawRequest;
-use iced::{Element, Event, Length, Size, Theme, window};
+use iced::{Event, Length, Size, Theme, window};
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::sync::{
@@ -168,9 +168,14 @@ impl FrameCoordinator {
         self.reset_clock();
     }
 
-    pub(in crate::ui) fn set_active(&mut self, active: bool) {
-        self.meter.set_active(active);
-        self.restart();
+    pub(in crate::ui) fn apply_visual_settings(
+        &mut self,
+        settings: &VisualSettings,
+        previous: &VisualSettings,
+    ) {
+        if self.meter.apply_visual_settings(settings, previous) {
+            self.restart();
+        }
     }
 
     pub(in crate::ui) fn running(&self) -> bool {
@@ -182,7 +187,7 @@ impl FrameCoordinator {
     }
 
     pub(in crate::ui) fn toggle_pause(&mut self) {
-        self.meter.set_paused(!self.paused());
+        self.meter.toggle_pause();
         self.restart();
     }
 
@@ -194,22 +199,10 @@ impl FrameCoordinator {
     }
 }
 
-pub(in crate::ui) fn frame_clock<'a, Message: 'a>(
-    coordinator: &'a RefCell<FrameCoordinator>,
-    window: window::Id,
-    is_main: bool,
-) -> Element<'a, Message> {
-    Element::new(FrameClock {
-        coordinator,
-        window,
-        is_main,
-    })
-}
-
-struct FrameClock<'a> {
-    coordinator: &'a RefCell<FrameCoordinator>,
-    window: window::Id,
-    is_main: bool,
+pub(in crate::ui) struct FrameClock<'a> {
+    pub coordinator: &'a RefCell<FrameCoordinator>,
+    pub window: window::Id,
+    pub is_main: bool,
 }
 
 impl<Message> Widget<Message, Theme, iced::Renderer> for FrameClock<'_> {
@@ -217,11 +210,8 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FrameClock<'_> {
 
     crate::macros::widget_method!(update Message; this; _, event, _, _, _, _, shell, _ => {
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
-            let redraw = this
-                .coordinator
-                .borrow_mut()
-                .frame(this.window, this.is_main, *now);
-            shell.request_redraw_at(redraw);
+            let mut coordinator = this.coordinator.borrow_mut();
+            shell.request_redraw_at(coordinator.frame(this.window, this.is_main, *now));
         }
     });
 

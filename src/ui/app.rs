@@ -16,11 +16,11 @@ use crate::ui::theme;
 use crate::ui::visuals::VisualsPage;
 use crate::ui::widgets::{
     DragEvent, fill,
-    frame_clock::{FrameCoordinator, frame_clock, frame_watchdog},
+    frame_clock::{FrameClock, FrameCoordinator, frame_watchdog},
     scroll_glow::ScrollGlow,
 };
 use crate::util::Notifier;
-use crate::visuals::registry::{VisualManager, VisualManagerHandle, VisualStates};
+use crate::visuals::registry::{VisualManager, VisualStates};
 use iced::alignment::{Horizontal, Vertical};
 use iced::event;
 use iced::widget::{Space, container, mouse_area, row, stack, text};
@@ -104,7 +104,6 @@ pub(crate) fn run(config: UiConfig) -> Result<(), Box<dyn std::error::Error + Se
 struct UiApp {
     config_page: ConfigPage,
     visuals_page: VisualsPage,
-    visual_manager: VisualManagerHandle,
     visuals: Rc<VisualStates>,
     frames: RefCell<FrameCoordinator>,
     audio_wake: Notifier,
@@ -137,9 +136,8 @@ impl UiApp {
         manager.apply_visual_settings(&data.visuals, None);
         let visuals = Rc::clone(&manager.states);
         visuals.apply_palettes(&settings.theme, None);
-        let visual_manager = Rc::new(RefCell::new(manager));
         let audio_wake = audio.wake_handle();
-        let meter_engine = MeterEngine::new(audio, Rc::clone(&visual_manager));
+        let meter_engine = MeterEngine::new(audio, manager);
 
         let capture_changes = capture.changes();
         let config_page = ConfigPage::new(capture, settings_handle.clone());
@@ -149,7 +147,6 @@ impl UiApp {
         let mut app = Self {
             config_page,
             visuals_page: VisualsPage::default(),
-            visual_manager,
             visuals,
             frames,
             audio_wake,
@@ -258,12 +255,13 @@ impl UiApp {
         window: window::Id,
         content: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        let is_main = Some(window) == self.main_window.id();
-        let clock = self
-            .frames
-            .borrow()
-            .running()
-            .then(|| frame_clock(&self.frames, window, is_main));
+        let clock = self.frames.borrow().running().then(|| {
+            Element::new(FrameClock {
+                coordinator: &self.frames,
+                window,
+                is_main: Some(window) == self.main_window.id(),
+            })
+        });
         // The optional layer comes last, so pausing or a toast keeps the content's widget state.
         stack![content, clock].into()
     }

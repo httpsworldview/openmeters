@@ -8,7 +8,8 @@
 
 use crate::dsp::{AudioFormat, MAX_AUDIO_CHANNELS, SampleRate};
 use crate::infra::pipewire::{AudioReader, CapturedSpan};
-use crate::visuals::registry::{VisualManager, VisualManagerHandle};
+use crate::persistence::settings::VisualSettings;
+use crate::visuals::registry::VisualManager;
 use std::time::Instant;
 
 const SILENCE_CHUNK_FRAMES: usize = 4_096;
@@ -97,27 +98,24 @@ impl DspBatcher {
 
 pub(crate) struct MeterEngine {
     audio: AudioReader,
-    visuals: VisualManagerHandle,
     batcher: DspBatcher,
-    active: bool,
+    visuals: VisualManager,
     paused: bool,
 }
 
 impl MeterEngine {
-    pub fn new(mut audio: AudioReader, visuals: VisualManagerHandle) -> Self {
-        let active = visuals.borrow().has_enabled();
-        audio.set_active(active);
+    pub fn new(mut audio: AudioReader, visuals: VisualManager) -> Self {
+        audio.set_active(visuals.has_enabled());
         Self {
             audio,
-            visuals,
             batcher: DspBatcher::default(),
-            active,
+            visuals,
             paused: false,
         }
     }
 
     pub fn running(&self) -> bool {
-        self.active && !self.paused
+        !self.paused && self.visuals.has_enabled()
     }
 
     pub fn paused(&self) -> bool {
@@ -128,18 +126,17 @@ impl MeterEngine {
         if !self.running() {
             return false;
         }
-        let batcher = &mut self.batcher;
-        let mut manager = self.visuals.borrow_mut();
+        let (batcher, visuals) = (&mut self.batcher, &mut self.visuals);
         self.audio.drain(now, |span| match span {
-            CapturedSpan::Pcm { samples, format } => batcher.push(&mut manager, samples, format),
+            CapturedSpan::Pcm { samples, format } => batcher.push(visuals, samples, format),
             CapturedSpan::Silence { frames, format } => {
-                batcher.push_silence(&mut manager, frames, format);
+                batcher.push_silence(visuals, frames, format)
             }
-            CapturedSpan::Reset => batcher.reset(&mut manager),
+            CapturedSpan::Reset => batcher.reset(visuals),
         });
-        batcher.present(&manager, now);
+        batcher.present(visuals, now);
         allow_quiescence
-            && manager.is_quiescent()
+            && visuals.is_quiescent()
             && batcher.samples.iter().all(|&sample| sample == 0.0)
             && self.audio.sleep_until_signal()
     }
@@ -152,16 +149,22 @@ impl MeterEngine {
         running
     }
 
-    pub fn set_active(&mut self, active: bool) {
-        if crate::util::set_if_changed(&mut self.active, active) {
+    pub fn apply_visual_settings(
+        &mut self,
+        settings: &VisualSettings,
+        previous: &VisualSettings,
+    ) -> bool {
+        let was_active = self.visuals.has_enabled();
+        let toggled = self.visuals.apply_visual_settings(settings, Some(previous));
+        if was_active != self.visuals.has_enabled() {
             self.sync_capture();
         }
+        toggled
     }
 
-    pub fn set_paused(&mut self, paused: bool) {
-        if crate::util::set_if_changed(&mut self.paused, paused) {
-            self.sync_capture();
-        }
+    pub fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        self.sync_capture();
     }
 
     fn sync_capture(&mut self) {
@@ -197,38 +200,49 @@ mod tests {
         use std::time::Duration;
         let mut manager = VisualManager::default();
         manager.enable(VisualConfig::Spectrogram(Default::default()));
-        let states = std::rc::Rc::clone(&manager.states);
-        let audio = crate::infra::pipewire::test_audio_reader();
-        let mut meter = MeterEngine::new(audio, std::rc::Rc::new(manager.into()));
+        let mut meter = MeterEngine::new(crate::infra::pipewire::test_audio_reader(), manager);
         let format = AudioFormat::fallback(1, SampleRate::DEFAULT);
         let now = Instant::now();
-        let show = |m: &mut MeterEngine, speed, frames, ms| {
-            let mut manager = m.visuals.borrow_mut();
-            manager.enable(VisualConfig::Spectrogram(SpectrogramSettings {
+        assert!(meter.audio.is_active());
+        meter.advance(now, false); // Drain the test reader's initial disconnect.
+        let config = |speed| {
+            VisualConfig::Spectrogram(SpectrogramSettings {
                 scroll_speed: ScrollSpeed::must(speed),
                 use_reassignment: false,
                 ..Default::default()
-            }));
-            m.batcher.push(&mut manager, &[0.5; 4096][..frames], format);
-            drop(manager);
+            })
+        };
+        let show = |m: &mut MeterEngine, speed, frames, ms| {
+            m.visuals.enable(config(speed));
+            m.batcher
+                .push(&mut m.visuals, &[0.5; 4096][..frames], format);
             m.advance(now + Duration::from_millis(ms), false);
-            let state = states.spectrogram.borrow();
+            let state = m.visuals.states.spectrogram.borrow();
             let p = state.visual_params(Default::default(), [0.0, 1.0]).unwrap();
             p.elapsed_columns as f64 + f64::from(p.scroll_offset)
         };
-        assert!(meter.audio.is_active());
-        meter.advance(now, false); // Drain the test reader's initial disconnect.
         // At 750 px/s, 2 ms advances 1.5 px and a full batch spans 4 px.
         let start = show(&mut meter, 750.0, 4096, 0);
         assert_eq!(show(&mut meter, 750.0, 0, 2), start + 1.5);
         assert_eq!(show(&mut meter, 750.0, 0, 6), start + 4.0);
         let paused = show(&mut meter, 187.5, 256, 7);
         assert_eq!(paused, start + 4.1875);
-        meter.set_paused(true);
+        meter.toggle_pause();
         assert!(!meter.audio.is_active());
-        meter.set_paused(false);
+        meter.toggle_pause();
         assert!(meter.audio.is_active());
         assert_eq!(show(&mut meter, 187.5, 100, 8), paused);
+
+        let mut settings = single_visual(VisualKind::Spectrogram);
+        settings.set_config(config(187.5));
+        let mut both = settings.clone();
+        both.set_enabled(VisualKind::Loudness, true);
+        assert!(meter.apply_visual_settings(&both, &settings));
+        assert_eq!(meter.batcher.samples, [0.5; 100]);
+        settings.set_enabled(VisualKind::Spectrogram, false);
+        assert!(meter.apply_visual_settings(&settings, &both));
+        assert!(!meter.audio.is_active());
+        assert!(meter.batcher.samples.is_empty());
     }
 
     #[test]

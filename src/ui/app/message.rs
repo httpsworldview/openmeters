@@ -36,7 +36,7 @@ impl ShortcutAction {
     fn run(self, app: &mut UiApp) -> Task<Message> {
         match self {
             Self::ToggleConfig => return app.toggle_config_window(),
-            Self::TogglePause => app.frames.borrow_mut().toggle_pause(),
+            Self::TogglePause => app.frames.get_mut().toggle_pause(),
             Self::PopOutOrDock(window) => app.pop_out_or_dock(window),
             Self::Quit => {
                 let now = Instant::now();
@@ -149,9 +149,7 @@ pub(super) fn update(app: &mut UiApp, msg: Message) -> Task<Message> {
     let mut task = Task::none();
     match msg {
         Message::Refresh => app.refresh(),
-        Message::Watchdog(generation) => {
-            app.frames.borrow_mut().watchdog(generation, Instant::now())
-        }
+        Message::Watchdog(generation) => app.frames.get_mut().watchdog(generation, Instant::now()),
         Message::ShortcutRepeated(key, at) => {
             app.held_shortcuts.entry(key).and_modify(|last| *last = at);
         }
@@ -170,7 +168,7 @@ fn handle_input(app: &mut UiApp, msg: Message) -> Task<Message> {
             return Task::none();
         }
     }
-    app.frames.borrow_mut().wake();
+    app.frames.get_mut().wake();
     match msg {
         Message::Config(config_msg) => app.config_page.update(config_msg),
         Message::Visuals(VisualsMessage::SettingsRequested(kind)) => {
