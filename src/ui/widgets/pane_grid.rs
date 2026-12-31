@@ -479,8 +479,8 @@ fn transfer_width(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::visuals::visual_grid;
-    use crate::visuals::registry::VisualManager;
+    use crate::ui::visuals::VisualsPage;
+    use crate::visuals::registry::VisualStates;
 
     #[test]
     fn solve_widths_uses_basis_and_minimums() {
@@ -496,11 +496,10 @@ mod tests {
 
     #[test]
     fn default_window_has_room_for_loudness_labels() {
-        let mut manager = VisualManager::default();
-        manager.apply_visual_settings(&Default::default(), None);
-        let slots = manager.slots().filter(|slot| slot.enabled);
-        let hovered = Cell::new(None);
-        let grid = visual_grid(slots, &hovered, false);
+        let states = VisualStates::default();
+        let mut page = VisualsPage::default();
+        page.sync(&Default::default());
+        let grid = page.grid(&states, false);
         let width = crate::persistence::settings::MainWindowSettings::default().width;
         let widths = solve_widths(grid.width_specs(), width as f32);
         let loudness = grid
@@ -515,11 +514,16 @@ mod tests {
 
     #[test]
     fn hover_and_resize_follow_the_current_pane_layout() {
-        let manager = VisualManager::default();
-        let panes: Vec<_> = manager.slots().take(3).cloned().collect();
-        let hovered = Cell::new(None);
-        let grid = |slots| visual_grid(slots, &hovered, false);
-        let mut tree = Tree::new(Element::new(grid(&panes[..])));
+        let states = VisualStates::default();
+        let mut page = VisualsPage::default();
+        page.sync(&Default::default());
+        let grid = || {
+            let mut grid = page.grid(&states, false);
+            grid.panes.truncate(3);
+            grid
+        };
+        let mut tree = Tree::new(Element::new(grid()));
+        let original = grid();
         let layout = |width| {
             let pane = |x| layout::Node::new(Size::new(width, 200.0)).move_to(Point::new(x, 0.0));
             layout::Node::with_children(
@@ -528,10 +532,9 @@ mod tests {
             )
         };
         let mut hover = |width, cursor, event: &Event| {
-            let grid = grid(&panes);
-            grid.diff(&mut tree);
+            original.diff(&mut tree);
             let mut messages = Vec::new();
-            grid.update_interaction(
+            original.update_interaction(
                 tree.state.downcast_mut(),
                 event,
                 Layout::new(&layout(width)),
@@ -539,33 +542,35 @@ mod tests {
                 &mut Shell::new(&mut messages),
             );
             assert!(messages.is_empty());
-            hovered.get()
+            page.hovered.get()
         };
         let cursor = mouse::Cursor::Available(Point::new(350.0, 100.0));
         let enter = Event::Mouse(mouse::Event::CursorEntered);
         let redraw = Event::Window(iced::window::Event::RedrawRequested(
             std::time::Instant::now(),
         ));
-        assert_eq!(hover(300.0, cursor, &enter), Some(panes[1].kind()));
-        hovered.set(None);
-        assert_eq!(hover(300.0, cursor, &redraw), Some(panes[1].kind()));
-        assert_eq!(hover(400.0, cursor, &redraw), Some(panes[0].kind()));
+        assert_eq!(hover(300.0, cursor, &enter), Some(original.panes[1].kind));
+        page.hovered.set(None);
+        assert_eq!(hover(300.0, cursor, &redraw), Some(original.panes[1].kind));
+        assert_eq!(hover(400.0, cursor, &redraw), Some(original.panes[0].kind));
         assert_eq!(hover(400.0, mouse::Cursor::Unavailable, &redraw), None);
 
         let mut resize_survives = |next| {
             let origin = Point::new(300.0, 100.0);
-            tree.state.downcast_mut::<Interaction>().gesture = grid(&panes)
+            tree.state.downcast_mut::<Interaction>().gesture = original
                 .begin_gesture(Layout::new(&layout(300.0)), origin, false)
                 .unwrap();
-            tree.diff(Element::new(grid(next)));
+            tree.diff(Element::new(next));
             let interaction = tree.state.downcast_ref::<Interaction>();
             matches!(interaction.gesture, Gesture::Resizing(_))
         };
-        assert!(resize_survives(&panes));
-        let mut reordered = panes.clone();
-        reordered.swap(1, 2);
-        assert!(!resize_survives(&reordered));
-        assert!(!resize_survives(&panes[..2]));
+        assert!(resize_survives(grid()));
+        let mut reordered = grid();
+        reordered.panes.swap(1, 2);
+        assert!(!resize_survives(reordered));
+        let mut fewer = grid();
+        fewer.panes.pop();
+        assert!(!resize_survives(fewer));
     }
 
     #[test]

@@ -176,10 +176,7 @@ fn handle_input(app: &mut UiApp, msg: Message) -> Task<Message> {
         Message::Visuals(VisualsMessage::SettingsRequested(kind)) => {
             return app.open_settings_window(kind);
         }
-        Message::Visuals(visuals_msg) => {
-            app.visuals_page
-                .update(visuals_msg, &app.visual_manager, &app.settings_handle)
-        }
+        Message::Visuals(visuals_msg) => app.visuals_page.update(visuals_msg, &app.settings_handle),
         Message::Shortcut(_, _, action) => return action.run(app),
         Message::BarResize(id, drag) => app.handle_bar_resize(id, drag),
         Message::SettingsFilesChanged => {
@@ -211,7 +208,7 @@ fn handle_input(app: &mut UiApp, msg: Message) -> Task<Message> {
             if let Some((wid, panel)) = app.settings_window.as_mut()
                 && *wid == window_id
             {
-                panel.handle(settings_msg, &app.visual_manager, &app.settings_handle);
+                panel.handle(settings_msg, &app.visuals, &app.settings_handle);
             }
         }
         Message::SettingsScrolled(event) => app.settings_scroll.update(event),
@@ -225,9 +222,8 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
     match app.window(window_id) {
         AppWindow::Main => app.main_window_view(window_id),
         AppWindow::Config => {
-            let manager = app.visual_manager.borrow();
             let bar_outputs = app.use_layershell.then_some(&app.bar_outputs);
-            let content = app.config_page.view(&manager, bar_outputs);
+            let content = app.config_page.view(&app.visuals_page.order(), bar_outputs);
             page(content.map(Message::Config)).into()
         }
         AppWindow::Settings(panel) => {
@@ -240,8 +236,8 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
             )
             .into()
         }
-        AppWindow::Popout(popout) => {
-            let visual = Element::from(fill(visual_area(popout))).map(Message::Visuals);
+        AppWindow::Popout(kind) => {
+            let visual = Element::from(fill(visual_area(&app.visuals, kind))).map(Message::Visuals);
             app.with_frame_clock(window_id, visual)
         }
         AppWindow::Unknown => fill(text("")).into(),
@@ -588,7 +584,8 @@ mod tests {
 
     #[test]
     fn outside_settings_edits_reach_the_running_app() {
-        let (dir, mut app, initial) = app(r#"{"bar":{"enabled":false}}"#);
+        let (dir, mut app, initial) =
+            app(r#"{"bar":{"enabled":false},"visuals":{"modules":{"spectrum":{"enabled":true}}}}"#);
         let main = base(initial);
         let path = dir.path().join("settings.json");
         let handle = app.settings_handle.clone();
@@ -599,12 +596,6 @@ mod tests {
             let written = value.to_string();
             std::fs::write(&path, &written).unwrap();
             written
-        };
-        let spectrum = |app: &UiApp| {
-            let manager = app.visual_manager.borrow();
-            manager
-                .slots()
-                .any(|slot| slot.kind() == VisualKind::Spectrum && slot.enabled)
         };
 
         edit_file(&|value| {
@@ -633,7 +624,7 @@ mod tests {
             "{actions:?}"
         );
 
-        assert!(spectrum(&app));
+        assert!(app.frames.borrow().running());
         let written = edit_file(&|value| {
             value["visuals"]["modules"]["spectrum"]["enabled"] = false.into();
         });
@@ -641,7 +632,7 @@ mod tests {
             panic!("expected one popout");
         };
         assert_actions!(update(&mut app, SettingsFilesChanged), [Window(Close(id))] if *id == popout);
-        assert!(!spectrum(&app));
+        assert!(!app.frames.borrow().running());
         assert!(
             app.settings_handle
                 .borrow()
@@ -692,7 +683,8 @@ mod tests {
             Stereometer,
         ];
         assert_eq!(app.settings_handle.borrow().data.visuals.order, order);
-        assert_eq!(app.visual_manager.borrow().order(), order);
+        let grid = app.visuals_page.grid(&app.visuals, false);
+        assert!(grid.panes.iter().map(|pane| pane.kind).eq(order));
     }
 
     #[test]

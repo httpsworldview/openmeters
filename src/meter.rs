@@ -175,36 +175,36 @@ mod tests {
     use super::*;
     use crate::domain::visuals::VisualKind;
     use crate::dsp::AudioBlock;
+    use crate::persistence::settings::{SpectrogramSettings, VisualConfig};
     use crate::util::audio::sine_wave;
     use crate::visuals::Processor;
     use crate::visuals::loudness::processor::{LoudnessProcessor, LoudnessSnapshot, Programme};
-    use crate::visuals::registry::VisualContent;
+    use crate::visuals::registry::single_visual;
 
-    fn loudness() -> (VisualManager, impl Fn() -> (LoudnessSnapshot, Programme)) {
+    fn loudness() -> VisualManager {
         let mut manager = VisualManager::default();
-        let VisualContent::Loudness(state) = manager.set_enabled(VisualKind::Loudness, true) else {
-            unreachable!()
-        };
-        (manager, move || state.borrow().snapshot())
+        manager.enable(VisualConfig::Loudness(Default::default()));
+        manager
+    }
+
+    fn snapshot(manager: &VisualManager) -> (LoudnessSnapshot, Programme) {
+        manager.states.loudness.borrow().snapshot()
     }
 
     #[test]
     fn pause_gates_capture_and_holds_the_last_presented_batch() {
-        use crate::persistence::settings::{SpectrogramSettings, VisualConfig};
         use crate::visuals::options::ScrollSpeed;
         use std::time::Duration;
         let mut manager = VisualManager::default();
-        let VisualContent::Spectrogram(state) = manager.set_enabled(VisualKind::Spectrogram, true)
-        else {
-            unreachable!()
-        };
+        manager.enable(VisualConfig::Spectrogram(Default::default()));
+        let states = std::rc::Rc::clone(&manager.states);
         let audio = crate::infra::pipewire::test_audio_reader();
         let mut meter = MeterEngine::new(audio, std::rc::Rc::new(manager.into()));
         let format = AudioFormat::fallback(1, SampleRate::DEFAULT);
         let now = Instant::now();
         let show = |m: &mut MeterEngine, speed, frames, ms| {
             let mut manager = m.visuals.borrow_mut();
-            manager.apply_config(VisualConfig::Spectrogram(SpectrogramSettings {
+            manager.enable(VisualConfig::Spectrogram(SpectrogramSettings {
                 scroll_speed: ScrollSpeed::must(speed),
                 use_reassignment: false,
                 ..Default::default()
@@ -212,7 +212,7 @@ mod tests {
             m.batcher.push(&mut manager, &[0.5; 4096][..frames], format);
             drop(manager);
             m.advance(now + Duration::from_millis(ms), false);
-            let state = state.borrow();
+            let state = states.spectrogram.borrow();
             let p = state.visual_params(Default::default(), [0.0, 1.0]).unwrap();
             p.elapsed_columns as f64 + f64::from(p.scroll_offset)
         };
@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn batches_deliver_audio_without_mixing_generations_or_reallocating() {
-        let (mut manager, snapshot) = loudness();
+        let mut manager = loudness();
         let mut batcher = DspBatcher::default();
         let storage = (batcher.samples.as_ptr(), batcher.samples.capacity());
         for (rate, generation) in [(48_000, 1), (48_000, 2), (96_000, 3)] {
@@ -245,13 +245,13 @@ mod tests {
                 .flat_map(|sample| [sample, -sample * 0.5])
                 .collect();
             let mut reference = LoudnessProcessor::new(Default::default());
-            let before = snapshot();
+            let before = snapshot(&manager);
             batcher.push(&mut manager, &samples[..batch - 2], format);
-            assert_eq!(snapshot(), before);
+            assert_eq!(snapshot(&manager), before);
             for (start, end) in [(batch - 2, batch), (batch, batch * 2)] {
                 batcher.push(&mut manager, &samples[start..end], format);
                 assert_eq!(
-                    snapshot(),
+                    snapshot(&manager),
                     reference.process_block(&AudioBlock::new(&samples[end - batch..end], format))
                 );
             }
@@ -279,52 +279,56 @@ mod tests {
 
     #[test]
     fn reenabled_visuals_discard_audio_from_before_the_gap() {
-        let (mut manager, snapshot) = loudness();
-        let reset = snapshot();
+        let mut manager = loudness();
+        let enabled = single_visual(VisualKind::Loudness);
+        let mut disabled = enabled.clone();
+        disabled.set_enabled(VisualKind::Loudness, false);
+        let reset = snapshot(&manager);
         let format = AudioFormat::fallback(1, SampleRate::DEFAULT);
         let signal = sine_wave(1_000.0, 48_000.0, 48_000, 0.5);
         for bulk in [false, true] {
             manager.ingest_samples(&signal, format);
-            let before = snapshot();
+            let before = snapshot(&manager);
             assert!(before.0.momentary_loudness > reset.0.momentary_loudness);
-            manager.set_enabled(VisualKind::Loudness, true);
-            assert_eq!(snapshot(), before);
-            manager.set_enabled(VisualKind::Loudness, false);
+            assert!(!manager.apply_visual_settings(&enabled, Some(&enabled)));
+            assert_eq!(snapshot(&manager), before);
+            assert!(manager.apply_visual_settings(&disabled, Some(&enabled)));
             manager.ingest_samples(&vec![0.0; 4 * 48_000], format);
-            assert_eq!(snapshot(), reset);
+            assert_eq!(snapshot(&manager), reset);
             if bulk {
                 manager.apply_visual_settings(&Default::default(), None);
             } else {
-                manager.set_enabled(VisualKind::Loudness, true);
+                assert!(manager.apply_visual_settings(&enabled, Some(&disabled)));
             }
-            assert_eq!(snapshot(), reset, "bulk={bulk}");
+            assert_eq!(snapshot(&manager), reset, "bulk={bulk}");
             let silence = AudioBlock::new(&[0.0; 256], format);
             manager.ingest_samples(silence.samples, format);
             let mut reference = LoudnessProcessor::new(Default::default());
-            assert_eq!(snapshot(), reference.process_block(&silence));
+            assert_eq!(snapshot(&manager), reference.process_block(&silence));
         }
     }
 
     #[test]
     fn silence_preserves_loudness_history_before_the_hard_reset() {
-        let (mut manager, snapshot) = loudness();
+        let mut manager = loudness();
         let mut batcher = DspBatcher::default();
         let format = AudioFormat::fallback(1, SampleRate::DEFAULT);
         let signal = sine_wave(1_000.0, 48_000.0, 256 * 80, 0.5);
-        let reset_level = snapshot().0.short_term_loudness;
+        let reset_level = snapshot(&manager).0.short_term_loudness;
         for frames in [48_000, 144_001, 192_000, 192_001] {
             batcher.reset(&mut manager);
             batcher.push(&mut manager, &signal, format);
-            assert!(snapshot().0.short_term_loudness > reset_level);
-            let programme = snapshot().1;
+            let (before, programme) = snapshot(&manager);
+            assert!(before.short_term_loudness > reset_level);
             assert!(programme.integrated.is_some());
             let mut reference = LoudnessProcessor::new(Default::default());
             reference.process_block(&AudioBlock::new(&signal, format));
             batcher.push(&mut manager, &[0.0], format);
             batcher.push_silence(&mut manager, frames, format);
+            let (after, after_programme) = snapshot(&manager);
             let expected = if frames > 192_000 {
                 assert!(batcher.samples.is_empty());
-                assert_eq!(snapshot().1, programme);
+                assert_eq!(after_programme, programme);
                 reset_level
             } else {
                 reference
@@ -335,11 +339,7 @@ mod tests {
                     .0
                     .short_term_loudness
             };
-            assert_eq!(
-                snapshot().0.short_term_loudness,
-                expected,
-                "frames={frames}"
-            );
+            assert_eq!(after.short_term_loudness, expected, "frames={frames}");
             assert_eq!(batcher.format.is_none(), frames > 192_000);
         }
     }

@@ -38,9 +38,7 @@ impl UiApp {
             }
         }
         if old.theme.palettes != new.theme.palettes {
-            self.visual_manager
-                .borrow_mut()
-                .apply_palettes(&new.theme, Some(&old.theme));
+            self.visuals.apply_palettes(&new.theme, Some(&old.theme));
         }
         let main = self.sync_main_window(was, now);
         let windows = if visuals_changed || was.decorations != now.decorations {
@@ -63,7 +61,7 @@ impl UiApp {
             if enabled && panel.config() == visuals.config(kind) {
                 return Task::none();
             }
-            panel.commit_edits(&self.visual_manager, &self.settings_handle);
+            panel.commit_edits(&self.visuals, &self.settings_handle);
         }
         if !enabled {
             let close = window::close(*id);

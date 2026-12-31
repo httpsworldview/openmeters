@@ -140,26 +140,24 @@ mod tests {
 
     #[test]
     fn faster_scroll_retains_the_left_edge_before_presentation() {
-        use crate::domain::visuals::VisualKind;
         use crate::persistence::settings::VisualConfig;
-        use crate::visuals::registry::{VisualContent, VisualManager};
+        use crate::visuals::registry::VisualManager;
         let bounds = iced::Rectangle::with_size(iced::Size::new(4.0, 10.0));
         let mut manager = VisualManager::default();
-        let VisualContent::Waveform(state) = manager.set_enabled(VisualKind::Waveform, true) else {
-            unreachable!()
-        };
-        state.borrow_mut().visual_params(bounds).next().unwrap();
+        manager.enable(VisualConfig::Waveform(Default::default()));
+        let params = |state: &mut WaveformState| state.visual_params(bounds).next().unwrap();
+        params(&mut manager.states.waveform.borrow_mut());
         let format = AudioFormat::fallback(1, SampleRate::DEFAULT);
         // After filling the view, 2/3 then 5 1/3 columns force a six-column margin.
         let fast = (1000.0, 1, 16.0 / 3.0, 10);
         for (speed, count, lag, held) in [(187.5, 6, 1.0, 5), (125.0, 1, 0.0, 5), fast] {
-            manager.apply_config(VisualConfig::Waveform(WaveformSettings {
+            manager.enable(VisualConfig::Waveform(WaveformSettings {
                 scroll_speed: ScrollSpeed::must(speed),
                 ..Default::default()
             }));
             manager.ingest_samples(&vec![0.5; count * 256], format);
             manager.present(-256.0);
-            let params = state.borrow_mut().visual_params(bounds).next().unwrap();
+            let params = params(&mut manager.states.waveform.borrow_mut());
             assert_eq!(params.scroll_offset, -lag);
             assert_eq!(unpoison(params.data.lock()).frames.len(), held);
         }

@@ -8,7 +8,6 @@ use crate::persistence::settings::{
     BarAlignment, BarHeight, MainWindowSettings, PopoutWindowSettings, UiSettings, clamp_bar_height,
 };
 use crate::ui::widgets::scroll_glow::ScrollGlow;
-use crate::visuals::registry::VisualContent;
 use iced::{Size, Task, exit, window};
 use iced_exwlshell::reexport::{
     Anchor, KeyboardInteractivity, Layer, LayerSize, NewLayerShellSettings, OutputOption, PixelSize,
@@ -156,7 +155,7 @@ pub(super) enum AppWindow<'a> {
     Main,
     Config,
     Settings(&'a ActiveSettings),
-    Popout(&'a VisualContent),
+    Popout(VisualKind),
     Unknown,
 }
 
@@ -172,6 +171,7 @@ impl UiApp {
         } else {
             self.popout_windows
                 .get(&id)
+                .copied()
                 .map_or(AppWindow::Unknown, AppWindow::Popout)
         }
     }
@@ -201,7 +201,7 @@ impl UiApp {
         take: impl FnOnce(&(window::Id, ActiveSettings)) -> bool,
     ) -> Option<(window::Id, VisualKind)> {
         let (id, mut panel) = self.settings_window.take_if(|window| take(window))?;
-        panel.commit_edits(&self.visual_manager, &self.settings_handle);
+        panel.commit_edits(&self.visuals, &self.settings_handle);
         Some((id, panel.kind()))
     }
 
@@ -226,9 +226,9 @@ impl UiApp {
             self.config_page.commit_edits();
         }
         self.take_settings_if(|(window, _)| *window == id);
-        if let Some(popout) = self.popout_windows.remove(&id) {
+        if let Some(kind) = self.popout_windows.remove(&id) {
             self.settings_handle
-                .edit(|s| s.visuals.popout_mut(popout.kind()).popped_out = false);
+                .edit(|s| s.visuals.popout_mut(kind).popped_out = false);
         }
         Task::none()
     }
@@ -243,21 +243,18 @@ impl UiApp {
         let restyle = old.decorations != new.decorations;
         let windows = &mut self.popout_windows;
         let mut tasks: Vec<_> = windows
-            .extract_if(|_, popout| restyle || !wanted(popout.kind()))
+            .extract_if(|_, kind| restyle || !wanted(*kind))
             .map(|(id, _)| window::close(id))
             .collect();
-        let manager = self.visual_manager.borrow();
-        for slot in manager.slots() {
-            let kind = slot.kind();
-            if wanted(kind) && !windows.values().any(|popout| popout.kind() == kind) {
+        self.visuals_page.sync(visuals);
+        for kind in self.visuals_page.order() {
+            if wanted(kind) && !windows.values().any(|&open| open == kind) {
                 let size = popout_window_size(visuals.popouts[&kind]);
                 let (id, open) = open_base_window(self.use_layershell, size, new.decorations);
-                windows.insert(id, slot.content.clone());
+                windows.insert(id, kind);
                 tasks.push(open);
             }
         }
-        self.visuals_page
-            .show_slots(manager.slots(), |kind| visuals.popped_out(kind));
         Task::batch(tasks)
     }
 
@@ -265,7 +262,7 @@ impl UiApp {
         match self.window(window_id) {
             AppWindow::Config => "Configuration - OpenMeters".into(),
             AppWindow::Settings(panel) => format!("{} settings - OpenMeters", panel.kind().label()),
-            AppWindow::Popout(popout) => format!("{} - OpenMeters", popout.kind().label()),
+            AppWindow::Popout(kind) => format!("{kind} - OpenMeters"),
             AppWindow::Main | AppWindow::Unknown => "OpenMeters".into(),
         }
     }
@@ -282,7 +279,7 @@ impl UiApp {
 
     pub(super) fn pop_out_or_dock(&self, source_window: window::Id) {
         let (kind, popped_out) = match self.popout_windows.get(&source_window) {
-            Some(popout) => (popout.kind(), false),
+            Some(&kind) => (kind, false),
             None => match self.visuals_page.hovered.get() {
                 Some(kind) => (kind, true),
                 None => return,
@@ -313,8 +310,8 @@ impl UiApp {
             AppWindow::Main => self.settings_handle.observe(|s| {
                 s.main_window = MainWindowSettings { width, height };
             }),
-            AppWindow::Popout(content) => self.settings_handle.observe(|s| {
-                let popout = s.visuals.popout_mut(content.kind());
+            AppWindow::Popout(kind) => self.settings_handle.observe(|s| {
+                let popout = s.visuals.popout_mut(kind);
                 (popout.width, popout.height) = (width, height);
             }),
             _ => {}

@@ -781,13 +781,11 @@ fn draw_peak(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::visuals::VisualKind;
     use crate::dsp::{AudioFormat, SampleRate};
     use crate::persistence::settings::VisualConfig;
     use crate::util::Finite;
     use crate::util::audio::{NegativeDb, sine_wave};
-    use crate::visuals::registry::{VisualContent, VisualManager};
-    use std::rc::Rc;
+    use crate::visuals::registry::VisualManager;
 
     #[test]
     fn secondary_trace_renders_without_primary_source() {
@@ -888,8 +886,7 @@ mod tests {
         };
         let original_floor = settings.floor_db.get();
         let mut manager = VisualManager::default();
-        manager.apply_config(VisualConfig::Spectrum(settings));
-        manager.set_enabled(VisualKind::Spectrum, true);
+        manager.enable(VisualConfig::Spectrum(settings));
         let fft_size = settings.fft_size.get();
         let format = AudioFormat::fallback(1, SampleRate::DEFAULT);
         // Tilt draws the quieter 8 kHz tone above the 1 kHz one, but the label stays on the louder.
@@ -900,23 +897,18 @@ mod tests {
             .map(|(a, b)| a + b)
             .collect();
         manager.ingest_samples(&samples, format);
-        let state = manager
-            .slots()
-            .find_map(|slot| match &slot.content {
-                VisualContent::Spectrum(state) => Some(Rc::clone(state)),
-                _ => None,
-            })
-            .unwrap();
-        let original = state.borrow().points.clone();
+        let spectrum = manager.states.spectrum.borrow();
+        let original = spectrum.points.clone();
         let bin_hz = SampleRate::DEFAULT.hz() / fft_size as f32;
         let bins: Vec<f32> = (0..=fft_size / 2).map(|bin| bin as f32 * bin_hz).collect();
-        let range = state.borrow().effective_range.unwrap();
+        let range = spectrum.effective_range.unwrap();
         let octaves: Vec<f32> = std::iter::once(range.0)
             .chain(bins[interior_bins(&bins, range)].iter().copied())
             .chain([range.1])
             .map(|frequency| tilt_octaves(tilt_span(&bins), frequency))
             .collect();
-        let content = state.borrow().peak.as_ref().unwrap().readout.content();
+        let content = spectrum.peak.as_ref().unwrap().readout.content();
+        drop(spectrum);
         assert!(original[0].len() > 2 && original[0].iter().any(|point| point[1] > 0.5));
         assert!(original[0].array_windows().all(|[a, b]| a[0] < b[0]));
         for (floor, peak_visible) in [(-60.0, true), (-3.0, false), (-140.0, true), (-120.0, true)]
@@ -931,8 +923,8 @@ mod tests {
                 settings.reverse_frequency = reverse;
                 settings.rotation = rotation;
                 settings.tilt_db = Finite::must(tilt);
-                manager.apply_config(VisualConfig::Spectrum(settings));
-                let state = state.borrow();
+                manager.enable(VisualConfig::Spectrum(settings));
+                let state = manager.states.spectrum.borrow();
                 for (before, after) in original.iter().zip(&state.points) {
                     let mut expected: Vec<_> = before
                         .iter()
@@ -968,8 +960,8 @@ mod tests {
 
         manager.ingest_samples(&vec![0.0; settings.fft_size.get()], format);
         settings.floor_db = NegativeDb::must(-140.0);
-        manager.apply_config(VisualConfig::Spectrum(settings));
-        assert!(state.borrow().is_quiescent());
+        manager.enable(VisualConfig::Spectrum(settings));
+        assert!(manager.states.spectrum.borrow().is_quiescent());
     }
 
     #[test]

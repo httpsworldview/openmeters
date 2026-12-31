@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use super::{Processor, loudness, oscilloscope, spectrogram, spectrum, stereometer, waveform};
+use super::Processor;
 use crate::domain::visuals::VisualKind;
-use crate::{
-    dsp::{AudioBlock, AudioFormat},
-    persistence::settings::{PaletteSettings, ThemeFile, VisualConfig, VisualSettings, WidthBasis},
-    util::set_if_changed,
-};
+use crate::dsp::{AudioBlock, AudioFormat};
+use crate::persistence::settings::{PaletteSettings, ThemeFile, VisualConfig, VisualSettings};
+use crate::util::set_if_changed;
 use iced::Element;
-use std::{cell::RefCell, rc::Rc};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub(super) trait VisualState<P: Processor> {
     type Settings;
@@ -25,271 +24,164 @@ pub(super) trait VisualState<P: Processor> {
     }
 }
 
-type Shared<T> = Rc<RefCell<T>>;
+struct Visual<P> {
+    enabled: bool,
+    pending_audio: bool,
+    processor: P,
+}
+
+impl<P: Processor> Visual<P> {
+    fn apply<S: VisualState<P>>(
+        &mut self,
+        state: &mut S,
+        settings: Option<&S::Settings>,
+        enabled: bool,
+    ) -> bool {
+        if let Some(settings) = settings {
+            state.configure(&mut self.processor, settings);
+            self.pending_audio = true;
+        }
+        let toggled = set_if_changed(&mut self.enabled, enabled);
+        if toggled {
+            self.reset(state);
+            state.discard_measurement();
+        }
+        toggled
+    }
+
+    fn reset(&mut self, state: &mut impl VisualState<P>) {
+        self.processor.reset_audio();
+        state.reset_audio();
+        self.pending_audio = true;
+    }
+
+    fn ingest(&mut self, state: &mut impl VisualState<P>, block: &AudioBlock<'_>, signal: bool) {
+        state.prepare(&mut self.processor);
+        self.pending_audio |= signal;
+        let Some(snapshot) = self.processor.process_block(block).into() else {
+            return;
+        };
+        state.apply_snapshot(snapshot);
+        self.pending_audio = signal || self.processor.has_buffered_signal();
+    }
+
+    fn is_quiescent(&self, state: &impl VisualState<P>) -> bool {
+        (!self.pending_audio || state.ignores_audio()) && state.is_quiescent()
+    }
+}
 
 macro_rules! visuals {
-    ($($variant:ident($default_width_basis:expr, $min_w:expr) =>
-       $module:ident :: $processor:ident, $state:ident $(, $offset:ident)?;
-    )*) => {
-        #[derive(Clone)]
-        pub(crate) enum VisualContent {
-            $($variant(Shared<$module::state::$state>)),*
+    ($($module:ident => $variant:ident($processor:ident, $state:ident, $settings:ident)),+) => {
+        $(use super::$module::{processor::$processor, state::$state};)+
+
+        pub(crate) const CATALOG: [VisualKind; VisualKind::ALL.len()] = [$(VisualKind::$variant),+];
+
+        #[derive(Default)]
+        pub(crate) struct VisualStates {
+            $(pub(crate) $module: RefCell<$state>,)+
         }
 
-        impl VisualContent {
-            pub(crate) fn kind(&self) -> VisualKind {
-                match self {
-                    $(Self::$variant(_) => VisualKind::$variant),*
-                }
+        impl VisualStates {
+            pub fn render<M: 'static>(&self, kind: VisualKind) -> Element<'_, M> {
+                match kind { $(VisualKind::$variant => super::$module::state::widget(&self.$module),)+ }
             }
 
-            pub(crate) fn render<M: 'static>(&self) -> Element<'_, M> {
-                match self {
-                    $(Self::$variant(s) => $module::state::widget(s)),*
-                }
+            pub fn apply_palette(&self, kind: VisualKind, palette: Option<&PaletteSettings>) {
+                match kind { $(VisualKind::$variant => self.$module.borrow_mut().set_palette(palette),)+ }
             }
         }
 
-        const DEFAULT_ORDER: &[VisualKind] = &[$(VisualKind::$variant),*];
-
-        fn default_width_basis(kind: VisualKind) -> WidthBasis {
-            match kind {
-                $(VisualKind::$variant => WidthBasis::must($default_width_basis),)*
+        crate::macros::default_struct! {
+            pub(crate) struct VisualManager {
+                pub states: Rc<VisualStates>,
+                $($module: Visual<$processor> = Visual {
+                    enabled: false,
+                    pending_audio: false,
+                    processor: $processor::new(Default::default()),
+                },)+
+                format_generation: Option<u64>,
             }
         }
 
-        fn entries() -> Vec<Entry> {
-            vec![$({
-                let state = Rc::new(RefCell::new($module::state::$state::default()));
-                Entry {
-                    slot: VisualSlot {
-                        enabled: false,
-                        width_basis: default_width_basis(VisualKind::$variant),
-                        min_width: $min_w,
-                        content: VisualContent::$variant(Rc::clone(&state)),
-                    },
-                    module: Box::new(Visual {
-                        processor: $module::processor::$processor::new(Default::default()),
-                        state,
-                        pending_audio: false,
-                    }),
-                }
-            }),*]
-        }
+        impl VisualManager {
+            fn apply(&mut self, config: VisualConfig, changed: bool, enabled: bool) -> bool {
+                match config { $(VisualConfig::$variant(value) => self.$module.apply(
+                    &mut *self.states.$module.borrow_mut(), changed.then_some(&value), enabled,
+                ),)+ }
+            }
 
-        $(impl VisualModule for Visual<$module::processor::$processor, Shared<$module::state::$state>> {
+            fn is_enabled(&self, kind: VisualKind) -> bool {
+                match kind { $(VisualKind::$variant => self.$module.enabled,)+ }
+            }
+
+            pub fn has_enabled(&self) -> bool {
+                $(self.$module.enabled)||+
+            }
+
+            pub fn is_quiescent(&self) -> bool {
+                $((!self.$module.enabled || self.$module.is_quiescent(&*self.states.$module.borrow())))&&+
+            }
+
+            pub fn reset_audio(&mut self) {
+                self.format_generation = None;
+                $(self.$module.reset(&mut *self.states.$module.borrow_mut());)+
+            }
+
             fn ingest(&mut self, block: &AudioBlock<'_>, signal: bool) {
-                let mut state = self.state.borrow_mut();
-                state.prepare(&mut self.processor);
-                self.pending_audio |= signal;
-                let Some(snapshot) = self.processor.process_block(block).into() else {
-                    return;
-                };
-                state.apply_snapshot(snapshot);
-                self.pending_audio = signal || self.processor.has_buffered_signal();
+                $(if self.$module.enabled {
+                    self.$module.ingest(&mut *self.states.$module.borrow_mut(), block, signal);
+                })+
             }
-
-            $(fn present(&self, frames: f64) {
-                self.state.borrow_mut().$offset = frames;
-            })?
-
-            fn reset_audio(&mut self) {
-                self.processor.reset_audio();
-                self.state.borrow_mut().reset_audio();
-                self.pending_audio = true;
-            }
-
-            fn discard_audio(&mut self) {
-                self.reset_audio();
-                self.state.borrow_mut().discard_measurement();
-            }
-
-            fn is_quiescent(&self) -> bool {
-                let state = self.state.borrow();
-                (!self.pending_audio || state.ignores_audio()) && state.is_quiescent()
-            }
-
-            fn apply(&mut self, config: &VisualConfig) {
-                let VisualConfig::$variant(settings) = config else {
-                    unreachable!("config routed to the wrong visual");
-                };
-                self.state.borrow_mut().configure(&mut self.processor, settings);
-                self.pending_audio = true;
-            }
-
-            fn apply_palette(&mut self, palette: Option<&PaletteSettings>) {
-                self.state.borrow_mut().set_palette(palette);
-            }
-        })*
+        }
     };
 }
 
-visuals! {
-    Spectrogram(320.0, 300.0) =>
-        spectrogram::SpectrogramProcessor, SpectrogramState, offset_frames;
+super::for_each_visual!(visuals);
 
-    Spectrum(400.0, 100.0) =>
-        spectrum::SpectrumProcessor, SpectrumState;
-
-    Waveform(220.0, 220.0) =>
-        waveform::WaveformProcessor, WaveformState, offset_frames;
-
-    Oscilloscope(150.0, 100.0) =>
-        oscilloscope::OscilloscopeProcessor, OscilloscopeState;
-
-    Stereometer(150.0, 100.0) =>
-        stereometer::StereometerProcessor, StereometerState;
-
-    Loudness(140.0, 140.0) =>
-        loudness::LoudnessProcessor, LoudnessState;
-}
-
-struct Visual<P, S> {
-    processor: P,
-    state: S,
-    pending_audio: bool,
-}
-
-trait VisualModule {
-    fn ingest(&mut self, block: &AudioBlock<'_>, signal: bool);
-    fn present(&self, _offset_frames: f64) {}
-    // A timeline reset; measurements meant to outlive one survive it.
-    fn reset_audio(&mut self);
-    fn discard_audio(&mut self);
-    fn is_quiescent(&self) -> bool;
-    fn apply(&mut self, config: &VisualConfig);
-    fn apply_palette(&mut self, palette: Option<&PaletteSettings>);
-}
-
-struct Entry {
-    slot: VisualSlot,
-    module: Box<dyn VisualModule>,
-}
-impl Entry {
-    // Disabled visuals hold no audio, nor the GPU history tied to it.
-    fn set_enabled(&mut self, enabled: bool) -> bool {
-        let changed = set_if_changed(&mut self.slot.enabled, enabled);
-        if changed {
-            self.module.discard_audio();
-        }
-        changed
-    }
-}
-
-#[derive(Clone)]
-pub struct VisualSlot {
-    pub enabled: bool,
-    pub width_basis: WidthBasis,
-    pub min_width: f32,
-    pub content: VisualContent,
-}
-
-impl VisualSlot {
-    pub fn kind(&self) -> VisualKind {
-        self.content.kind()
-    }
-}
-
-crate::macros::default_struct! {
-    pub(crate) struct VisualManager {
-        entries: Vec<Entry> = entries(),
-        format_generation: Option<u64>,
-    }
-}
-impl VisualManager {
-    fn entry_mut(&mut self, kind: VisualKind) -> &mut Entry {
-        self.entries
-            .iter_mut()
-            .find(|entry| entry.slot.kind() == kind)
-            .expect("visual kind missing from registry")
-    }
-    pub fn slots(&self) -> impl Iterator<Item = &VisualSlot> + Clone {
-        self.entries.iter().map(|entry| &entry.slot)
-    }
-    pub fn order(&self) -> Vec<VisualKind> {
-        self.slots().map(VisualSlot::kind).collect()
-    }
-    // Outside tests, settings drive visuals through `apply_visual_settings`.
-    #[cfg(test)]
-    pub fn apply_config(&mut self, config: VisualConfig) {
-        self.entry_mut(config.kind()).module.apply(&config);
-    }
-    #[cfg(test)]
-    pub fn set_enabled(&mut self, kind: VisualKind, enabled: bool) -> VisualContent {
-        let entry = self.entry_mut(kind);
-        entry.set_enabled(enabled);
-        entry.slot.content.clone()
-    }
-    pub fn apply_palette(&mut self, kind: VisualKind, palette: Option<&PaletteSettings>) {
-        self.entry_mut(kind).module.apply_palette(palette);
-    }
-    pub fn has_enabled(&self) -> bool {
-        self.slots().any(|slot| slot.enabled)
-    }
-    pub fn is_quiescent(&self) -> bool {
-        self.entries
-            .iter()
-            .all(|entry| !entry.slot.enabled || entry.module.is_quiescent())
-    }
-    pub fn reset_audio(&mut self) {
-        self.format_generation = None;
-        for entry in &mut self.entries {
-            entry.module.reset_audio();
-        }
-    }
-    pub fn present(&self, offset_frames: f64) {
-        for entry in &self.entries {
-            if entry.slot.enabled {
-                entry.module.present(offset_frames);
+impl VisualStates {
+    /// Palettes equal in `previous` are kept, so a drag previewed elsewhere stays shown.
+    pub fn apply_palettes(&self, theme: &ThemeFile, previous: Option<&ThemeFile>) {
+        for &kind in VisualKind::ALL {
+            let palette = theme.palettes.get(&kind);
+            if previous.is_none_or(|previous| previous.palettes.get(&kind) != palette) {
+                self.apply_palette(kind, palette);
             }
         }
     }
+}
 
-    /// Configs equal in `previous` are kept, since applying one restarts its processing.
+impl VisualManager {
+    #[cfg(test)]
+    pub(crate) fn enable(&mut self, config: VisualConfig) {
+        self.apply(config, true, true);
+    }
+
     pub fn apply_visual_settings(
         &mut self,
         settings: &VisualSettings,
         previous: Option<&VisualSettings>,
     ) -> bool {
         let mut toggled = false;
-        for entry in &mut self.entries {
-            let kind = entry.slot.kind();
+        for &kind in VisualKind::ALL {
             let config = settings.config(kind);
-            if previous.is_none_or(|previous| previous.config(kind) != config) {
-                entry.module.apply(&config);
+            let enabled = settings.is_enabled(kind);
+            let changed = previous.is_none_or(|old| old.config(kind) != config);
+            if changed || self.is_enabled(kind) != enabled {
+                toggled |= self.apply(config, changed, enabled);
             }
-            toggled |= entry.set_enabled(settings.is_enabled(kind));
-            entry.slot.width_basis = settings
-                .width_basis
-                .get(&kind)
-                .copied()
-                .unwrap_or_else(|| default_width_basis(kind));
-        }
-        if previous.is_none_or(|old| old.order != settings.order) {
-            self.reorder(&settings.order);
         }
         toggled
     }
-    fn reorder(&mut self, order: &[VisualKind]) {
-        self.entries.sort_by_key(|entry| {
-            let kind = entry.slot.kind();
-            order
-                .iter()
-                .chain(DEFAULT_ORDER)
-                .position(|&item| item == kind)
-                .expect("visual kind missing from registry")
-        });
-    }
-    /// Palettes equal in `previous` are kept, so a drag previewed elsewhere stays shown.
-    pub fn apply_palettes(&mut self, theme: &ThemeFile, previous: Option<&ThemeFile>) {
-        for entry in &mut self.entries {
-            let kind = entry.slot.kind();
-            let palette = theme.palettes.get(&kind);
-            if previous.is_none_or(|previous| previous.palettes.get(&kind) != palette) {
-                entry.module.apply_palette(palette);
-            }
+
+    pub fn present(&self, offset_frames: f64) {
+        if self.spectrogram.enabled {
+            self.states.spectrogram.borrow_mut().offset_frames = offset_frames;
+        }
+        if self.waveform.enabled {
+            self.states.waveform.borrow_mut().offset_frames = offset_frames;
         }
     }
+
     pub fn ingest_samples(&mut self, samples: &[f32], format: AudioFormat) {
         if self
             .format_generation
@@ -299,32 +191,41 @@ impl VisualManager {
         }
         self.format_generation = Some(format.generation);
         let signal = samples.iter().any(|&sample| sample != 0.0);
-        let block = AudioBlock::new(samples, format);
-        for entry in &mut self.entries {
-            if entry.slot.enabled {
-                entry.module.ingest(&block, signal);
-            }
-        }
+        self.ingest(&AudioBlock::new(samples, format), signal);
     }
 }
 
-pub(crate) type VisualManagerHandle = Shared<VisualManager>;
+pub(crate) type VisualManagerHandle = Rc<RefCell<VisualManager>>;
+
+#[cfg(test)]
+pub(crate) fn single_visual(kind: VisualKind) -> VisualSettings {
+    let mut settings = VisualSettings::default();
+    for &other in VisualKind::ALL {
+        settings.set_enabled(other, other == kind);
+    }
+    settings
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::persistence::settings as settings_cfg;
-    use crate::visuals::options::WaveformHistoryMode;
+    use crate::dsp::SampleRate;
+    use crate::visuals::options::{
+        CorrelationMeterMode, StereometerMode, WaveformColorMode, WaveformHistoryMode,
+    };
+    use crate::visuals::stereometer::processor::Bands as StereometerBands;
+    use crate::visuals::waveform::processor::Bands as WaveformBands;
 
     #[test]
-    fn typed_updates_follow_the_variant_after_reordering_and_keep_enablement() {
-        use settings_cfg::*;
+    fn typed_updates_follow_the_variant_and_keep_enablement() {
+        use crate::persistence::settings::*;
         let mut manager = VisualManager::default();
-        let mut order = manager.order();
-        order.reverse();
-        manager.reorder(&order);
-        manager.set_enabled(VisualKind::Spectrum, true);
-        let configs = [
+        let previous = single_visual(VisualKind::Spectrum);
+        assert!(manager.apply_visual_settings(&previous, None));
+        let rate = SampleRate::must(96_000);
+        manager.ingest_samples(&[0.0; 256], AudioFormat::fallback(1, rate));
+        let mut settings = previous.clone();
+        for config in [
             VisualConfig::Loudness(LoudnessSettings {
                 left_mode: crate::visuals::options::MeterMode::RmsFast,
                 ..Default::default()
@@ -336,7 +237,8 @@ mod tests {
             }),
             VisualConfig::Waveform(WaveformSettings {
                 scroll_speed: crate::visuals::options::ScrollSpeed::must(72.0),
-                history_mode: WaveformHistoryMode::RmsFast,
+                color_mode: WaveformColorMode::Static,
+                history_mode: WaveformHistoryMode::Off,
                 ..Default::default()
             }),
             VisualConfig::Spectrogram(SpectrogramSettings {
@@ -352,37 +254,38 @@ mod tests {
             }),
             VisualConfig::Stereometer(StereometerSettings {
                 target_sample_count: 800,
+                mode: StereometerMode::Lissajous,
+                correlation_meter: CorrelationMeterMode::MultiBand,
                 flip: false,
                 ..Default::default()
             }),
-        ];
-        for config in configs {
-            manager.apply_config(config);
+        ] {
+            settings.set_config(config);
         }
-        assert_eq!(manager.order(), order);
-        assert!(
-            manager
-                .entries
-                .iter()
-                .all(|entry| entry.slot.enabled == (entry.slot.kind() == VisualKind::Spectrum))
-        );
+        assert!(!manager.apply_visual_settings(&settings, Some(&previous)));
+        let spectrum = manager.spectrum.processor.config();
+        let spectrogram = manager.spectrogram.processor.config();
+        let waveform = manager.waveform.processor.config();
+        let stereometer = manager.stereometer.processor.config();
+        assert_eq!(waveform.bands, WaveformBands::Off);
+        assert_eq!(stereometer.bands, StereometerBands::Correlations);
+        assert_eq!(spectrum.sample_rate, rate);
+        assert_eq!(spectrum.fft_size.get(), 4096);
+        assert_eq!(spectrogram.fft_size.get(), 2048);
+        assert_eq!(spectrogram.source, crate::util::audio::Channel::Right);
+        for &kind in VisualKind::ALL {
+            assert_eq!(manager.is_enabled(kind), kind == VisualKind::Spectrum);
+        }
     }
 
     #[test]
     fn visuals_go_quiet_after_signal_and_wake_on_buffered_signal() {
-        let format = AudioFormat::fallback(2, crate::dsp::SampleRate::DEFAULT);
+        let format = AudioFormat::fallback(2, SampleRate::DEFAULT);
         let tone = crate::util::audio::sine_wave(440.0, 48_000.0, 96_000, 0.5);
         for &kind in VisualKind::ALL {
             let mut manager = VisualManager::default();
-            manager.apply_visual_settings(&Default::default(), None);
-            for &other in VisualKind::ALL {
-                manager.set_enabled(other, other == kind);
-            }
-            for slot in manager.slots() {
-                if let VisualContent::Spectrogram(state) = &slot.content {
-                    state.borrow_mut().view_width = 400;
-                }
-            }
+            manager.enable(VisualConfig::default_for(kind));
+            manager.states.spectrogram.borrow_mut().view_width = 400;
             for chunk in tone
                 .chunks(512)
                 .chain(std::iter::repeat_n(&[0.0; 512][..], 2_000))

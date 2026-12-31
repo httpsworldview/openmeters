@@ -16,7 +16,7 @@ use crate::ui::widgets::palette_editor::{PaletteChange, PaletteEditor, PaletteEv
 use crate::ui::widgets::{Disclosure, SliderRange, toggle};
 use crate::util::audio::{DB_FLOOR, NegativeDb};
 use crate::visuals::options::ScrollSpeed;
-use crate::visuals::registry::VisualManagerHandle;
+use crate::visuals::registry::VisualStates;
 use iced::Element;
 
 const FFT_OPTIONS: [usize; 5] = [1024, 2048, 4096, 8192, 16384];
@@ -98,7 +98,7 @@ impl Change {
         self,
         config: VisualConfig,
         editor: &mut PaletteEditor,
-        manager: &VisualManagerHandle,
+        visuals: &VisualStates,
         settings: &SettingsHandle,
     ) {
         let change = match self {
@@ -118,7 +118,7 @@ impl Change {
             }
         };
         let kind = config.kind();
-        let show = |palette| manager.borrow_mut().apply_palette(kind, palette);
+        let show = |palette| visuals.apply_palette(kind, palette);
         match change {
             None => {}
             Some(PaletteChange::Preview) => show(editor.settings().as_ref()),
@@ -179,18 +179,18 @@ macro_rules! settings_modules {
 
             pub(in crate::ui) fn commit_edits(
                 &mut self,
-                manager: &VisualManagerHandle,
+                visuals: &VisualStates,
                 settings: &SettingsHandle,
             ) {
                 let config = self.config();
                 let editor = match self { $(Self::$variant(pane) => &mut pane.palette,)+ };
-                Change::Palette(PaletteEvent::Commit).apply(config, editor, manager, settings);
+                Change::Palette(PaletteEvent::Commit).apply(config, editor, visuals, settings);
             }
 
             pub(in crate::ui) fn handle(
                 &mut self,
                 message: SettingsMessage,
-                manager: &VisualManagerHandle,
+                visuals: &VisualStates,
                 settings: &SettingsHandle,
             ) {
                 let (change, config, palette) = match (self, message) {
@@ -199,7 +199,7 @@ macro_rules! settings_modules {
                     })+
                     _ => return,
                 };
-                change.apply(config, palette, manager, settings);
+                change.apply(config, palette, visuals, settings);
             }
         }
     };
@@ -314,9 +314,9 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let settings = SettingsHandle::load_from(dir.path());
-        let manager = VisualManagerHandle::default();
+        let visuals = VisualStates::default();
         let edit = |kind, message| {
-            ActiveSettings::open(kind, &settings).handle(message, &manager, &settings);
+            ActiveSettings::open(kind, &settings).handle(message, &visuals, &settings);
             let settings = settings.borrow();
             let configs = [Waveform, Spectrogram].map(|kind| settings.data.visuals.config(kind));
             let [VisualConfig::Waveform(w), VisualConfig::Spectrogram(s)] = configs else {
@@ -341,10 +341,10 @@ mod tests {
     fn palette_drags_save_with_settings_and_only_when_changed() {
         let dir = tempfile::tempdir().unwrap();
         let settings = SettingsHandle::load_from(dir.path());
-        let manager = VisualManagerHandle::default();
+        let visuals = VisualStates::default();
         let mut pane = ActiveSettings::open(VisualKind::Waveform, &settings);
         let mut send =
-            |message| pane.handle(SettingsMessage::Waveform(message), &manager, &settings);
+            |message| pane.handle(SettingsMessage::Waveform(message), &visuals, &settings);
         let theme = || {
             let settings = settings.borrow();
             let palette = settings.theme.palettes.get(&VisualKind::Waveform);
@@ -373,7 +373,7 @@ mod tests {
         use spectrum::Message;
         let dir = tempfile::tempdir().unwrap();
         let settings = SettingsHandle::load_from(dir.path());
-        let manager = VisualManagerHandle::default();
+        let visuals = VisualStates::default();
         let config = || {
             let settings = settings.borrow();
             let kind = VisualKind::Spectrum;
@@ -387,7 +387,7 @@ mod tests {
             .flat_map(|title| [Message::Toggle(title), Message::Toggle(title)]);
         let draft = [Select(Some(0)), EditHex(Some("#123".into()))].map(Message::Palette);
         for message in toggles.chain(draft) {
-            pane.handle(SettingsMessage::Spectrum(message), &manager, &settings);
+            pane.handle(SettingsMessage::Spectrum(message), &visuals, &settings);
         }
         assert_eq!(config(), before);
         settings.flush();

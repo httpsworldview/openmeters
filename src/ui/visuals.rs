@@ -2,9 +2,10 @@
 // Copyright (C) 2026 Maika Namuo
 
 use crate::domain::visuals::VisualKind;
-use crate::persistence::settings::{SettingsHandle, WidthBasis};
+use crate::persistence::settings::{SettingsHandle, VisualSettings, WidthBasis};
 use crate::ui::widgets::pane_grid::{Pane, PaneGrid, ResizeWidths};
-use crate::visuals::registry::{VisualContent, VisualManagerHandle, VisualSlot};
+use crate::util::set_if_changed;
+use crate::visuals::registry::{CATALOG, VisualStates};
 use iced::widget::{MouseArea, container, mouse_area, text};
 use iced::{Element, Length};
 use std::cell::Cell;
@@ -16,94 +17,128 @@ pub enum VisualsMessage {
     SettingsRequested(VisualKind),
 }
 
-pub(in crate::ui) fn visual_area(content: &VisualContent) -> MouseArea<'_, VisualsMessage> {
-    mouse_area(content.render()).on_right_press(VisualsMessage::SettingsRequested(content.kind()))
+pub(super) fn visual_area(
+    states: &VisualStates,
+    kind: VisualKind,
+) -> MouseArea<'_, VisualsMessage> {
+    mouse_area(states.render(kind)).on_right_press(VisualsMessage::SettingsRequested(kind))
 }
 
-pub(in crate::ui) fn visual_grid<'a>(
-    slots: impl IntoIterator<Item = &'a VisualSlot>,
-    hovered: &'a Cell<Option<VisualKind>>,
-    reorder: bool,
-) -> PaneGrid<'a, VisualsMessage> {
-    let panes = slots.into_iter().map(|slot| Pane {
-        kind: slot.kind(),
-        min_width: slot.min_width,
-        width_basis: slot.width_basis.get(),
-        body: visual_area(&slot.content).into(),
-    });
-    PaneGrid {
-        panes: panes.collect(),
-        on_drag: reorder.then_some(VisualsMessage::PaneMoved),
-        on_resize: VisualsMessage::PaneResized,
-        hovered,
+#[derive(PartialEq)]
+struct VisiblePane {
+    kind: VisualKind,
+    basis: WidthBasis,
+    min_width: f32,
+}
+
+fn visible_pane(kind: VisualKind, settings: &VisualSettings) -> Option<VisiblePane> {
+    use VisualKind::*;
+    if !settings.is_enabled(kind) || settings.popped_out(kind) {
+        return None;
+    }
+    let saved = settings.width_basis.get(&kind).copied();
+    let pane = |basis, min_width| VisiblePane {
+        kind,
+        basis: saved.unwrap_or(WidthBasis::must(basis)),
+        min_width,
+    };
+    Some(match kind {
+        Spectrogram => pane(320.0, 300.0),
+        Spectrum => pane(400.0, 100.0),
+        Waveform => pane(220.0, 220.0),
+        Oscilloscope | Stereometer => pane(150.0, 100.0),
+        Loudness => pane(140.0, 140.0),
+    })
+}
+
+crate::macros::default_struct! {
+    pub struct VisualsPage {
+        order: [VisualKind; CATALOG.len()] = CATALOG,
+        panes: Vec<VisiblePane>,
+        pub(super) hovered: Cell<Option<VisualKind>>,
     }
 }
 
-#[derive(Default)]
-pub struct VisualsPage {
-    panes: Vec<VisualSlot>,
-    pub(super) hovered: Cell<Option<VisualKind>>,
-}
-
 impl VisualsPage {
-    pub fn update(
-        &self,
-        message: VisualsMessage,
-        manager: &VisualManagerHandle,
-        settings: &SettingsHandle,
-    ) {
+    pub(super) fn order(&self) -> [VisualKind; CATALOG.len()] {
+        self.order
+    }
+
+    pub(super) fn sync(&mut self, settings: &VisualSettings) {
+        let saved = &settings.order;
+        self.order = CATALOG;
+        self.order
+            .sort_by_key(|kind| saved.iter().position(|k| k == kind).unwrap_or(saved.len()));
+        let panes = self
+            .order
+            .into_iter()
+            .filter_map(|kind| visible_pane(kind, settings));
+        if set_if_changed(&mut self.panes, panes.collect()) {
+            self.hovered.set(None);
+        }
+    }
+
+    pub fn update(&self, message: VisualsMessage, settings: &SettingsHandle) {
         match message {
             VisualsMessage::PaneResized(widths) => {
-                let bases = widths.into_iter().filter_map(|(pane, basis)| {
-                    let shown = self.panes.iter().any(|visual| visual.kind() == pane);
-                    shown.then_some((pane, WidthBasis::new(basis)?))
+                let bases = widths.into_iter().filter_map(|(kind, width)| {
+                    let visible = self.panes.iter().any(|pane| pane.kind == kind);
+                    visible.then_some((kind, WidthBasis::new(width)?))
                 });
                 settings.edit(|s| s.visuals.width_basis.extend(bases));
             }
             VisualsMessage::PaneMoved(pane, to) => {
-                let mut shown: Vec<_> = self.panes.iter().map(VisualSlot::kind).collect();
-                let Some(from) = shown.iter().position(|&kind| kind == pane) else {
+                let mut visible: Vec<_> = self.panes.iter().map(|p| p.kind).collect();
+                let Some(from) = visible.iter().position(|&kind| kind == pane) else {
                     return;
                 };
-                if from == to || to >= shown.len() {
+                if from == to || to >= visible.len() {
                     return;
                 }
-                let moved = shown.remove(from);
-                shown.insert(to, moved);
-                let mut order = manager.borrow().order();
+                visible.remove(from);
+                visible.insert(to, pane);
+                let mut order = self.order;
                 // Shown visuals trade slots; hidden ones keep theirs.
-                let slots = order.iter_mut().filter(|kind| shown.contains(kind));
-                for (slot, &kind) in slots.zip(&shown) {
+                let slots = order.iter_mut().filter(|kind| visible.contains(kind));
+                for (slot, &kind) in slots.zip(&visible) {
                     *slot = kind;
                 }
-                settings.edit(|s| s.visuals.order = order);
+                settings.edit(|s| order.as_slice().clone_into(&mut s.visuals.order));
             }
             VisualsMessage::SettingsRequested(_) => {}
         }
     }
 
-    pub fn view(&self, reorder_enabled: bool) -> Element<'_, VisualsMessage> {
+    pub fn view<'a>(
+        &'a self,
+        states: &'a VisualStates,
+        reorder_enabled: bool,
+    ) -> Element<'a, VisualsMessage> {
         if self.panes.is_empty() {
             return container(text("enable some visuals to see them here (Ctrl+Shift+H)"))
                 .center(Length::Fill)
                 .into();
         }
 
-        Element::new(visual_grid(&self.panes, &self.hovered, reorder_enabled))
+        Element::new(self.grid(states, reorder_enabled))
     }
 
-    pub(in crate::ui) fn show_slots<'a>(
-        &mut self,
-        slots: impl Iterator<Item = &'a VisualSlot> + Clone,
-        exclude: impl Fn(VisualKind) -> bool,
-    ) {
-        let shown = slots.filter(|slot| slot.enabled && !exclude(slot.kind()));
-        let geometry = |slot: &VisualSlot| (slot.kind(), slot.width_basis);
-        let previous = self.panes.iter().map(geometry);
-        if self.hovered.get().is_some() && !previous.eq(shown.clone().map(geometry)) {
-            self.hovered.set(None);
+    pub(super) fn grid<'a>(
+        &'a self,
+        states: &'a VisualStates,
+        reorder: bool,
+    ) -> PaneGrid<'a, VisualsMessage> {
+        let panes = self.panes.iter().map(|pane| Pane {
+            kind: pane.kind,
+            min_width: pane.min_width,
+            width_basis: pane.basis.get(),
+            body: visual_area(states, pane.kind).into(),
+        });
+        PaneGrid {
+            panes: panes.collect(),
+            on_drag: reorder.then_some(VisualsMessage::PaneMoved),
+            on_resize: VisualsMessage::PaneResized,
+            hovered: &self.hovered,
         }
-        self.panes.clear();
-        self.panes.extend(shown.cloned());
     }
 }

@@ -5,6 +5,7 @@ mod message;
 mod sync;
 mod windowing;
 
+use crate::domain::visuals::VisualKind;
 use crate::infra::pipewire::{AudioReader, CaptureControl};
 use crate::meter::MeterEngine;
 use crate::persistence::settings::{BarAlignment, SettingsHandle, clamp_bar_height};
@@ -19,7 +20,7 @@ use crate::ui::widgets::{
     scroll_glow::ScrollGlow,
 };
 use crate::util::Notifier;
-use crate::visuals::registry::{VisualContent, VisualManager, VisualManagerHandle};
+use crate::visuals::registry::{VisualManager, VisualManagerHandle, VisualStates};
 use iced::alignment::{Horizontal, Vertical};
 use iced::event;
 use iced::widget::{Space, container, mouse_area, row, stack, text};
@@ -104,6 +105,7 @@ struct UiApp {
     config_page: ConfigPage,
     visuals_page: VisualsPage,
     visual_manager: VisualManagerHandle,
+    visuals: Rc<VisualStates>,
     frames: RefCell<FrameCoordinator>,
     audio_wake: Notifier,
     capture_changes: Notifier,
@@ -117,7 +119,7 @@ struct UiApp {
     settings_window: Option<(window::Id, ActiveSettings)>,
     settings_scroll: ScrollGlow,
     // at most one popout exists for each VisualKind
-    popout_windows: HashMap<window::Id, VisualContent>,
+    popout_windows: HashMap<window::Id, VisualKind>,
     exit_warning_until: Option<Instant>,
     held_shortcuts: HashMap<iced::keyboard::key::Physical, Instant>,
 }
@@ -133,7 +135,8 @@ impl UiApp {
         let data = &settings.data;
         let mut manager = VisualManager::default();
         manager.apply_visual_settings(&data.visuals, None);
-        manager.apply_palettes(&settings.theme, None);
+        let visuals = Rc::clone(&manager.states);
+        visuals.apply_palettes(&settings.theme, None);
         let visual_manager = Rc::new(RefCell::new(manager));
         let audio_wake = audio.wake_handle();
         let meter_engine = MeterEngine::new(audio, Rc::clone(&visual_manager));
@@ -147,6 +150,7 @@ impl UiApp {
             config_page,
             visuals_page: VisualsPage::default(),
             visual_manager,
+            visuals,
             frames,
             audio_wake,
             capture_changes,
@@ -266,7 +270,10 @@ impl UiApp {
 
     fn visuals_with_toasts(&self) -> Element<'_, Message> {
         let config_open = self.config_window.is_some();
-        let visuals_view = self.visuals_page.view(config_open).map(Message::Visuals);
+        let visuals_view = self
+            .visuals_page
+            .view(&self.visuals, config_open)
+            .map(Message::Visuals);
 
         let now = Instant::now();
         let is_active = |deadline: Option<Instant>| deadline.is_some_and(|expires| now < expires);

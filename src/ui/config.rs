@@ -16,7 +16,6 @@ use crate::ui::widgets::{
     Disclosure, SliderRange, action_button, card, chip, dropdown, field, input, pick, pick_from,
     selectable_button, toggle,
 };
-use crate::visuals::registry::VisualManager;
 use iced::widget::text::IntoFragment;
 use iced::widget::{Grid, Text, column, container, row, text};
 use iced::{Color, Element, Length};
@@ -176,14 +175,14 @@ impl ConfigPage {
 
     pub(in crate::ui) fn view(
         &self,
-        manager: &VisualManager,
+        order: &[VisualKind],
         bar_outputs: Option<&BarOutputs>,
     ) -> Element<'_, ConfigMessage> {
         let mode = self.settings.borrow().data.capture.mode;
         let content = column![
             self.render_capture_card(mode),
             (mode == CaptureMode::Applications).then(|| self.render_applications_card()),
-            self.render_visuals_card(manager),
+            self.render_visuals_card(order),
             self.render_global_card(),
             bar_outputs.map(|outputs| self.render_bar_card(outputs)),
             self.render_appearance_card(),
@@ -360,19 +359,24 @@ impl ConfigPage {
         card("Bar Mode", content)
     }
 
-    fn render_visuals_card(&self, manager: &VisualManager) -> Element<'_, ConfigMessage> {
+    fn render_visuals_card(&self, order: &[VisualKind]) -> Element<'_, ConfigMessage> {
+        let visuals = &self.settings.borrow().data.visuals;
         let summary = || {
-            let enabled = manager.slots().filter(|slot| slot.enabled).count();
-            let total = manager.slots().count();
+            let enabled = order
+                .iter()
+                .filter(|&&kind| visuals.is_enabled(kind))
+                .count();
+            let total = order.len();
             [chip(format!("{enabled} of {total} enabled"))]
         };
         let body = || {
-            toggle_grid(manager.slots().map(|slot| {
+            toggle_grid(order.iter().map(|&kind| {
+                let enabled = visuals.is_enabled(kind);
                 let message = ConfigMessage::VisualToggled {
-                    kind: slot.kind(),
-                    enabled: !slot.enabled,
+                    kind,
+                    enabled: !enabled,
                 };
-                (slot.kind().label().to_owned(), slot.enabled, message)
+                (kind.label().to_owned(), enabled, message)
             }))
         };
         self.disclosure
